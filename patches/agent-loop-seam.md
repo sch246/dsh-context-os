@@ -7,7 +7,7 @@
 | 补丁文件 | 覆盖包 | 职责 |
 |---|---|---|
 | [`dsh-0.2.2-rc.5-agent-loop.patch`](./dsh-0.2.2-rc.5-agent-loop.patch) | `packages/core/agent-loop`<br>`packages/compaction/compaction-basic` | 新增可选 Cordis 服务 `ctx.contextProvider`（`handlesSession` / `materialize` / `onStepCommitted` / `compactSession`），以及 `compaction-basic` 在接管会话上的避让与 `/compact` 委派。 |
-| [`dsh-0.2.2-rc.5-ui-chat.patch`](./dsh-0.2.2-rc.5-ui-chat.patch) | `packages/client/ui-chat` | 新增纯通用 Cordis 服务 `ctx.uiChatExtensions`（`ChatExtensionRegistry` + `ChatExtensionHostKit` + `ChatViewExtension`），允许外部插件以 render-prop Wrapper 形式挂载顶部浮动控制栏、自定义上下文流、原始视图过滤与滚动导航覆盖。 |
+| [`dsh-0.2.2-rc.5-ui-chat.patch`](./dsh-0.2.2-rc.5-ui-chat.patch) | `packages/client/ui-chat` | 新增纯通用 Cordis 服务 `ctx.uiChatExtensions`（`ChatExtensionRegistry` + `ChatExtensionHostKit` + `ChatViewExtension`），允许外部插件以 render-prop Wrapper 形式挂载顶部浮动控制栏、自定义上下文流、自定义右侧导航轨（`renderNavigator`）、原始视图过滤与尾随滚动释放（`releaseFollowToken`）。 |
 
 ## 1. 后端切口（`agent-loop` + `compaction-basic`）
 
