@@ -512,20 +512,31 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
       expect(foldBlock).toBeTruthy()
       expect(foldBlock.getAttribute('data-fold-stale')).toBe('true')
 
-      // Header displays meta, branch badge, non-blocking stale badge, peek and unfold buttons
+      // Header displays meta, non-blocking stale badge, compact peek/unfold icon buttons (Phase 5 retires N处分支 dropdown)
       expect(foldBlock.textContent).toContain('第一阶段架构讨论摘要')
       expect(foldBlock.textContent).toContain('覆盖 5 项')
       expect(foldBlock.textContent).toContain('含 1 项钉住')
-      expect(foldBlock.textContent).toContain('2 处分支')
-      expect(foldBlock.textContent).toContain('来源有变 · 缺 1 项')
+      expect(foldBlock.querySelector('[data-fold-branch-badge="true"]')).toBeNull()
+      expect(foldBlock.textContent).toContain('缺 1 项')
 
-      // Clicking header expands summary + pinned children even when stale
+      // Collapsed fold stacks crossed branch dot rows below the horizontal rule (P5-7)
+      const stackedBranches = foldBlock.querySelector('[data-fold-stacked-branches="fold-1"]') as HTMLElement
+      expect(stackedBranches).toBeTruthy()
+      expect(stackedBranches.querySelectorAll('[data-inline-branch-row="true"]').length).toBe(2)
+
+      // Clicking header expands collapsible summary injection block + pinned children even when stale
       const toggleBtn = foldBlock.querySelector('button[aria-expanded]') as HTMLButtonElement
       expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
       fireEvent.click(toggleBtn)
       expect(toggleBtn.getAttribute('aria-expanded')).toBe('true')
+      expect(foldBlock.querySelector('[data-fold-stacked-branches="fold-1"]')).toBeNull()
 
+      // P5-8: Summary starts collapsed as a compact context-injection row so pinned sub-region stays visible
       const summaryBody = foldBlock.querySelector('[data-fold-summary-body="true"]') as HTMLElement
+      expect(summaryBody.getAttribute('data-fold-summary-open')).toBe('false')
+      const summaryToggle = summaryBody.querySelector('button[aria-expanded]') as HTMLButtonElement
+      fireEvent.click(summaryToggle)
+      expect(summaryBody.getAttribute('data-fold-summary-open')).toBe('true')
       expect(summaryBody.textContent).toContain('采用方案 A 并保留文件正文')
 
       const pinnedList = foldBlock.querySelector('[data-fold-pinned-list="true"]') as HTMLElement
@@ -537,11 +548,10 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
       fireEvent.click(pinBtn)
       expect(screen.getByText('当前分支需先解压压缩块后才可取消钉住')).toBeTruthy()
 
-      // Clicking branch badge opens PortalMenu and switches branch without unfolding
-      const branchBadge = foldBlock.querySelector('[data-fold-branch-badge="true"]') as HTMLButtonElement
-      fireEvent.click(branchBadge)
-      const pgOption = await screen.findByRole('menuitem', { name: /Postgres 方案/ })
-      fireEvent.click(pgOption)
+      // Clicking a sibling dot in the migrated inline branch row switches branch without unfolding
+      const pgDot = foldBlock.querySelector('button[aria-label*="Postgres 方案"]') as HTMLButtonElement
+      expect(pgDot).toBeTruthy()
+      fireEvent.click(pgDot)
 
       await waitFor(() => {
         const switchCall = fetchMock.mock.calls.find((c) => {

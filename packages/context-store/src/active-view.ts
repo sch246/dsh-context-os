@@ -26,7 +26,15 @@ export interface CrossedBranchPoint {
   forkPlacementId: string
   siblingsCount: number
   externalBranchTipIds: string[]
+  /** Index in `pinnedOrder` immediately preceding this branch point; -1 means before the first pinned item. */
+  afterPinnedIndex?: number
+  /** Immediate pinned nested child fold ID that owns this branch point when expanded. */
+  ownerChildFoldId?: string
 }
+
+export type CompiledPinnedOrderItem =
+  | { kind: 'placement'; placementId: string }
+  | { kind: 'fold'; foldId: string }
 
 export interface CompiledFoldState {
   foldId: string
@@ -34,6 +42,12 @@ export interface CompiledFoldState {
   slotId: string
   commitTipPlacementId: string
   pinnedSources: CompiledPinnedSource[]
+  /** Interleaved topological order of direct pinned placements and pinned nested child folds. */
+  pinnedOrder?: CompiledPinnedOrderItem[]
+  /** Recursively compiled states for immediate pinned child folds. */
+  pinnedChildFolds?: CompiledFoldState[]
+  /** Surviving placement IDs covered by this fold in topological order (zero body disk reads). */
+  coveredPlacementIds?: string[]
   stale: boolean
   changedSourceCount: number
   missingSourceCount: number
@@ -225,13 +239,16 @@ export function computeNodeSnapshotHash(
   )
 }
 
+export const ACTIVE_VIEW_CACHE_VERSION = 2
+
 export function makeActiveViewCacheKey(
   cursor: ContextCursor,
   effectiveViewVersionId: string | null,
 ): string {
-  if (cursor.kind === 'empty') return 'empty'
-  if (cursor.kind === 'slice') return `slice:${cursor.sliceId}`
-  return `placement:${cursor.placementId}:v:${effectiveViewVersionId ?? 'null'}`
+  const prefix = `v${ACTIVE_VIEW_CACHE_VERSION}`
+  if (cursor.kind === 'empty') return `${prefix}:empty`
+  if (cursor.kind === 'slice') return `${prefix}:slice:${cursor.sliceId}`
+  return `${prefix}:placement:${cursor.placementId}:v:${effectiveViewVersionId ?? 'null'}`
 }
 
 export function resolveEffectiveViewVersionId(
@@ -618,9 +635,39 @@ export function compileActiveView(
     map.set(idx, list)
   }
 
-  for (const fold of topLevelFolds) {
-    const snapshotEntries = collectFoldSnapshotEntries(graph, fold)
+  const compileFoldStateRecursive = (
+    targetFold: FoldRecord,
+    visitingFolds: Set<string>,
+  ): {
+    state: CompiledFoldState
+    coveredVisibleIndices: number[]
+    firstSurvivingVisibleIdx: number
+  } => {
+    const nextVisiting = new Set(visitingFolds)
+    nextVisiting.add(targetFold.id)
+
+    // Detect immediate child folds whose summary node itself is pinned (recursive sub-regions)
+    const pinnedChildFoldStates = new Map<string, CompiledFoldState>()
+    const placementOwnerPinnedChildFold = new Map<string, string>()
+    for (const childFoldId of targetFold.childFoldIds ?? []) {
+      if (nextVisiting.has(childFoldId)) continue
+      const childFold = graph.folds?.[childFoldId]
+      if (!childFold) continue
+      const childSummaryNode = graph.nodes[childFold.summaryNodeId]
+      if (!childSummaryNode || !hasPinnedRecursiveGraph(graph, childSummaryNode.id)) continue
+      const childCompiled = compileFoldStateRecursive(childFold, nextVisiting)
+      pinnedChildFoldStates.set(childFoldId, childCompiled.state)
+      for (const { snapshot } of collectFoldSnapshotEntries(graph, childFold)) {
+        if (!placementOwnerPinnedChildFold.has(snapshot.placementId)) {
+          placementOwnerPinnedChildFold.set(snapshot.placementId, childFoldId)
+        }
+      }
+    }
+
+    const snapshotEntries = collectFoldSnapshotEntries(graph, targetFold)
     const pinnedSources: CompiledPinnedSource[] = []
+    const pinnedOrder: CompiledPinnedOrderItem[] = []
+    const emittedPinnedChildFoldIds = new Set<string>()
     const crossedBranchPoints: CrossedBranchPoint[] = []
     const seenForkIds = new Set<string>()
     let changedSourceCount = 0
@@ -630,6 +677,7 @@ export function compileActiveView(
 
     let firstSurvivingVisibleIdx = Number.POSITIVE_INFINITY
     const coveredVisibleIndices: number[] = []
+    const coveredPlacementIds: string[] = []
 
     for (const { snapshot, fromFoldId } of snapshotEntries) {
       const visIdx = visibleIndexById.get(snapshot.placementId)
@@ -642,8 +690,15 @@ export function compileActiveView(
 
       aliveSourceCount += 1
       coveredVisibleIndices.push(visIdx)
+      coveredPlacementIds.push(placement.id)
       if (visIdx < firstSurvivingVisibleIdx) {
         firstSurvivingVisibleIdx = visIdx
+      }
+
+      const ownerChildFoldId = placementOwnerPinnedChildFold.get(placement.id)
+      if (ownerChildFoldId !== undefined && !emittedPinnedChildFoldIds.has(ownerChildFoldId)) {
+        emittedPinnedChildFoldIds.add(ownerChildFoldId)
+        pinnedOrder.push({ kind: 'fold', foldId: ownerChildFoldId })
       }
 
       const node = graph.nodes[placement.nodeId]
@@ -666,6 +721,9 @@ export function compileActiveView(
           title: node.title,
           ...(fromFoldId !== undefined ? { fromFoldId } : {}),
         })
+        if (ownerChildFoldId === undefined) {
+          pinnedOrder.push({ kind: 'placement', placementId: placement.id })
+        }
       }
 
       // Check crossed branch points on this surviving source placement
@@ -685,16 +743,31 @@ export function compileActiveView(
           forkPlacementId: placement.id,
           siblingsCount: directChildren.length,
           externalBranchTipIds,
+          afterPinnedIndex: pinnedOrder.length - 1,
+          ...(ownerChildFoldId !== undefined ? { ownerChildFoldId } : {}),
         })
       }
     }
 
+    // Preserve any pinned child fold whose covered placements were all deleted elsewhere (non-blocking staleness)
+    for (const childFoldId of pinnedChildFoldStates.keys()) {
+      if (!emittedPinnedChildFoldIds.has(childFoldId)) {
+        emittedPinnedChildFoldIds.add(childFoldId)
+        pinnedOrder.push({ kind: 'fold', foldId: childFoldId })
+      }
+    }
+
+    const pinnedChildFolds = pinnedChildFoldStates.size > 0 ? [...pinnedChildFoldStates.values()] : undefined
+
     const state: CompiledFoldState = {
-      foldId: fold.id,
-      summaryNodeId: fold.summaryNodeId,
-      slotId: fold.slotId,
-      commitTipPlacementId: fold.commitTipPlacementId,
+      foldId: targetFold.id,
+      summaryNodeId: targetFold.summaryNodeId,
+      slotId: targetFold.slotId,
+      commitTipPlacementId: targetFold.commitTipPlacementId,
       pinnedSources,
+      ...(pinnedOrder.length > 0 ? { pinnedOrder } : {}),
+      ...(pinnedChildFolds !== undefined ? { pinnedChildFolds } : {}),
+      coveredPlacementIds,
       stale: missingSourceCount > 0 || changedSourceCount > 0,
       changedSourceCount,
       missingSourceCount,
@@ -702,6 +775,15 @@ export function compileActiveView(
       totalSourceCount,
       crossedBranchPoints,
     }
+
+    return { state, coveredVisibleIndices, firstSurvivingVisibleIdx }
+  }
+
+  for (const fold of topLevelFolds) {
+    const { state, coveredVisibleIndices, firstSurvivingVisibleIdx } = compileFoldStateRecursive(
+      fold,
+      new Set<string>(),
+    )
 
     const foldEntry: CompiledActiveEntry = {
       kind: 'fold',

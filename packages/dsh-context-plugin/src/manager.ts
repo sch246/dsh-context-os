@@ -21,6 +21,7 @@ import {
   type CanonicalMessage,
   type CompiledActiveEntry,
   type CompiledActiveView,
+  type CompiledFoldState,
   type ContextCursor,
   type ContextNodeKind,
   type ContextNodeOrigin,
@@ -31,6 +32,7 @@ import {
   type ContextWorkspaceGraph,
   type CrossedBranchPoint,
   type FoldPeekItem,
+  type FoldRecord,
   type KvPrefixDiff,
   type LoadedNodeContent,
   type MaterializedContext,
@@ -3166,7 +3168,9 @@ export class DshContextManager {
    * - Includes full preceding effective context as prefix messages (preserving KV cache & keeping earlier folds collapsed)
    * - Includes clearly delimited `<target_segment>` annotating each item as `[RETAIN-VERBATIM / PINNED]` or `[REPLACE]`
    *   without splitting around pinned items or rejecting all-pinned selections
-   * - Includes `<subsequent_context>` when entries follow the target range so downstream dependencies are preserved
+   * - Includes `<subsequent_context>` when entries follow the target range as read-only reference for disambiguation/dependencies
+   * - Enforces a strict scope firewall (prefix/system/runtime/subsequent are read-only), historical tense + open-objectives
+   *   carry-forward, KEEP VERBATIM/DROP fidelity rules, language preservation, and automatic Tier 2 distillation for nested folds
    * - Preserves full tool call arguments, budgets verbose tool outputs to 4000 chars, and annotates non-text contentBlocks.
    */
   buildSummarizeMessages(
@@ -3409,11 +3413,15 @@ export class DshContextManager {
     const targetSections: string[] = []
     let pinnedCount = 0
     let targetCount = 0
+    let nestedSummaryCount = 0
+    let rawTargetCount = 0
+    let replaceCount = 0
 
     for (const idx of orderedTargetIndices) {
       const entry = compiledView.entries[idx]!
       if (entry.kind === 'fold') {
         targetCount += 1
+        nestedSummaryCount += 1
         const summaryNode = graph.nodes[entry.summaryNodeId]
         const foldPinnedCount =
           entry.state.pinnedSources.length > 0
@@ -3422,10 +3430,9 @@ export class DshContextManager {
               ? 1
               : 0
         pinnedCount += foldPinnedCount
-        const tag =
-          summaryNode?.pinned
-            ? '[RETAIN-VERBATIM / PINNED]'
-            : '[REPLACE]'
+        const isFoldSummaryPinned = Boolean(summaryNode?.pinned)
+        if (!isFoldSummaryPinned) replaceCount += 1
+        const tag = isFoldSummaryPinned ? '[RETAIN-VERBATIM / PINNED]' : '[REPLACE]'
         targetSections.push(`${tag}\n${renderFoldEntryCompact(entry, true)}`)
         continue
       }
@@ -3433,8 +3440,17 @@ export class DshContextManager {
       const node = graph.nodes[entry.nodeId]
       if (!node) continue
       targetCount += 1
+      if (node.kind === 'summary') {
+        nestedSummaryCount += 1
+      } else {
+        rawTargetCount += 1
+      }
       const isPinned = hasPinnedRecursive(graph, node.id)
-      if (isPinned) pinnedCount += 1
+      if (isPinned) {
+        pinnedCount += 1
+      } else {
+        replaceCount += 1
+      }
       const tag = isPinned ? '[RETAIN-VERBATIM / PINNED]' : '[REPLACE]'
       targetSections.push(`${tag}\n${renderNodeRecursive(node.id)}`)
     }
@@ -3455,23 +3471,99 @@ export class DshContextManager {
     }
 
     const bodyForPrompt = targetSections.join('\n\n---\n\n')
-    const subsequentBlock =
-      subsequentSections.length > 0
-        ? `\n\n<subsequent_context>\n${subsequentSections.join('\n\n---\n\n')}\n</subsequent_context>`
-        : ''
+    const hasPrefixContext = prefixMessages.length > 0
+    const hasSubsequentContext = subsequentSections.length > 0
+    const hasNestedSummaries = nestedSummaryCount > 0
+    const isPureDistillation = hasNestedSummaries && rawTargetCount === 0
 
-    const promptText =
-      '请结合上面的完整前文语境'
-      + (subsequentSections.length > 0 ? '以及下方 <subsequent_context> 中的后续对话语境' : '')
-      + '，将下面 <target_segment> 标签内的上下文片段压缩成高保真、结构清晰的一份整体工作摘要。\n'
-      + '要求：\n'
-      + '1. 标有 [REPLACE] 的条目在压缩后将移出后续输入，请务必保留其中关键决策、已确认的事实、文件路径、符号名、工具调用参数与关键结果、以及后文依赖的信息和未完成目标；\n'
-      + '2. 标有 [RETAIN-VERBATIM / PINNED] 的条目将原样保留在压缩块的固定属性中，摘要只需点明其主题与上下文脉络即可，不必抄写全文；\n'
-      + '3. 去掉重复试错、冗长日志和客套话；\n'
-      + '4. 第一行输出简短标题，格式为 "TITLE: <不超过20字的标题>"，空一行后输出正文摘要。'
-      + (effectiveInstruction ? `\n附加要求：${effectiveInstruction}` : '')
-      + `\n\n<target_segment>\n${bodyForPrompt}\n</target_segment>`
-      + subsequentBlock
+    const subsequentBlock = hasSubsequentContext
+      ? '\n\n以下 <subsequent_context> 为选区之后的只读参照对话（会继续保留在上下文中），仅用于消歧与判断依赖，严禁将其内容写入本摘要：\n'
+        + `<subsequent_context>\n${subsequentSections.join('\n\n---\n\n')}\n</subsequent_context>`
+      : ''
+
+    const outsideSources: string[] = ['系统提示词、运行环境与工具说明']
+    if (hasPrefixContext) outsideSources.push('上面的前文对话')
+    if (hasSubsequentContext) outsideSources.push('下方 <subsequent_context> 中的后续对话')
+
+    const referenceRuleLine =
+      hasPrefixContext && hasSubsequentContext
+        ? '- 只读参照的唯一用途：① 消歧 <target_segment> 中的指代与背景；② 判断 <target_segment> 中哪些细节仍被后文依赖（应保留）或已被后文消耗/推翻（可精简或标明）。'
+        : hasPrefixContext
+          ? '- 只读参照的唯一用途：消歧 <target_segment> 中的指代与背景，切勿将前文内容本身写进本摘要。'
+          : hasSubsequentContext
+            ? '- 只读参照的唯一用途：消歧 <target_segment> 中的指代，并判断 <target_segment> 中哪些细节仍被后文依赖（应保留）或已被后文消耗/推翻（可精简或标明）。'
+            : null
+
+    const itemRoleLines: string[] = []
+    if (replaceCount > 0) {
+      itemRoleLines.push('- [REPLACE] 条目在压缩后将移出后续输入，本摘要将成为其唯一记录。')
+    }
+    if (pinnedCount > 0) {
+      itemRoleLines.push('- [RETAIN-VERBATIM / PINNED] 条目将原样保留在折叠块中，摘要只需一笔带过其主题与上下文衔接，不必重复抄写全文。')
+    }
+
+    const scopeFirewallBlock = [
+      '【范围防火墙（最高优先级）】',
+      '- 只总结 <target_segment> 内部实际发生的内容。',
+      `- 位于 <target_segment> 之外的一切内容（包括${outsideSources.join('、')}）都会继续保留在上下文中，仅作为只读参照（READ-ONLY），严禁将其中的设定、环境信息、已有事实、任务或后续进展抄写、概括或固化进本摘要。`,
+      ...(referenceRuleLine ? [referenceRuleLine] : []),
+      '- 按 <target_segment> 的实际信息量如实概括：若选区仅包含简短寒暄、确认或单一微操作，用 1–2 行如实概括即可，严禁为了凑结构而编造章节或从范围外抓取信息充数。',
+    ].join('\n')
+
+    const temporalAndObjectivesBlock = [
+      '【条目语义、历史时态与未完成目标】',
+      ...itemRoleLines,
+      '- 历史时态纪律：摘要记录的是该选区覆盖期间的历史事实，涉及任务进度须标注为历史状态（如「截至本段状态：…」），绝不写成活着的「当前待执行指令」；引用用户短原话须忠实原文，切勿编造或把转述伪装成原话。',
+      '- 未完成目标延续：若 <target_segment> 内存在截至选区末尾仍未完成且未被推翻的用户目标（且未被后续对话完成或取代），须单列一行「未完成目标：」（英文语境用 Open objectives:）清晰列出；若无此类目标则不要输出此行。',
+    ].join('\n')
+
+    const compressionDisciplineBlock = isPureDistillation
+      ? [
+          '【二次蒸馏纪律（Tier 2 Distillation）】',
+          '<target_segment> 中的条目均为已压缩的历史摘要，请进一步蒸馏——只保留对后续工作有长期价值的沉淀，舍弃历史过程：',
+          '- 保留（KEEP）：',
+          '  1. 最终决策及理由（「选 X 而非 Y，因为 Z」，“因为”不可丢）、终态结果（版本/PR/修复或延后结论）、关键教训（「尝试 X，因 Y 失败」）与硬约束；',
+          '  2. 涉及的核心模块路径与函数/类/类型名（足以定位代码即可，不保留细碎行号与完整签名）；',
+          '  3. 探索性内容仅留一行结论；若内容已被推翻或废弃，仅留一行标记（如「[已过时/已被替代：原因]」）并舍弃旧细节；',
+          '  4. 源摘要中所有仍未完成且未被推翻的用户目标，必须原样延续至「未完成目标：」（或 Open objectives:），绝不可在蒸馏中丢失；源摘要中残留的旧「当前任务」须改写为历史状态。',
+          '- 丢弃（DROP）：精确行号、diff 与冗长代码片段、构建/测试/评审过程细节、中间排查步骤与冗长日志。',
+          '- 合并综合：以结果开头而非过程开头；跨源块属于同一主题的内容合并为一组要点并去重。',
+        ].join('\n')
+      : [
+          '【高保真压缩纪律】',
+          '- 高保真保留（KEEP VERBATIM，勿随意改写或省略）：',
+          '  1. 用户目标、硬约束、优先级、验收标准，以及选区内的目标转向（如「原目标 X → 因 Y 转向 Z」）与关键动作的目的；',
+          '  2. 关键决策及其理由（「选 X 而非 Y，因为 Z」，“因为”不可丢），以及核心结论、量化对比数据与机制；',
+          '  3. 精确技术事实：带目录前缀的完整文件路径与行号（不简写为裸文件名）、关键函数/类/类型签名及承载结论的关键代码行、原始报错与关键堆栈、精确版本号/配置键/阈值；',
+          '  4. 仍开放的问题与未决 TODO。',
+          '- 精准丢弃（DROP，提炼信号、舍弃过程容器）：',
+          '  - 已提取出报错或结果的冗长构建/测试/命令日志、重复文件读取与状态检查、已收敛的来回讨论与自我纠错过程；',
+          '  - 死胡同试错仅留一行教训（「尝试 X，因 Y 失败」）；',
+          '  - 丢弃大段工具输出、脚本或长分析时，补一行内容覆盖面说明（说明其覆盖了哪些维度/测试，而不只写路径），便于按相关性决定是否解压回看。',
+          '- 篇幅紧张时的保留优先级：用户目标/转向与硬约束 > 决策与理由 > 精确技术事实（路径/签名/报错/数值） > 结论与发现 > 失败教训。',
+          ...(hasNestedSummaries
+            ? ['- 嵌套摘要处理：选区中包含已压缩的 [summary ...] 块，对它们按蒸馏原则保留最终决策、结论、约束、教训与未完成目标，舍弃旧过程细节，并与选区内的同主题内容合并去重。']
+            : []),
+        ].join('\n')
+
+    const formatBlock = [
+      '【语言与输出格式】',
+      '- 语言保真：使用 <target_segment> 对话的主语言撰写标题与摘要，不擅自翻译；混合语言保留各自语段语言；代码、命令、文件路径、标识符与原始报错保持原样；直接输出真实字符，不要照抄工具输出中的 \\uXXXX 转义串。',
+      '- 表达风格：用紧凑、易扫读的要点表达（多主题时可用简短小标题分组，内容简短时直接 1–2 行概括），不写冗长流水账，不模仿前文旧摘要的格式。',
+      '- 输出协议（严格遵守）：第一行直接以 "TITLE: <不超过20字的简短标题>" 开头（不要加 Markdown 标题符、加粗或代码块围栏），空一行后直接输出摘要正文。',
+      ...(effectiveInstruction
+        ? [`- 附加要求（在遵守上述范围边界与输出协议的前提下优先满足）：${effectiveInstruction}`]
+        : []),
+    ].join('\n')
+
+    const promptText = [
+      '你的唯一任务：仅将下方 <target_segment> 内的内容压缩为一份准确、凝练的摘要。',
+      scopeFirewallBlock,
+      temporalAndObjectivesBlock,
+      compressionDisciplineBlock,
+      formatBlock,
+      `<target_segment>\n${bodyForPrompt}\n</target_segment>${subsequentBlock}`,
+    ].join('\n\n')
 
     const messages: DshMessage[] = [
       ...prefixMessages,
@@ -3811,6 +3903,8 @@ export class DshContextManager {
         forkNodeTitle,
         ...(activeSiblingId !== undefined ? { activeSiblingId } : {}),
         siblings,
+        ...(cp.afterPinnedIndex !== undefined ? { afterPinnedIndex: cp.afterPinnedIndex } : {}),
+        ...(cp.ownerChildFoldId !== undefined ? { ownerChildFoldId: cp.ownerChildFoldId } : {}),
       })
     }
     return result
@@ -3968,9 +4062,77 @@ export class DshContextManager {
     }
 
     const store = this.getStore(sessionId)
+    return store.runInReadSnapshot(() => {
     const traceStore = this.getTraceStore(sessionId)
     const graph = store.getGraph()
     const compiledView = store.getCompiledActiveView(graph.activeCursor)
+
+    // Pre-build O(P) sibling & branch-tip index once for the entire view snapshot
+    const allSiblingsByParent = new Map<string, Placement[]>()
+    const nonOmittedChildrenByParent = new Map<string, Placement[]>()
+    for (const p of Object.values(graph.placements)) {
+      const parentKey = p.parentId ?? '__root__'
+      const sibList = allSiblingsByParent.get(parentKey)
+      if (sibList) sibList.push(p)
+      else allSiblingsByParent.set(parentKey, [p])
+      if (p.parentId !== null && !p.omitted) {
+        const chList = nonOmittedChildrenByParent.get(p.parentId)
+        if (chList) chList.push(p)
+        else nonOmittedChildrenByParent.set(p.parentId, [p])
+      }
+    }
+    for (const list of allSiblingsByParent.values()) {
+      if (list.length > 1) {
+        list.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      }
+    }
+    const tipMemo = new Map<string, { tipId: string; maxCreatedAt: number }>()
+    const resolveBranchTipFast = (pid: string, visiting = new Set<string>()): { tipId: string; maxCreatedAt: number } => {
+      const cached = tipMemo.get(pid)
+      if (cached) return cached
+      const self = graph.placements[pid]
+      if (!self) return { tipId: pid, maxCreatedAt: 0 }
+      const children = (nonOmittedChildrenByParent.get(pid) ?? []).filter((c) => !visiting.has(c.id))
+      if (children.length === 0) {
+        const leaf = { tipId: pid, maxCreatedAt: self.createdAt }
+        tipMemo.set(pid, leaf)
+        return leaf
+      }
+      visiting.add(pid)
+      let best: { tipId: string; maxCreatedAt: number } | undefined
+      for (const ch of children) {
+        const cand = resolveBranchTipFast(ch.id, visiting)
+        if (
+          !best
+          || cand.maxCreatedAt > best.maxCreatedAt
+          || (cand.maxCreatedAt === best.maxCreatedAt && cand.tipId.localeCompare(best.tipId) > 0)
+        ) {
+          best = cand
+        }
+      }
+      visiting.delete(pid)
+      const res = best ?? { tipId: pid, maxCreatedAt: self.createdAt }
+      tipMemo.set(pid, res)
+      return res
+    }
+    const resolveSiblingsFast = (placementId: string): WorkspaceNodeView['siblings'] => {
+      const target = graph.placements[placementId]
+      if (!target) return undefined
+      const sibs = allSiblingsByParent.get(target.parentId ?? '__root__') ?? []
+      const activeIndex = sibs.findIndex((p) => p.id === placementId)
+      return {
+        parentId: target.parentId,
+        activeIndex,
+        total: sibs.length,
+        items: sibs.map((s) => ({
+          id: s.id,
+          nodeId: s.nodeId,
+          ...(s.label !== undefined ? { label: s.label } : {}),
+          title: graph.nodes[s.nodeId]?.title ?? s.nodeId,
+          tipPlacementId: resolveBranchTipFast(s.id).tipId,
+        })),
+      }
+    }
     const lastModel = this.getLastModelSelection(sessionId)
     const { mat, implicitRuntime } = this.buildEffectiveMaterialization(
       store,
@@ -4148,19 +4310,7 @@ export class DshContextManager {
 
       let siblings: WorkspaceNodeView['siblings']
       if (opts.placementId) {
-        const sib = store.listSiblings(opts.placementId)
-        siblings = {
-          parentId: sib.parentId,
-          activeIndex: sib.activeIndex,
-          total: sib.siblings.length,
-          items: sib.siblings.map((s) => ({
-            id: s.id,
-            nodeId: s.nodeId,
-            ...(s.label !== undefined ? { label: s.label } : {}),
-            title: graph.nodes[s.nodeId]?.title ?? s.nodeId,
-            tipPlacementId: store.findBranchTip(s.id),
-          })),
-        }
+        siblings = resolveSiblingsFast(opts.placementId)
       }
 
       const effectiveText =
@@ -4249,70 +4399,124 @@ export class DshContextManager {
         continue
       }
 
-      // entry.kind === 'fold': new branch-tail FoldRecord view
-      const summaryNode = graph.nodes[entry.summaryNodeId]
-      if (!summaryNode) continue
-      const summaryBody = store.getNodeBody(summaryNode.id)
-      const summaryText = summaryBody?.text ?? summaryNode.inlineText ?? ''
-      const matItem = activeByFoldId.get(entry.foldId)
-      const estimatedTokens = matItem?.estimatedTokens ?? estimateTokens(summaryText)
-      const bodyFilePath = summaryNode.bodyFile ? join(store.dir, summaryNode.bodyFile) : undefined
+      // entry.kind === 'fold': new branch-tail FoldRecord view (supports recursive pinned child folds)
+      const buildFoldWorkspaceNode = (
+        foldState: CompiledFoldState,
+        foldRec?: FoldRecord,
+        isTopLevel = false,
+      ): WorkspaceNodeView | null => {
+        const summaryNode = graph.nodes[foldState.summaryNodeId]
+        if (!summaryNode) return null
+        const summaryBody = store.getNodeBody(summaryNode.id)
+        const summaryText = summaryBody?.text ?? summaryNode.inlineText ?? ''
+        const matItem = activeByFoldId.get(foldState.foldId)
+        const estimatedTokens = matItem?.estimatedTokens ?? estimateTokens(summaryText)
+        const bodyFilePath = summaryNode.bodyFile ? join(store.dir, summaryNode.bodyFile) : undefined
 
-      const pinnedChildren: WorkspaceNodeView[] = []
-      for (const ps of entry.state.pinnedSources) {
-        if (!graph.nodes[ps.nodeId]) continue
-        pinnedChildren.push(
-          buildNodeView(ps.nodeId, {
-            placementId: ps.placementId,
-            ...(ps.slotId !== undefined ? { slotId: ps.slotId } : {}),
-            omitted: false,
-          }),
+        const pinnedSourceByPlacementId = new Map(
+          foldState.pinnedSources.map((ps) => [ps.placementId, ps]),
         )
+        const pinnedChildFoldById = new Map(
+          (foldState.pinnedChildFolds ?? []).map((cf) => [cf.foldId, cf]),
+        )
+
+        const pinnedChildren: WorkspaceNodeView[] = []
+        if (foldState.pinnedOrder && foldState.pinnedOrder.length > 0) {
+          for (const item of foldState.pinnedOrder) {
+            if (item.kind === 'fold') {
+              const cfState = pinnedChildFoldById.get(item.foldId)
+              if (!cfState) continue
+              const nestedNode = buildFoldWorkspaceNode(cfState, graph.folds?.[item.foldId], false)
+              if (nestedNode) pinnedChildren.push(nestedNode)
+            } else {
+              const ps = pinnedSourceByPlacementId.get(item.placementId)
+              if (!ps || !graph.nodes[ps.nodeId]) continue
+              pinnedChildren.push(
+                buildNodeView(ps.nodeId, {
+                  placementId: ps.placementId,
+                  ...(ps.slotId !== undefined ? { slotId: ps.slotId } : {}),
+                  omitted: false,
+                }),
+              )
+            }
+          }
+        } else {
+          for (const ps of foldState.pinnedSources) {
+            if (!graph.nodes[ps.nodeId]) continue
+            pinnedChildren.push(
+              buildNodeView(ps.nodeId, {
+                placementId: ps.placementId,
+                ...(ps.slotId !== undefined ? { slotId: ps.slotId } : {}),
+                omitted: false,
+              }),
+            )
+          }
+        }
+
+        const crossedBranches = this.buildFoldCrossedBranches(
+          store,
+          graph,
+          foldState.crossedBranchPoints,
+          activeChainIds,
+        )
+
+        // P5-7 / P0-2: Inherit entry fork siblings (including virtual root parentId === null)
+        // from the first surviving covered placement so folding never swallows its entry branch row.
+        let entrySiblings: WorkspaceNodeView['siblings']
+        const firstCoveredPid = foldState.coveredPlacementIds?.[0]
+        if (isTopLevel && firstCoveredPid && graph.placements[firstCoveredPid]) {
+          const sib = resolveSiblingsFast(firstCoveredPid)
+          if (sib && sib.total > 1) {
+            entrySiblings = sib
+          }
+        }
+
+        const foldView: FoldBlockView = {
+          foldId: foldState.foldId,
+          summaryNodeId: foldState.summaryNodeId,
+          slotId: foldState.slotId,
+          commitTipPlacementId: foldState.commitTipPlacementId,
+          totalSourceCount: foldState.totalSourceCount,
+          aliveSourceCount: foldState.aliveSourceCount,
+          missingSourceCount: foldState.missingSourceCount,
+          changedSourceCount: foldState.changedSourceCount,
+          stale: foldState.stale,
+          crossedBranchCount: crossedBranches.length,
+          crossedBranches,
+          pinnedChildren,
+          ...(foldState.coveredPlacementIds !== undefined
+            ? { coveredPlacementIds: [...foldState.coveredPlacementIds] }
+            : {}),
+          ...(foldRec?.childFoldIds && foldRec.childFoldIds.length > 0
+            ? { childFoldIds: [...foldRec.childFoldIds] }
+            : {}),
+        }
+
+        return {
+          slotId: foldState.slotId,
+          foldId: foldState.foldId,
+          fold: foldView,
+          nodeId: summaryNode.id,
+          kind: 'summary',
+          title: summaryNode.title,
+          pinned: Boolean(summaryNode.pinned),
+          omitted: false,
+          ...(summaryNode.managed !== undefined ? { managed: summaryNode.managed } : {}),
+          ...(summaryNode.bodyFile !== undefined ? { bodyFile: summaryNode.bodyFile } : {}),
+          ...(bodyFilePath !== undefined ? { bodyFilePath } : {}),
+          ...(summaryNode.sources !== undefined ? { sources: summaryNode.sources } : {}),
+          ...(entrySiblings !== undefined ? { siblings: entrySiblings } : {}),
+          effectiveText: summaryText,
+          updatedAt: summaryNode.updatedAt,
+          estimatedTokens,
+          body: formatBody(summaryNode.id, summaryBody),
+        }
       }
 
-      const crossedBranches = this.buildFoldCrossedBranches(
-        store,
-        graph,
-        entry.state.crossedBranchPoints,
-        activeChainIds,
-      )
-
-      const foldView: FoldBlockView = {
-        foldId: entry.foldId,
-        summaryNodeId: entry.summaryNodeId,
-        slotId: entry.slotId,
-        commitTipPlacementId: entry.state.commitTipPlacementId,
-        totalSourceCount: entry.state.totalSourceCount,
-        aliveSourceCount: entry.state.aliveSourceCount,
-        missingSourceCount: entry.state.missingSourceCount,
-        changedSourceCount: entry.state.changedSourceCount,
-        stale: entry.state.stale,
-        crossedBranchCount: crossedBranches.length,
-        crossedBranches,
-        pinnedChildren,
-        ...(entry.fold.childFoldIds && entry.fold.childFoldIds.length > 0
-          ? { childFoldIds: [...entry.fold.childFoldIds] }
-          : {}),
+      const foldNodeView = buildFoldWorkspaceNode(entry.state, entry.fold, true)
+      if (foldNodeView) {
+        chain.push(foldNodeView)
       }
-
-      chain.push({
-        slotId: entry.slotId,
-        foldId: entry.foldId,
-        fold: foldView,
-        nodeId: summaryNode.id,
-        kind: 'summary',
-        title: summaryNode.title,
-        pinned: Boolean(summaryNode.pinned),
-        omitted: false,
-        ...(summaryNode.managed !== undefined ? { managed: summaryNode.managed } : {}),
-        ...(summaryNode.bodyFile !== undefined ? { bodyFile: summaryNode.bodyFile } : {}),
-        ...(bodyFilePath !== undefined ? { bodyFilePath } : {}),
-        ...(summaryNode.sources !== undefined ? { sources: summaryNode.sources } : {}),
-        effectiveText: summaryText,
-        updatedAt: summaryNode.updatedAt,
-        estimatedTokens,
-        body: formatBody(summaryNode.id, summaryBody),
-      })
     }
 
     // Splice implicit n_runtime_context into chain aligned with buildEffectiveMaterialization()
@@ -4372,9 +4576,10 @@ export class DshContextManager {
         canUndo: store.canUndo(),
         canRedo: store.canRedo(),
       },
-      traceCount: traceStore.list().length,
+      traceCount: traceStore.count(),
       rawProjection,
     }
+    })
   }
 
   /**
@@ -4847,6 +5052,8 @@ export interface FoldCrossedBranchView {
   forkNodeTitle: string
   activeSiblingId?: string
   siblings: SiblingOption[]
+  afterPinnedIndex?: number
+  ownerChildFoldId?: string
 }
 
 export interface FoldBlockView {
@@ -4862,6 +5069,7 @@ export interface FoldBlockView {
   crossedBranchCount: number
   crossedBranches: FoldCrossedBranchView[]
   pinnedChildren: WorkspaceNodeView[]
+  coveredPlacementIds?: string[]
   childFoldIds?: string[]
 }
 

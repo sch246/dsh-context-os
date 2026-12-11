@@ -1248,6 +1248,7 @@ export interface ChatViewExtensionScrollOverride {
   readonly disableHistoryPaging?: boolean
   readonly disableDeferCollapse?: boolean
   readonly firstSeq?: number | null
+  readonly releaseFollowToken?: number
 }
 export interface ChatViewExtensionRawFilter {
   readonly entries: readonly RenderEntry[]
@@ -1257,10 +1258,21 @@ export interface ChatViewExtensionRawFilter {
   readonly filteredGroups?: ReadonlyMap<GroupKey, GroupSnapshot<ConversationGroupData<'chat'>>>
   readonly filteredNodes?: ReadonlyMap<string, ChatNode>
 }
+export interface ChatViewNavigatorSlotProps {
+  readonly items: readonly TurnRailItem[]
+  readonly activeTurn: number | null
+  readonly busyTurn: number | null
+  readonly initialized: boolean
+  readonly onNavigate: (item: TurnRailItem) => void
+  readonly scrollContainerRef: RefObject<HTMLDivElement | null>
+  readonly flowColumnRef: RefObject<HTMLDivElement | null>
+  readonly t: ChatFlowSlotProps['t']
+}
 export interface ChatViewExtensionOverride {
   readonly hasFloatingBar?: boolean
   readonly renderFloatingBar?: () => ReactNode
   readonly renderFlow?: (flowProps: ChatFlowSlotProps, hostKit: ChatExtensionHostKit) => ReactNode
+  readonly renderNavigator?: (props: ChatViewNavigatorSlotProps, hostKit: ChatExtensionHostKit) => ReactNode
   readonly scrollOverride?: ChatViewExtensionScrollOverride | null
   readonly rawFilter?: ChatViewExtensionRawFilter | null
   readonly hideLoadOlder?: boolean

@@ -1543,6 +1543,58 @@ export class SqliteContextBackend implements ContextStorageBackend {
     return { changedNodeIds: [], unchangedNodeIds: [], revision: this.getRevision() }
   }
 
+  commitCursorOnly(
+    expectedRevision: number,
+    nextRevision: number,
+    activeCursor: ContextCursor,
+    beforeCommitTx?: () => void,
+  ): void {
+    this.assertOpen()
+    if (!Number.isSafeInteger(nextRevision) || nextRevision <= expectedRevision) {
+      throw new ContextValidationError([
+        `Commit revision (${String(nextRevision)}) must be strictly greater than expectedRevision (${expectedRevision})`,
+      ])
+    }
+    beforeCommitTx?.()
+    let inTx = false
+    try {
+      this.db.exec('BEGIN IMMEDIATE')
+      inTx = true
+      const curRow = this.db
+        .prepare('SELECT revision FROM workspace_meta WHERE singleton = 1')
+        .get() as SqlRow | undefined
+      const actualRev = curRow ? asNumber(curRow.revision) : -1
+      if (actualRev !== expectedRevision) {
+        throw new SqliteConflictError(expectedRevision, actualRev)
+      }
+      const now = Date.now()
+      this.db
+        .prepare(
+          `UPDATE workspace_meta
+              SET revision = ?,
+                  active_cursor_json = ?,
+                  updated_at = ?
+            WHERE singleton = 1 AND revision = ?`,
+        )
+        .run(nextRevision, JSON.stringify(activeCursor), now, expectedRevision)
+      // Pure cursor navigation does not mutate topology or folds, so cached branch active views remain valid.
+      this.db
+        .prepare('UPDATE active_view_meta SET workspace_revision = ?')
+        .run(nextRevision)
+      this.db.exec('COMMIT')
+      inTx = false
+    } catch (error) {
+      if (inTx) {
+        try {
+          this.db.exec('ROLLBACK')
+        } catch {
+          // ignore rollback error
+        }
+      }
+      throw error
+    }
+  }
+
   commitGraph(
     prevGraph: ContextWorkspaceGraph | null,
     nextGraph: ContextWorkspaceGraph,
@@ -2573,7 +2625,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
         const foldId = asString(r.fold_id)
         const fold = this.getFoldRecordById(foldId, includeFoldSources)
         const state = parseOptionalJson<CompiledFoldState>(r.fold_state_json)
-        if (!fold || !state) return undefined
+        if (!fold || !state || !Array.isArray(state.coveredPlacementIds)) return undefined
         activeFoldIds.push(foldId)
         entries.push({
           kind: 'fold',

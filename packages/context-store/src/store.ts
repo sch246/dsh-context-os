@@ -1699,6 +1699,7 @@ export class ContextWorkspaceStore {
   private undoStack: WorkspaceSnapshot[] = []
   private redoStack: WorkspaceSnapshot[] = []
   private cursorEpoch = 0
+  private readSnapshotDepth = 0
 
   private constructor(
     dir: string,
@@ -1925,12 +1926,33 @@ export class ContextWorkspaceStore {
   }
 
   /**
+   * Execute a synchronous read-only batch against a single consistent reloaded snapshot.
+   * Performs exactly one `reload()` on outermost entry; nested calls to `reload()`,
+   * `getNodeBody()`, `listSiblings()`, `findBranchTip()`, and `materialize()` inside `fn`
+   * reuse the freshly synced in-memory state instead of re-hashing every active disk file.
+   */
+  runInReadSnapshot<T>(fn: () => T): T {
+    if (this.readSnapshotDepth === 0) {
+      this.reload()
+    }
+    this.readSnapshotDepth += 1
+    try {
+      return fn()
+    } finally {
+      this.readSnapshotDepth -= 1
+    }
+  }
+
+  /**
    * Reload from SQLite and absorb any external edits to active disk body files.
    * - Active corrupt body files throw ContextValidationError while preserving SQLite and last valid state.
    * - Hidden/non-active corrupt body files are isolated and skipped so they never crash main-chain operations.
    * - Absorbing any external revision or body change invalidates `undoStack` and `redoStack`.
    */
   reload(): boolean {
+    if (this.readSnapshotDepth > 0) {
+      return false
+    }
     const revChanged = this.backend.getRevision() !== (this.graph.revision ?? 0)
     const { activeChangedIds, nonActiveChangedIds, sqliteIndexChanged } = this.detectExternalBodyChanges()
     if (!revChanged && !sqliteIndexChanged && activeChangedIds.length === 0 && nonActiveChangedIds.length === 0) {
@@ -2023,6 +2045,16 @@ export class ContextWorkspaceStore {
     if (!node.bodyFile) {
       const cached = this.bodies.get(nodeId)
       return cached ? structuredClone(cached) : undefined
+    }
+    if (this.readSnapshotDepth > 0) {
+      const cached = this.bodies.get(nodeId)
+      if (cached !== undefined) return structuredClone(cached)
+      const body = this.backend.readNodeBody(nodeId, { syncExternal: false })
+      if (body !== undefined) {
+        this.bodies.set(nodeId, structuredClone(body))
+        return structuredClone(body)
+      }
+      return undefined
     }
     const prevHash = this.bodyContentHashes.get(nodeId)
     const body = this.backend.readNodeBody(nodeId, { syncExternal: true })
@@ -2126,7 +2158,7 @@ export class ContextWorkspaceStore {
       ...(options.maxLiveFileBytes !== undefined ? { maxLiveFileBytes: options.maxLiveFileBytes } : {}),
       ...(options.onBodyFileRead !== undefined ? { onBodyFileRead: options.onBodyFileRead } : {}),
       ...(options.onActiveViewCacheRead !== undefined ? { onActiveViewCacheRead: options.onActiveViewCacheRead } : {}),
-      syncActiveFiles: true,
+      syncActiveFiles: this.readSnapshotDepth === 0,
       onExternalBodyAbsorbed: () => {
         externalAbsorbed = true
       },
@@ -2211,13 +2243,7 @@ export class ContextWorkspaceStore {
       }
     }
 
-    ensureGraphSlotIds(nextGraph)
-    validateWorkspaceGraph(
-      nextGraph,
-      (id) => nextBodies.get(id),
-      untouchedBodyNodeIds.size > 0 ? { skipBodyValidationNodeIds: untouchedBodyNodeIds } : undefined,
-    )
-
+    const isPureCursorSwitch = ops.every((op) => op.type === 'cursor.set')
     const recordUndo = options?.recordUndo !== false
     const combinedUndo = recordUndo ? [...this.undoStack, prevSnapshot] : this.undoStack
     const evictedUndoSnapshots =
@@ -2225,11 +2251,56 @@ export class ContextWorkspaceStore {
         ? combinedUndo.slice(0, combinedUndo.length - MAX_UNDO_HISTORY)
         : []
     const nextUndoStack = recordUndo ? combinedUndo.slice(-MAX_UNDO_HISTORY) : this.undoStack
-    const preserveRelPaths = this.collectPreservedBodyFiles(nextUndoStack, [])
     const discardedSnapshots: WorkspaceSnapshot[] = [
       ...this.redoStack,
       ...evictedUndoSnapshots,
     ]
+
+    if (
+      isPureCursorSwitch
+      && discardedSnapshots.length === 0
+      && typeof this.backend.commitCursorOnly === 'function'
+    ) {
+      const prevRevision = this.graph.revision ?? 0
+      nextGraph.revision = prevRevision + 1
+      try {
+        this.backend.commitCursorOnly(
+          prevRevision,
+          nextGraph.revision,
+          nextGraph.activeCursor,
+          options?.beforeCommitTx ? () => options.beforeCommitTx!([]) : undefined,
+        )
+      } catch (err) {
+        if (err instanceof SqliteConflictError) {
+          throw new ContextConflictError(
+            `Revision conflict: expected ${err.expectedRevision}, actual ${err.actualRevision}`,
+          )
+        }
+        throw err
+      }
+      this.cursorEpoch += 1
+      this.graph = nextGraph
+      if (recordUndo) {
+        this.undoStack = nextUndoStack
+      }
+      this.redoStack = []
+      return {
+        ...(lastCreatedId !== undefined ? { createdId: lastCreatedId } : {}),
+        createdIds,
+        ...(lastMeta !== undefined ? { meta: lastMeta } : {}),
+        ...(opMetas.some((m) => m !== undefined) ? { opMetas } : {}),
+        graph: structuredClone(this.graph),
+      }
+    }
+
+    ensureGraphSlotIds(nextGraph)
+    validateWorkspaceGraph(
+      nextGraph,
+      (id) => nextBodies.get(id),
+      untouchedBodyNodeIds.size > 0 ? { skipBodyValidationNodeIds: untouchedBodyNodeIds } : undefined,
+    )
+
+    const preserveRelPaths = this.collectPreservedBodyFiles(nextUndoStack, [])
 
     nextGraph.revision = (this.graph.revision ?? 0) + 1
     const { stamps: newStamps, contentHashes: newContentHashes } = this.persistGraphDraft(

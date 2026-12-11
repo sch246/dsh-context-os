@@ -50,10 +50,11 @@ import {
   type UngroupTarget,
 } from './ContextBlock.tsx'
 import css from './ContextOS.module.css'
-import { FoldPeekModal } from './FoldPeekModal.tsx'
+import { useContextHighlight, type FlowRangeSelectTarget } from './highlight.ts'
+import { InlineBranchRow } from './InlineBranchRow.tsx'
+import { InlineCompressEditor, type InlineCompressForkItem } from './InlineCompressEditor.tsx'
 import { getLiveNodeIndexForSnapshot } from './native-adapters.ts'
 import { RunTraceDrawer } from './RunTraceDrawer.tsx'
-import { SummarizeDialog } from './SummarizeDialog.tsx'
 import { selectionScopeKey, TempSelectionStickyRail } from './TempSelectionStickyRail.tsx'
 import type {
   BlockEditPayload,
@@ -543,6 +544,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
   const editable = state.capabilities?.editable !== false && !running
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const highlight = useContextHighlight()
 
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -568,7 +570,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   } | null>(null)
   const [pendingForceDelete, setPendingForceDelete] = useState<PendingForceDelete | null>(null)
   const [pendingCrossBranchDelete, setPendingCrossBranchDelete] = useState<PendingCrossBranchDelete | null>(null)
-  const [peekFoldId, setPeekFoldId] = useState<string | null>(null)
   const [hasClipboard, setHasClipboard] = useState<boolean>(() => hasContextClipboard())
   const [jumpFlashId, setJumpFlashId] = useState<string | null>(null)
   const [seamDrag, setSeamDrag] = useState<ScopedSeamDrag | null>(null)
@@ -2142,7 +2143,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       if (e.key === 'Escape') {
         if (pendingCrossBranchDelete) { setPendingCrossBranchDelete(null); return }
         if (pendingForceDelete) { setPendingForceDelete(null); return }
-        if (peekFoldId) { setPeekFoldId(null); return }
         if (summarizeTarget) { setSummarizeTarget(null); return }
         if (tracesOpen) { setTracesOpen(false); return }
         if (editingTarget) { setEditingTarget(null); return }
@@ -2229,7 +2229,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       window.removeEventListener('paste', onPaste)
     }
   }, [
-    pendingCrossBranchDelete, pendingForceDelete, peekFoldId, summarizeTarget, tracesOpen,
+    pendingCrossBranchDelete, pendingForceDelete, summarizeTarget, tracesOpen,
     editingTarget, inlineEditingSubgroupKey,
     activeGroupEdit, busy, selectedIdentity, activeSelection, editable,
     state.undoRedo.canUndo, state.undoRedo.canRedo, hoveredSeam, seamAnchor, committedItems,
@@ -2285,21 +2285,345 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     return `片段「${node.title || node.kind}」已钉住保护 📌。确定要强制删除吗？`
   }, [pendingForceDelete])
 
-  const rootSelection =
-    activeSelection && activeSelection.scope.kind === 'root' && activeSelection.placementIds && activeSelection.foldIds && activeSelection.targetIds
-      ? {
-          ...activeSelection,
-          placementIds: activeSelection.placementIds,
-          foldIds: activeSelection.foldIds,
-          targetIds: activeSelection.targetIds,
+  const rootSelection = useMemo(
+    () =>
+      activeSelection && activeSelection.scope.kind === 'root' && activeSelection.placementIds && activeSelection.foldIds && activeSelection.targetIds
+        ? {
+            ...activeSelection,
+            placementIds: activeSelection.placementIds,
+            foldIds: activeSelection.foldIds,
+            targetIds: activeSelection.targetIds,
+          }
+        : null,
+    [activeSelection],
+  )
+
+  const inlineCompressCoverage = useMemo(() => {
+    if (!summarizeTarget) return null
+    const pidSet = new Set(summarizeTarget.placementIds)
+    const fidSet = new Set(summarizeTarget.foldIds ?? [])
+    const targetIdSet = new Set(summarizeTarget.targetIds ?? [])
+
+    const coveredItemIndices = new Set<number>()
+    const coveredOccurrenceKeys = new Set<string>()
+    const coveredPlacementIds = new Set<string>(summarizeTarget.placementIds)
+    const coveredFoldIds = new Set<string>(summarizeTarget.foldIds ?? [])
+    const crossedForkIds = new Set<string>()
+    const pinnedNodes: ChainNodeView[] = []
+    let entryFork: InlineCompressForkItem | null = null
+    const internalForks: InlineCompressForkItem[] = []
+    const seenDraftForkIds = new Set<string>()
+    let firstCoveredIdx = -1
+    let firstCoveredOccurrenceKey: string | null = null
+
+    effectiveReconciledItems.forEach((item, flowIdx) => {
+      if (item.kind !== 'committed') return
+      const node = item.node
+      const fid = node.fold?.foldId ?? node.foldId
+      const pid = node.placementId
+      const itemKey = fid ? `fold:${fid}` : item.occurrenceKey
+      const matched =
+        (pid !== undefined && (pidSet.has(pid) || targetIdSet.has(pid)))
+        || (fid !== undefined && (fidSet.has(fid) || targetIdSet.has(`fold:${fid}`) || targetIdSet.has(fid)))
+      if (!matched) return
+
+      const isFirstCovered = firstCoveredIdx < 0
+      if (isFirstCovered) {
+        firstCoveredIdx = flowIdx
+        firstCoveredOccurrenceKey = item.occurrenceKey
+      }
+      coveredItemIndices.add(flowIdx)
+      coveredOccurrenceKeys.add(itemKey)
+      coveredOccurrenceKeys.add(item.occurrenceKey)
+      if (pid) coveredPlacementIds.add(pid)
+      if (fid) coveredFoldIds.add(fid)
+      if (node.fold?.coveredPlacementIds) {
+        for (const cpid of node.fold.coveredPlacementIds) coveredPlacementIds.add(cpid)
+      }
+      if (node.siblings && node.siblings.total > 1) {
+        const forkId = node.siblings.parentId ?? '__root__'
+        crossedForkIds.add(forkId)
+        if (!seenDraftForkIds.has(forkId)) {
+          seenDraftForkIds.add(forkId)
+          const forkItem: InlineCompressForkItem = {
+            forkPlacementId: forkId,
+            items: node.siblings.items,
+            activeIndex: node.siblings.activeIndex,
+            ...(node.title ? { forkTitle: node.title } : {}),
+          }
+          if (isFirstCovered && entryFork === null) {
+            entryFork = forkItem
+          } else {
+            internalForks.push(forkItem)
+          }
         }
-      : null
+      }
+      if (node.fold?.crossedBranches) {
+        for (const cb of node.fold.crossedBranches) {
+          crossedForkIds.add(cb.forkPlacementId)
+          if (!seenDraftForkIds.has(cb.forkPlacementId)) {
+            seenDraftForkIds.add(cb.forkPlacementId)
+            const activeIdx = cb.activeSiblingId
+              ? Math.max(0, cb.siblings.findIndex((s) => s.id === cb.activeSiblingId))
+              : 0
+            internalForks.push({
+              forkPlacementId: cb.forkPlacementId,
+              items: cb.siblings,
+              activeIndex: activeIdx,
+              ...(cb.forkNodeTitle ? { forkTitle: cb.forkNodeTitle } : {}),
+            })
+          }
+        }
+      }
+      if (node.fold && node.fold.pinnedChildren.length > 0) {
+        for (const pc of node.fold.pinnedChildren) pinnedNodes.push(pc)
+      } else if (hasPinnedRecursiveView(node)) {
+        pinnedNodes.push(node)
+      }
+    })
+
+    const activeTipPid =
+      state.graph?.activeCursor.kind === 'placement'
+        ? state.graph.activeCursor.placementId
+        : [...committedItems].reverse().find((it) => it.node.placementId)?.node.placementId ?? null
+
+    return {
+      firstCoveredIdx,
+      firstCoveredOccurrenceKey,
+      coveredItemIndices,
+      coveredOccurrenceKeys,
+      coveredPlacementIds,
+      coveredFoldIds,
+      crossedForkIds,
+      entryFork: entryFork as InlineCompressForkItem | null,
+      internalForks,
+      pinnedNodes,
+      commitTipPlacementId: activeTipPid,
+    }
+  }, [summarizeTarget, effectiveReconciledItems, state.graph?.activeCursor, committedItems])
+
+  // Collect forkPlacementIds already owned by un-drafted top-level folds (or the active inline draft)
+  // so exit forks of a fold are NEVER duplicated on the next top-level sibling block (P1-1 / P5-7).
+  const claimedForkIdsByFolds = useMemo(() => {
+    const claimed = new Set<string>()
+    effectiveReconciledItems.forEach((item, flowIdx) => {
+      if (item.kind !== 'committed') return
+      if (summarizeTarget !== null && inlineCompressCoverage?.coveredItemIndices.has(flowIdx)) return
+      if (item.node.fold?.crossedBranches) {
+        for (const cb of item.node.fold.crossedBranches) {
+          claimed.add(cb.forkPlacementId)
+        }
+      }
+    })
+    return claimed
+  }, [effectiveReconciledItems, summarizeTarget, inlineCompressCoverage])
+
+  const claimedForkIdsByDraft = useMemo(() => {
+    const claimed = new Set<string>()
+    if (summarizeTarget !== null && inlineCompressCoverage) {
+      for (const f of inlineCompressCoverage.internalForks) {
+        claimed.add(f.forkPlacementId)
+      }
+    }
+    return claimed
+  }, [summarizeTarget, inlineCompressCoverage])
+
+  // Sync top-level selection, inline compression draft, and action preview into unified highlight layer.
+  // Depend ONLY on stable setter callbacks (never the controller object) to prevent render loops (P0-1).
+  const {
+    setSelection,
+    setDraftFold,
+    setActionPreview,
+    requestBranchSwitch,
+    registerSelectFlowRange,
+  } = highlight
+
+  const handleFallbackSwitchBranch = useCallback((tipPlacementId: string) => {
+    requestBranchSwitch({
+      source: 'flow',
+      forkPlacementId: '',
+      fromIndex: -1,
+      toIndex: 0,
+      tipPlacementId,
+    })
+  }, [requestBranchSwitch])
+
+  // Respond to right-rail double-click on a bar: select the matching contiguous top-level range in flow.
+  const handleSelectFlowRange = useCallback((target: FlowRangeSelectTarget) => {
+    if (!editable || committedItems.length === 0 || summarizeTarget !== null) return
+    const occSet = new Set(target.occurrenceKeys)
+    const pidSet = new Set(target.placementIds)
+    const foldSet = new Set(target.foldIds)
+    if (occSet.size === 0 && pidSet.size === 0 && foldSet.size === 0) return
+
+    const matchesNodeRecursivePinned = (node: ChainNodeView): boolean => {
+      if (node.placementId && pidSet.has(node.placementId)) return true
+      if (node.fold?.coveredPlacementIds?.some((pid) => pidSet.has(pid))) return true
+      if (node.fold?.pinnedChildren?.some(matchesNodeRecursivePinned)) return true
+      return false
+    }
+
+    const rawMatched: number[] = []
+    for (let i = 0; i < committedItems.length; i += 1) {
+      const ci = committedItems[i]!
+      const node = ci.node
+      if (!getRootTargetId(node)) continue
+      const fid = node.fold?.foldId ?? node.foldId
+      const itemKey = fid ? `fold:${fid}` : ci.occurrenceKey
+      const hit =
+        occSet.has(ci.occurrenceKey)
+        || occSet.has(itemKey)
+        || (node.placementId !== undefined && pidSet.has(node.placementId))
+        || (fid !== undefined && foldSet.has(fid))
+        || (node.fold !== undefined && matchesNodeRecursivePinned(node))
+      if (hit) rawMatched.push(i)
+    }
+    if (rawMatched.length === 0) return
+
+    // Automatically skip protected system/runtime-context headers when non-system blocks exist in the match
+    const nonSystemMatched = rawMatched.filter((i) => {
+      const kind = committedItems[i]?.node.kind
+      return kind !== 'system' && kind !== 'runtime-context'
+    })
+    const effectiveMatched = nonSystemMatched.length > 0 ? nonSystemMatched : rawMatched
+    const startIdx = effectiveMatched[0]!
+    const endIdx = effectiveMatched[effectiveMatched.length - 1]!
+
+    // Keep single-focus cleanliness: close any open single-block inline editor when selecting a flow range
+    setEditingTarget(null)
+    setInlineEditingSubgroupKey(null)
+    if (
+      activeGroupEditRef.current
+      && Object.keys(activeGroupEditRef.current.pendingChildPatches).length === 0
+      && Object.keys(activeGroupEditRef.current.pendingSubgroupTitles).length === 0
+    ) {
+      updateActiveGroupEdit(null)
+    }
+
+    const rootScope: SelectionScope = { kind: 'root' }
+    selectRangeInScope(rootScope, startIdx, endIdx)
+    setShiftAnchor(buildShiftAnchor(rootScope, 'root', committedItems[startIdx]?.node, startIdx))
+    setSeamAnchor(null)
+
+    // Smoothly ensure the start of the selected range is comfortably visible in the scroll viewport
+    const startEl = rootRef.current?.querySelector<HTMLElement>(`[data-top-block-index="${startIdx}"]`)
+    if (startEl) {
+      const scroller = startEl.closest<HTMLElement>('[data-conversation-scroll]')
+      const rect = startEl.getBoundingClientRect()
+      const viewTop = scroller ? scroller.getBoundingClientRect().top : 0
+      const viewBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight
+      const completelyOutside = rect.bottom < viewTop + 24 || rect.top > viewBottom - 24
+      const clippedNearEdge = rect.top < viewTop + 44 || rect.top > viewBottom - 72
+      if (completelyOutside) {
+        startEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      } else if (clippedNearEdge) {
+        startEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      }
+    }
+  }, [
+    editable,
+    committedItems,
+    summarizeTarget,
+    selectRangeInScope,
+    buildShiftAnchor,
+    updateActiveGroupEdit,
+  ])
+
+  useEffect(() => {
+    registerSelectFlowRange(handleSelectFlowRange)
+    return () => {
+      registerSelectFlowRange(null)
+    }
+  }, [registerSelectFlowRange, handleSelectFlowRange])
+
+  useEffect(() => {
+    if (!rootSelection || summarizeTarget !== null) {
+      setSelection(null)
+      return
+    }
+    const occKeys = new Set<string>()
+    for (let i = rootSelection.start; i <= rootSelection.end; i += 1) {
+      const ci = committedItems[i]
+      if (!ci) continue
+      const fid = ci.node.fold?.foldId ?? ci.node.foldId
+      occKeys.add(ci.occurrenceKey)
+      if (fid) occKeys.add(`fold:${fid}`)
+    }
+    setSelection({
+      occurrenceKeys: occKeys,
+      placementIds: new Set(rootSelection.placementIds),
+      foldIds: new Set(rootSelection.foldIds),
+    })
+  }, [setSelection, rootSelection, committedItems, summarizeTarget])
+
+  useEffect(() => {
+    if (!inlineCompressCoverage) {
+      setDraftFold(null)
+      return
+    }
+    setDraftFold({
+      coveredOccurrenceKeys: inlineCompressCoverage.coveredOccurrenceKeys,
+      coveredPlacementIds: inlineCompressCoverage.coveredPlacementIds,
+      coveredFoldIds: inlineCompressCoverage.coveredFoldIds,
+      crossedForkIds: inlineCompressCoverage.crossedForkIds,
+      firstCoveredOccurrenceKey: inlineCompressCoverage.firstCoveredOccurrenceKey,
+      commitTipPlacementId: inlineCompressCoverage.commitTipPlacementId,
+    })
+  }, [setDraftFold, inlineCompressCoverage])
+
+  useEffect(() => {
+    if (tempGroupPreview !== null) {
+      setActionPreview({ targetKey: null, inSelection: true, intent: tempGroupPreview })
+    } else if (hoverPreview !== null && hoverPreview.intent !== null) {
+      setActionPreview({ targetKey: hoverPreview.key, inSelection: false, intent: hoverPreview.intent })
+    } else {
+      setActionPreview(null)
+    }
+  }, [setActionPreview, hoverPreview, tempGroupPreview])
+
+  useEffect(() => () => {
+    setSelection(null)
+    setDraftFold(null)
+    setActionPreview(null)
+  }, [setSelection, setDraftFold, setActionPreview])
+
+  const handleConfirmInlineFold = useCallback(async (summaryTitle: string, summaryText: string) => {
+    if (!summarizeTarget) return
+    setBusy(true)
+    setActionError(null)
+    try {
+      const res = await applyContextOp(
+        sessionId,
+        {
+          type: 'range.fold',
+          placementIds: summarizeTarget.placementIds,
+          ...(summarizeTarget.foldIds && summarizeTarget.foldIds.length > 0
+            ? { foldIds: summarizeTarget.foldIds }
+            : {}),
+          ...(summarizeTarget.targetIds && summarizeTarget.targetIds.length > 0
+            ? { targetIds: summarizeTarget.targetIds }
+            : {}),
+          summaryTitle,
+          summaryText,
+          respectPinned: true,
+        },
+        { expectedRevision: summarizeTarget.baseRevision },
+      )
+      setState(res.state)
+      setSummarizeTarget(null)
+      setSelectedIdentity(null)
+      showToast('已折叠为摘要')
+    } finally {
+      setBusy(false)
+    }
+  }, [sessionId, setState, showToast, summarizeTarget])
 
   return (
     <div
       ref={rootRef}
       className={css.flowRoot}
       data-context-os-flow="true"
+      data-context-flow-root="true"
       onClick={(e) => {
         if (justFinishedDragRef.current) return
         if (rootRef.current && e.target instanceof Node && !rootRef.current.contains(e.target)) return
@@ -2333,7 +2657,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       {toast && <div className={css.toast} data-text-interaction-exclude="">{toast}</div>}
 
       {/* Independent stage-level overlay sticky handle for top-level multi-select ranges */}
-      {rootSelection && (
+      {rootSelection && summarizeTarget === null && (
         <TempSelectionStickyRail
           stageRef={rootRef}
           scopeKey="root"
@@ -2379,19 +2703,61 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
       {/* Strictly ordered top-level reading anchors for ChatViewport.readVisibleTurn() (②) */}
       <div className={css.flowList} data-chat-read-anchors="true">
-        {effectiveReconciledItems.map((item) => {
+        {effectiveReconciledItems.flatMap((item, flowIdx): ReactElement[] => {
           if (item.kind === 'live-native') {
             const readingTurn = turnByOccurrenceKey?.get(item.occurrenceKey)
               ?? turnByOccurrenceKey?.get(item.chatNodeKey)
-            return (
+            return [
               <ChatNodeSeat
                 {...seatProps}
                 key={item.occurrenceKey}
                 nodeKey={item.chatNodeKey}
                 readingTurn={readingTurn}
                 bypassProcessFolding
-              />
+              />,
+            ]
+          }
+
+          // P5-5: Converge selected range in place into the inline context compression editor
+          if (summarizeTarget !== null && inlineCompressCoverage?.coveredItemIndices.has(flowIdx)) {
+            if (flowIdx !== inlineCompressCoverage.firstCoveredIdx) {
+              return []
+            }
+            const draftEntryFork =
+              inlineCompressCoverage.entryFork
+              && !claimedForkIdsByFolds.has(inlineCompressCoverage.entryFork.forkPlacementId)
+                ? inlineCompressCoverage.entryFork
+                : null
+            const draftElements: ReactElement[] = []
+            if (draftEntryFork) {
+              draftElements.push(
+                <InlineBranchRow
+                  key={`fork:${draftEntryFork.forkPlacementId}`}
+                  forkPlacementId={draftEntryFork.forkPlacementId}
+                  items={draftEntryFork.items}
+                  activeIndex={draftEntryFork.activeIndex}
+                  {...(draftEntryFork.forkTitle !== undefined ? { forkTitle: draftEntryFork.forkTitle } : {})}
+                  disabled={busy || loading}
+                  onSelectTip={handleFallbackSwitchBranch}
+                />,
+              )
+            }
+            draftElements.push(
+              <InlineCompressEditor
+                key={`inline-compress:${summarizeTarget.baseRevision}`}
+                sessionId={sessionId}
+                placementIds={summarizeTarget.placementIds}
+                {...(summarizeTarget.targetIds ? { targetIds: summarizeTarget.targetIds } : {})}
+                {...(summarizeTarget.foldIds ? { foldIds: summarizeTarget.foldIds } : {})}
+                pinnedCount={summarizeTarget.pinnedCount}
+                pinnedNodes={inlineCompressCoverage.pinnedNodes}
+                crossedForks={inlineCompressCoverage.internalForks}
+                onSelectBranchTip={handleFallbackSwitchBranch}
+                onCancel={() => setSummarizeTarget(null)}
+                onConfirmFold={handleConfirmInlineFold}
+              />,
             )
+            return draftElements
           }
 
           const idx = item.topIndex
@@ -2418,7 +2784,30 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
             ? `fold:${item.node.fold?.foldId ?? item.node.foldId}`
             : item.occurrenceKey
 
-          return (
+          const topLevelForkId =
+            item.node.siblings && item.node.siblings.total > 1
+              ? (item.node.siblings.parentId ?? '__root__')
+              : null
+          const rowElements: ReactElement[] = []
+          if (
+            topLevelForkId !== null
+            && !claimedForkIdsByFolds.has(topLevelForkId)
+            && !claimedForkIdsByDraft.has(topLevelForkId)
+          ) {
+            rowElements.push(
+              <InlineBranchRow
+                key={`fork:${topLevelForkId}`}
+                forkPlacementId={topLevelForkId}
+                items={item.node.siblings!.items}
+                activeIndex={item.node.siblings!.activeIndex}
+                forkTitle={item.node.title}
+                disabled={busy || loading}
+                onSelectTip={handleFallbackSwitchBranch}
+              />,
+            )
+          }
+
+          rowElements.push(
             <ContextBlock
               key={itemKey}
               sessionId={sessionId}
@@ -2483,9 +2872,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               baseRevision={state.revision}
               onBlockClick={handleBlockClick}
               onRecordShiftAnchor={handleRecordShiftAnchor}
-              onSwitchBranch={(tipPid) =>
-                void applyOp({ type: 'cursor.set', cursor: { kind: 'placement', placementId: tipPid } })
-              }
+              onSwitchBranch={handleFallbackSwitchBranch}
               onTogglePin={handleTogglePin}
               onUngroup={handleUngroup}
               onSummarizePlacement={(pid, pinnedCount) =>
@@ -2496,7 +2883,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               onDeleteGroupChild={handleDeleteGroupChild}
               onUnfoldSummary={(pid) => void applyOp({ type: 'range.unfold', summaryPlacementId: pid })}
               onUnfoldFold={(fid) => void handleUnfoldFold(fid)}
-              onPeekFold={(fid) => setPeekFoldId(fid)}
               onSummarizeFold={(fid, pinnedCount) =>
                 setSummarizeTarget({
                   placementIds: [],
@@ -2514,9 +2900,25 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               onCopySelection={handleCopySelection}
               onBatchDeleteSelection={handleBatchDeleteSelection}
               onClearSelection={handleClearSelection}
-            />
+            />,
           )
+          return rowElements
         })}
+
+        {/* Fallback: if summarizeTarget did not match any visible index (edge case), render inline editor at tail */}
+        {summarizeTarget !== null && (inlineCompressCoverage === null || inlineCompressCoverage.firstCoveredIdx < 0) && (
+          <InlineCompressEditor
+            key={`inline-compress-tail:${summarizeTarget.baseRevision}`}
+            sessionId={sessionId}
+            placementIds={summarizeTarget.placementIds}
+            {...(summarizeTarget.targetIds ? { targetIds: summarizeTarget.targetIds } : {})}
+            {...(summarizeTarget.foldIds ? { foldIds: summarizeTarget.foldIds } : {})}
+            pinnedCount={summarizeTarget.pinnedCount}
+            pinnedNodes={inlineCompressCoverage?.pinnedNodes ?? []}
+            onCancel={() => setSummarizeTarget(null)}
+            onConfirmFold={handleConfirmInlineFold}
+          />
+        )}
 
         {/* Shared native pending echoes and running status tail */}
         {pendingInputs.map((item) =>
@@ -2542,46 +2944,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           <RunningStatus key="running" startTime={runningStartTime} paused={disconnected} holding={holding} t={t} />
         )}
       </div>
-
-      {summarizeTarget && (
-        <SummarizeDialog
-          sessionId={sessionId}
-          placementIds={summarizeTarget.placementIds}
-          {...(summarizeTarget.targetIds ? { targetIds: summarizeTarget.targetIds } : {})}
-          {...(summarizeTarget.foldIds ? { foldIds: summarizeTarget.foldIds } : {})}
-          pinnedCount={summarizeTarget.pinnedCount}
-          onCancel={() => setSummarizeTarget(null)}
-          onConfirmFold={async (summaryTitle, summaryText) => {
-            setBusy(true)
-            setActionError(null)
-            try {
-              const res = await applyContextOp(
-                sessionId,
-                {
-                  type: 'range.fold',
-                  placementIds: summarizeTarget.placementIds,
-                  ...(summarizeTarget.foldIds && summarizeTarget.foldIds.length > 0
-                    ? { foldIds: summarizeTarget.foldIds }
-                    : {}),
-                  ...(summarizeTarget.targetIds && summarizeTarget.targetIds.length > 0
-                    ? { targetIds: summarizeTarget.targetIds }
-                    : {}),
-                  summaryTitle,
-                  summaryText,
-                  respectPinned: true,
-                },
-                { expectedRevision: summarizeTarget.baseRevision },
-              )
-              setState(res.state)
-              setSummarizeTarget(null)
-              setSelectedIdentity(null)
-              showToast('已折叠为摘要')
-            } finally {
-              setBusy(false)
-            }
-          }}
-        />
-      )}
 
       {pendingCrossBranchDelete !== null && (
         <Modal
@@ -2628,21 +2990,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               : '。'}
           </p>
         </Modal>
-      )}
-
-      {peekFoldId !== null && (
-        <FoldPeekModal
-          sessionId={sessionId}
-          foldId={peekFoldId}
-          editable={editable}
-          busy={busy || loading}
-          t={t}
-          onClose={() => setPeekFoldId(null)}
-          onSwitchBranch={(tipPid) =>
-            void applyOp({ type: 'cursor.set', cursor: { kind: 'placement', placementId: tipPid } })
-          }
-          onUnfold={(fid) => handleUnfoldFold(fid)}
-        />
       )}
 
       {pendingForceDelete !== null && (

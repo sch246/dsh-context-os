@@ -16,7 +16,6 @@ import {
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import {
   IconApiOutlineRegular,
-  IconBranchOutlineRegular,
   IconBrowseOutlineRegular,
   IconChevronDownOutlineRegular,
   IconChevronUpOutlineRegular,
@@ -25,7 +24,6 @@ import {
   IconDeliverDocRegular,
   IconDragHandleOutlineRegular,
   IconEditOutlineRegular,
-  IconEyeOutlineRegular,
   IconLayersOutlineRegular,
   IconListPenOutlineRegular,
   IconPinFillRegular,
@@ -51,7 +49,8 @@ import {
   BlockEditor,
   type ToolExchangeEditFocus,
 } from './BlockEditor.tsx'
-import { BranchDots } from './BranchDots.tsx'
+import { InlineBranchRow } from './InlineBranchRow.tsx'
+import { resolveBlockHighlight, useContextHighlight } from './highlight.ts'
 import css from './ContextOS.module.css'
 import { EditActionCluster, type DeletePopoverPlacement } from './EditActionCluster.tsx'
 import {
@@ -589,6 +588,165 @@ const ControlledToolCallSlot = memo(function ControlledToolCallSlot({
   )
 })
 
+function firstPinnedPreviewLine(node: ChainNodeView): string {
+  const raw = (node.effectiveText ?? node.body.text ?? '').trim()
+  const firstLine = raw
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l.length > 0)
+  const title = node.title.trim()
+  if (node.kind === 'user' || node.kind === 'assistant' || node.kind === 'note') {
+    const candidate = firstLine || title
+    if (!candidate) return '(空)'
+    return candidate.length > 96 ? `${candidate.slice(0, 95)}…` : candidate
+  }
+  const candidate = title || firstLine
+  if (!candidate) return kindLabel(node.kind)
+  return candidate.length > 96 ? `${candidate.slice(0, 95)}…` : candidate
+}
+
+function collectPinnedPlacementIdsRecursive(nodes: readonly ChainNodeView[], out: Set<string>): void {
+  for (const child of nodes) {
+    if (child.placementId) out.add(child.placementId)
+    if (child.fold?.coveredPlacementIds) {
+      for (const pid of child.fold.coveredPlacementIds) out.add(pid)
+    }
+    if (child.fold?.pinnedChildren?.length) {
+      collectPinnedPlacementIdsRecursive(child.fold.pinnedChildren, out)
+    }
+  }
+}
+
+/**
+ * Level 1 -> Level 2 collapsible row for a pinned item inside an expanded compression fold.
+ * - Level 1: compact single-line preview row (`📌` + kind badge + one-line snippet + chevron);
+ *            does NOT emit a black bar on the right rail.
+ * - Level 2: expands the full original ContextBlock below and notifies the right rail via
+ *            `setPinnedItemExpanded(placementId, true)` so pinned user messages appear on the rail.
+ */
+const FoldPinnedItemRow = memo(function FoldPinnedItemRow({
+  pinnedChild,
+  pinnedOccKey,
+  pinnedStepPath,
+  pIdx,
+  parentFoldId,
+  parentNodeId,
+  parentProps,
+}: {
+  readonly pinnedChild: ChainNodeView
+  readonly pinnedOccKey: string
+  readonly pinnedStepPath: readonly ChildStepRef[]
+  readonly pIdx: number
+  readonly parentFoldId: string
+  readonly parentNodeId: string
+  readonly parentProps: ContextBlockProps
+}): ReactElement {
+  const [expanded, setExpanded] = useState(false)
+  const rowRef = useRef<HTMLDivElement | null>(null)
+  const { setPinnedItemExpanded, flipRegistry } = useContextHighlight()
+  const pinnedPlacementId = pinnedChild.placementId
+
+  useEffect(() => {
+    if (!pinnedPlacementId) return
+    setPinnedItemExpanded(pinnedPlacementId, expanded)
+    return () => {
+      setPinnedItemExpanded(pinnedPlacementId, false)
+    }
+  }, [pinnedPlacementId, expanded, setPinnedItemExpanded])
+
+  const ownerPid = `fold:${parentFoldId}`
+  const childCollapseKey = makeBlockCollapseKey(pinnedChild, true, ownerPid, pinnedStepPath)
+  const previewText = firstPinnedPreviewLine(pinnedChild)
+
+  const handleToggleExpand = (): void => {
+    const flowRoot = (rowRef.current?.closest('[data-context-flow-root]') as HTMLElement | null) ?? rowRef.current
+    flipRegistry.snapshot(flowRoot)
+    const nextExpanded = !expanded
+    if (nextExpanded && !pinnedChild.fold && parentProps.collapsedMap[childCollapseKey] === undefined) {
+      parentProps.onSetCollapsed(childCollapseKey, false)
+    }
+    setExpanded(nextExpanded)
+  }
+
+  return (
+    <div
+      ref={rowRef}
+      className={css.foldPinnedItemWrap}
+      data-fold-pinned-item={pinnedChild.nodeId}
+      data-fold-pinned-expanded={expanded ? 'true' : 'false'}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className={css.foldPinnedCollapseRow}>
+        <button
+          type="button"
+          className={css.foldPinnedPinBtn}
+          aria-label="已钉住项（当前分支需先解压压缩块后才可取消钉住）"
+          title="当前分支需先解压压缩块后才可取消钉住"
+          onClick={(e) => {
+            e.stopPropagation()
+            parentProps.onShowToast?.('当前分支需先解压压缩块后才可取消钉住')
+          }}
+        >
+          <IconPinFillRegular size={12} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className={css.foldPinnedTrigger}
+          aria-expanded={expanded}
+          data-open={expanded || undefined}
+          title={expanded ? '收起钉住原文' : '点击展开钉住原文'}
+          onClick={(e) => {
+            e.stopPropagation()
+            handleToggleExpand()
+          }}
+        >
+          <span className={css.foldPinnedKindBadge}>{kindLabel(pinnedChild.kind)}</span>
+          <span className={css.foldPinnedPreviewText}>{previewText}</span>
+          <IconChevronDownOutlineRegular
+            size={12}
+            className={[
+              css.foldPinnedChevron,
+              expanded ? css.foldPinnedChevronOpen : '',
+            ].filter(Boolean).join(' ')}
+            aria-hidden="true"
+          />
+        </button>
+      </div>
+      {expanded && (
+        <div className={css.foldPinnedExpandedBody} data-fold-pinned-body={pinnedChild.nodeId}>
+          <ContextBlock
+            {...parentProps}
+            occurrenceKey={pinnedOccKey}
+            node={pinnedChild}
+            topIndex={undefined}
+            chatTurn={undefined}
+            afterPlacementId={null}
+            isLastTop={false}
+            isLastUser={false}
+            isLastAssistantInTurn={false}
+            insideGroup
+            inFoldPinned
+            ownerPlacementId={ownerPid}
+            childPath={[parentNodeId]}
+            childStepPath={pinnedStepPath}
+            childIndex={pIdx}
+            parentContainerId={parentNodeId}
+            blockScope={undefined}
+            blockIndex={undefined}
+            editable={false}
+            editingTarget={null}
+            groupEdit={null}
+            selectedPosition="none"
+            dragSelecting={false}
+            jumpFlashing={false}
+            previewIntent={null}
+          />
+        </div>
+      )}
+    </div>
+  )
+})
+
 export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps): ReactElement {
   const { components, utils: hostUtils, styles } = useHostKit()
   const { CompactionItem, MessageIconActions } = components
@@ -613,22 +771,22 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     onBlockClick, onRecordShiftAnchor,
     onSwitchBranch, onTogglePin, onUngroup, onSummarizePlacement,
     onCopyNodes, onDeletePlacement, onDeleteGroupChild, onUnfoldSummary,
-    onUnfoldFold, onPeekFold, onSummarizeFold, onShowToast, onHoverBlockPreview,
+    onUnfoldFold, onSummarizeFold, onShowToast, onHoverBlockPreview,
     onTempGroupPreviewChange, onSolidifySelection, onTogglePinSelection, onCopySelection,
     onBatchDeleteSelection, onClearSelection,
   } = props
 
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null)
-  const [foldBranchMenuOpen, setFoldBranchMenuOpen] = useState(false)
   const [foldEditTitle, setFoldEditTitle] = useState('')
   const [foldEditText, setFoldEditText] = useState('')
   const [dragging, setDragging] = useState(false)
   const [handleRetained, setHandleRetained] = useState(false)
 
+  const highlight = useContextHighlight()
+  const { branchSwitch, setFoldExpanded, setLinkedHover, clearLinkedHoverIfSource, flipRegistry } = highlight
   const blockRef = useRef<HTMLDivElement | null>(null)
   const childrenStageRef = useRef<HTMLDivElement | null>(null)
-  const foldBranchBtnRef = useRef<HTMLButtonElement | null>(null)
   const openTimerRef = useRef<number | null>(null)
   const closeTimerRef = useRef<number | null>(null)
   const handleLeaveTimerRef = useRef<number | null>(null)
@@ -828,6 +986,16 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   }, [isTurnProcessGroup, node.autoGroup?.durationMs, node.autoGroup?.turn, node.origin?.turn, nodeStore, liveNodeIndex])
 
   const isFoldBlock = node.kind === 'summary' && node.fold !== undefined
+  const foldIdForSync = isFoldBlock ? node.fold?.foldId : undefined
+  const foldExpandedForSync = isFoldBlock && !(isEditingThis ? false : collapsed)
+
+  useEffect(() => {
+    if (!foldIdForSync) return
+    setFoldExpanded(foldIdForSync, foldExpandedForSync)
+    return () => {
+      setFoldExpanded(foldIdForSync, false)
+    }
+  }, [foldIdForSync, foldExpandedForSync, setFoldExpanded])
 
   useEffect(() => {
     if (isFoldBlock && isEditingThis) {
@@ -966,8 +1134,12 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     if (effectiveBlockScope && effectiveBlockIndex !== undefined) {
       onRecordShiftAnchor(effectiveBlockScope, effectiveBlockIndex)
     }
+    if (isFoldBlock) {
+      const flowRoot = (blockRef.current?.closest('[data-context-flow-root]') as HTMLElement | null) ?? blockRef.current
+      flipRegistry.snapshot(flowRoot)
+    }
     toggleBlockDisclosure()
-  }, [clearMenuTimers, effectiveBlockScope, effectiveBlockIndex, editable, onBlockClick, onRecordShiftAnchor, toggleBlockDisclosure])
+  }, [clearMenuTimers, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, isFoldBlock, onBlockClick, onRecordShiftAnchor, toggleBlockDisclosure])
 
   const handleTriggerContextMenu = useCallback((e: MouseEvent<HTMLElement>) => {
     if (!hasHandleMenuItems) return
@@ -1014,25 +1186,32 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const rootDragLo = isRootDragActive ? Math.min(seamDragState.startSeam, seamDragState.currentSeam) : -1
   const rootDragHi = isRootDragActive ? Math.max(seamDragState.startSeam, seamDragState.currentSeam) : -1
 
+  const blockHighlight = resolveBlockHighlight(highlight.state, {
+    occurrenceKey,
+    ...(node.placementId !== undefined ? { placementId: node.placementId } : {}),
+    ...(node.fold?.foldId !== undefined ? { foldId: node.fold.foldId } : node.foldId !== undefined ? { foldId: node.foldId } : {}),
+    inSelection: selectedPosition !== 'none',
+    fallbackIntent: previewIntent,
+  })
+  const effectivePreviewIntent = blockHighlight.previewIntent
+
   // Single-block delete hover always shows the red delete preview outline (single trash click deletes directly);
   // green pinned shield applies to group-level protections (batch multi-select delete & summarize).
   const showShield = pinnedProtected && (
-    previewIntent === 'summarize'
-    || (previewIntent === 'delete' && selectedPosition !== 'none')
+    effectivePreviewIntent === 'summarize'
+    || (effectivePreviewIntent === 'delete' && selectedPosition !== 'none')
   )
   const overlayClass = showShield
     ? css.pinnedShield
-    : previewIntent === 'group' || previewIntent === 'edit'
+    : effectivePreviewIntent === 'group' || effectivePreviewIntent === 'edit'
       ? css.previewGroup
-      : previewIntent === 'summarize'
+      : effectivePreviewIntent === 'summarize'
         ? css.previewSummarize
-        : previewIntent === 'delete'
+        : effectivePreviewIntent === 'delete'
           ? css.previewDelete
-          : null
-
-  const branchDotsEl = !insideGroup && node.siblings && node.siblings.total > 1
-    ? <BranchDots siblings={node.siblings} disabled={busy} onSelectTip={onSwitchBranch} />
-    : null
+          : blockHighlight.isLinkedHover
+            ? css.previewLinkHover
+            : null
 
   const renderFragmentActionCluster = (
     editLabel: string,
@@ -1557,12 +1736,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           title: '用户',
           subtitle: firstLine,
           open: false,
-          rightControls: (
-            <>
-              {branchDotsEl}
-              {renderFragmentActionCluster('编辑')}
-            </>
-          ),
+          rightControls: renderFragmentActionCluster('编辑'),
         })
       ) : (
         <div
@@ -1583,7 +1757,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               text={preparedUser.text}
               time={node.updatedAt}
               clock="start"
-              leadingActions={branchDotsEl}
               trailingActions={renderMessageActionCluster('编辑', true, 'right')}
               t={t}
             />
@@ -1636,7 +1809,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
         >
           <div className={css.compactRowMain}>{rowEl}</div>
           <div className={css.compactRowRight} data-text-interaction-exclude="" onClick={(e) => e.stopPropagation()}>
-            {branchDotsEl}
             {renderFragmentActionCluster('编辑上下文')}
           </div>
         </div>
@@ -1651,12 +1823,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           title: '助手',
           subtitle: preview,
           open: false,
-          rightControls: (
-            <>
-              {branchDotsEl}
-              {renderFragmentActionCluster('编辑')}
-            </>
-          ),
+          rightControls: renderFragmentActionCluster('编辑'),
         })
       }
 
@@ -1694,7 +1861,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                 inspectCall,
                 forkAt,
                 loadImage,
-                ...(branchDotsEl !== null ? { leadingTailActions: branchDotsEl } : {}),
                 ...(editTailAction !== null ? { extraTailActions: editTailAction } : {}),
                 ...(trailingModelHint !== undefined ? { trailingTailActions: trailingModelHint } : {}),
                 ...(fallbackUsageAction !== undefined ? { fallbackUsageAction } : {}),
@@ -1735,7 +1901,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             )}
           </div>
           <div className={css.compactRowRight} data-text-interaction-exclude="" onClick={(e) => e.stopPropagation()}>
-            {branchDotsEl}
             {renderFragmentActionCluster('编辑思考')}
           </div>
         </div>
@@ -1770,7 +1935,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             )}
           </div>
           <div className={css.compactRowRight} data-text-interaction-exclude="" onClick={(e) => e.stopPropagation()}>
-            {branchDotsEl}
             {renderFragmentActionCluster('编辑工具')}
           </div>
         </div>
@@ -1799,7 +1963,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                 )}
               </div>
               <div className={css.compactRowRight} data-text-interaction-exclude="" onClick={(e) => e.stopPropagation()}>
-                {branchDotsEl}
                 {hasCalls ? (
                   canEditLocal && (
                     <Tooltip label={t('contextOs.editReasoningAndNotes')} side="bottom">
@@ -1852,7 +2015,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                       />
                     </div>
                     <div className={css.compactRowRight} data-text-interaction-exclude="" onClick={(e) => e.stopPropagation()}>
-                      {idx === 0 && nativeToolAssistant === null && branchDotsEl}
                       {idx === 0 ? (
                         renderFragmentActionCluster('编辑工具', () => openEditorWithFocus({ section: 'call', callId: entry.callId }))
                       ) : canEditLocal ? (
@@ -1886,12 +2048,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                 icon: <IconApiOutlineRegular size={14} />,
                 title: node.title || '工具交互',
                 open: !collapsed,
-                rightControls: (
-                  <>
-                    {branchDotsEl}
-                    {renderFragmentActionCluster('编辑工具')}
-                  </>
-                ),
+                rightControls: renderFragmentActionCluster('编辑工具'),
               })}
               {!collapsed && (
                 <div className={css.disclosureBody}>
@@ -1974,236 +2131,272 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               data-text-interaction-exclude=""
               onClick={(e) => e.stopPropagation()}
             >
-              {fold.crossedBranchCount > 0 && (
-                <>
-                  <button
-                    ref={foldBranchBtnRef}
-                    type="button"
-                    className={css.foldBranchBadge}
-                    data-fold-branch-badge="true"
-                    disabled={busy}
-                    aria-haspopup="menu"
-                    aria-expanded={foldBranchMenuOpen}
-                    title="查看并切换到压缩区间内的其他分支"
-                    onClick={() => setFoldBranchMenuOpen((v) => !v)}
-                  >
-                    <IconBranchOutlineRegular size={12} aria-hidden="true" />
-                    <span>{fold.crossedBranchCount} 处分支</span>
-                  </button>
-                  <PortalMenu
-                    open={foldBranchMenuOpen}
-                    anchorEl={foldBranchBtnRef.current}
-                    placement="bottom-end"
-                    gap={4}
-                    ariaLabel="压缩区间内的分支出口"
-                    onClose={() => setFoldBranchMenuOpen(false)}
-                  >
-                    {fold.crossedBranches.map((branch, bIdx) => (
-                      <div key={branch.forkPlacementId} className={css.foldBranchMenuGroup}>
-                        {bIdx > 0 && <div className={css.handleMenuSep} role="separator" />}
-                        <div className={css.foldBranchMenuTitle} title={branch.forkNodeTitle}>
-                          {branch.forkNodeTitle || '分叉点'}
-                        </div>
-                        {branch.siblings.map((sib) => {
-                          const isCurrent = branch.activeSiblingId === sib.id
-                          return (
-                            <button
-                              key={sib.id}
-                              type="button"
-                              role="menuitem"
-                              className={css.handleMenuItem}
-                              disabled={busy}
-                              onClick={() => {
-                                setFoldBranchMenuOpen(false)
-                                onSwitchBranch(sib.tipPlacementId)
-                              }}
-                            >
-                              <span className={css.foldBranchMenuItemLabel}>
-                                {sib.label || sib.title || sib.id}
-                              </span>
-                              {isCurrent && <span className={css.handleMenuMeta}>当前</span>}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    ))}
-                  </PortalMenu>
-                </>
-              )}
-
               {fold.stale && (
-                <span
-                  className={css.foldStaleBadge}
-                  data-fold-stale-badge="true"
-                  title="压缩原文在其他分支发生了改动或删除，不影响展开、编辑、查看原文或解压"
+                <Tooltip
+                  label={
+                    fold.missingSourceCount > 0
+                      ? `压缩原文在其他分支有改动或缺少 ${fold.missingSourceCount} 项，不影响展开、查看或解压`
+                      : '压缩原文在其他分支发生了改动，不影响展开、查看或解压'
+                  }
+                  side="bottom"
                 >
-                  <IconWarningOutlineRegular size={12} aria-hidden="true" />
-                  <span>
-                    {fold.missingSourceCount > 0 ? `来源有变 · 缺 ${fold.missingSourceCount} 项` : '来源有变'}
+                  <span
+                    className={css.foldStaleBadge}
+                    data-fold-stale-badge="true"
+                  >
+                    <IconWarningOutlineRegular size={12} aria-hidden="true" />
+                    <span>
+                      {fold.missingSourceCount > 0 ? `缺 ${fold.missingSourceCount} 项` : '来源有变'}
+                    </span>
                   </span>
-                </span>
-              )}
-
-              {onPeekFold && (
-                <button
-                  type="button"
-                  className={`${css.btn} ${css.btnSm} ${css.btnGhost} ${css.foldActionBtn}`}
-                  disabled={busy}
-                  aria-label="查看原文"
-                  title="只读查看被压缩的原文（不修改当前上下文）"
-                  onClick={() => onPeekFold(fold.foldId)}
-                >
-                  <IconEyeOutlineRegular size={13} aria-hidden="true" />
-                  <span>查看原文</span>
-                </button>
+                </Tooltip>
               )}
 
               {editable && onUnfoldFold && (
-                <button
-                  type="button"
-                  className={`${css.btn} ${css.btnSm} ${css.btnGhost} ${css.foldActionBtn}`}
-                  disabled={busy}
-                  aria-label="解压"
-                  title="解压并恢复原文到当前上下文"
-                  onClick={() => onUnfoldFold(fold.foldId)}
-                >
-                  <IconUnarchiveOutlineRegular size={13} aria-hidden="true" />
-                  <span>解压</span>
-                </button>
+                <Tooltip label="解压并恢复原文到当前上下文" side="bottom">
+                  <button
+                    type="button"
+                    className={`${css.rowIconBtn} ${css.rowHoverUtilityBtn} ${css.foldIconActionBtn}`}
+                    disabled={busy}
+                    aria-label="解压"
+                    onClick={() => onUnfoldFold(fold.foldId)}
+                  >
+                    <IconUnarchiveOutlineRegular size={14} aria-hidden="true" />
+                  </button>
+                </Tooltip>
               )}
 
               {!isEditingThis && renderFragmentActionCluster('编辑摘要', openFoldSummaryEditor)}
             </div>
           </div>
 
-          {!effectiveFoldCollapsed && (
-            <div className={`${css.turnProcessChildren} ${css.foldChildren}`}>
-              <div className={css.foldSummaryBody} data-fold-summary-body="true">
-                {isEditingThis && editingTarget ? (
-                  <div
-                    className={css.foldInlineEditor}
-                    data-fold-summary-editor="true"
-                    data-text-interaction-exclude=""
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        if (!busy) onCancelEdit()
-                      } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        submitFoldSummaryEdit()
-                      }
-                    }}
-                  >
-                    <input
-                      type="text"
-                      className={css.editorInput}
-                      value={foldEditTitle}
-                      disabled={busy}
-                      aria-label="摘要标题"
-                      placeholder="上下文摘要标题"
-                      onChange={(e) => setFoldEditTitle(e.target.value)}
-                    />
-                    <textarea
-                      className={css.editorTextarea}
-                      rows={5}
-                      value={foldEditText}
-                      disabled={busy}
-                      aria-label="摘要正文"
-                      placeholder="编辑压缩摘要 Markdown 正文..."
-                      onChange={(e) => setFoldEditText(e.target.value)}
-                    />
-                    <div className={css.foldInlineEditorActions}>
-                      <span className={css.editHint}>Esc 取消 · Ctrl/⌘ + Enter 保存</span>
-                      <div className={css.matrix}>
-                        <button
-                          type="button"
-                          className={`${css.btn} ${css.btnSm} ${css.btnGhost}`}
-                          disabled={busy}
-                          onClick={onCancelEdit}
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          className={`${css.btn} ${css.btnSm} ${css.btnPrimary}`}
-                          disabled={busy || foldEditText.trim().length === 0}
-                          onClick={submitFoldSummaryEdit}
-                        >
-                          保存
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <MarkdownText text={node.effectiveText ?? node.body.text ?? '(空摘要)'} labels={mdLabels} />
-                )}
-              </div>
+          {/* Level 0 (Collapsed): stack crossed branch dot rows directly BELOW the fold horizontal rule */}
+          {effectiveFoldCollapsed && fold.crossedBranches.length > 0 && (
+            <div className={css.foldStackedBranches} data-fold-stacked-branches={fold.foldId}>
+              {fold.crossedBranches.map((branch) => {
+                const activeIdx = branch.activeSiblingId
+                  ? Math.max(0, branch.siblings.findIndex((s) => s.id === branch.activeSiblingId))
+                  : 0
+                return (
+                  <InlineBranchRow
+                    key={branch.forkPlacementId}
+                    forkPlacementId={branch.forkPlacementId}
+                    items={branch.siblings}
+                    activeIndex={activeIdx}
+                    foldId={fold.foldId}
+                    forkTitle={branch.forkNodeTitle}
+                    compact
+                    disabled={busy}
+                    onSelectTip={onSwitchBranch}
+                  />
+                )
+              })}
+            </div>
+          )}
 
-              {pinnedChildren.length > 0 && (
-                <div className={css.foldPinnedList} data-fold-pinned-list="true">
-                  {pinnedChildren.map((pinnedChild, pIdx) => {
-                    const pinnedOccKey = `${occurrenceKey}/pin:${pIdx}:${pinnedChild.nodeId}`
-                    const pinnedStepPath: readonly ChildStepRef[] = [
-                      { index: pIdx, expectedNodeId: pinnedChild.nodeId },
-                    ]
+          {/* Level 1 (Expanded): Summary first (bounded scrollable, dsh-meme exempt), pinned items collapsed to single rows */}
+          {!effectiveFoldCollapsed && (() => {
+            const summaryTextBody = node.effectiveText ?? node.body.text ?? ''
+
+            // Identify nested pinned child folds rendered inside pinnedChildren so their branches
+            // migrate recursively to those child folds instead of duplicating here (global uniqueness).
+            const renderedPinnedChildFoldIds = new Set<string>()
+            for (const pc of pinnedChildren) {
+              if (pc.fold?.foldId) renderedPinnedChildFoldIds.add(pc.fold.foldId)
+            }
+            const directCrossedBranches = fold.crossedBranches.filter(
+              (b) => !b.ownerChildFoldId || !renderedPinnedChildFoldIds.has(b.ownerChildFoldId),
+            )
+            const branchesBySlot = new Map<number, typeof directCrossedBranches>()
+            for (const branch of directCrossedBranches) {
+              const rawSlot = branch.afterPinnedIndex ?? -1
+              const clampedSlot = Math.max(-1, Math.min(pinnedChildren.length - 1, rawSlot))
+              const list = branchesBySlot.get(clampedSlot) ?? []
+              list.push(branch)
+              branchesBySlot.set(clampedSlot, list)
+            }
+            const renderSlotBranches = (slotIdx: number): ReactElement | null => {
+              const list = branchesBySlot.get(slotIdx)
+              if (!list || list.length === 0) return null
+              return (
+                <div className={css.foldSlotBranches}>
+                  {list.map((branch) => {
+                    const activeIdx = branch.activeSiblingId
+                      ? Math.max(0, branch.siblings.findIndex((s) => s.id === branch.activeSiblingId))
+                      : 0
                     return (
-                      <div
-                        key={pinnedOccKey}
-                        className={css.foldPinnedRow}
-                        data-fold-pinned-item={pinnedChild.nodeId}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          className={css.foldPinnedPinBtn}
-                          aria-label="已钉住项（当前分支需先解压压缩块后才可取消钉住）"
-                          title="当前分支需先解压压缩块后才可取消钉住"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onShowToast?.('当前分支需先解压压缩块后才可取消钉住')
-                          }}
-                        >
-                          <IconPinFillRegular size={12} aria-hidden="true" />
-                        </button>
-                        <div className={css.foldPinnedRowBody}>
-                          <ContextBlock
-                            {...props}
-                            occurrenceKey={pinnedOccKey}
-                            node={pinnedChild}
-                            topIndex={undefined}
-                            chatTurn={undefined}
-                            afterPlacementId={null}
-                            isLastTop={false}
-                            isLastUser={false}
-                            isLastAssistantInTurn={false}
-                            insideGroup
-                            inFoldPinned
-                            ownerPlacementId={`fold:${fold.foldId}`}
-                            childPath={[node.nodeId]}
-                            childStepPath={pinnedStepPath}
-                            childIndex={pIdx}
-                            parentContainerId={node.nodeId}
-                            blockScope={undefined}
-                            blockIndex={undefined}
-                            editable={false}
-                            editingTarget={null}
-                            groupEdit={null}
-                            selectedPosition="none"
-                            dragSelecting={false}
-                            jumpFlashing={false}
-                            previewIntent={null}
-                          />
-                        </div>
-                      </div>
+                      <InlineBranchRow
+                        key={branch.forkPlacementId}
+                        forkPlacementId={branch.forkPlacementId}
+                        items={branch.siblings}
+                        activeIndex={activeIdx}
+                        foldId={fold.foldId}
+                        forkTitle={branch.forkNodeTitle}
+                        compact
+                        disabled={busy}
+                        onSelectTip={onSwitchBranch}
+                      />
                     )
                   })}
                 </div>
-              )}
-            </div>
-          )}
+              )
+            }
+
+            return (
+              <div className={`${css.turnProcessChildren} ${css.foldChildren}`}>
+                {/* P5R2-6: Summary is primary at Level 1 — custom bounded scrollable region with dsh-meme exemption */}
+                <div
+                  className={css.foldSummaryPanel}
+                  data-fold-summary-body="true"
+                  data-fold-summary-open="true"
+                >
+                  {isEditingThis && editingTarget ? (
+                    <div
+                      className={css.foldInlineEditor}
+                      data-fold-summary-editor="true"
+                      data-text-interaction-exclude=""
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          if (!busy) onCancelEdit()
+                        } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          submitFoldSummaryEdit()
+                        }
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className={css.editorInput}
+                        value={foldEditTitle}
+                        disabled={busy}
+                        aria-label="摘要标题"
+                        placeholder="上下文摘要标题"
+                        onChange={(e) => setFoldEditTitle(e.target.value)}
+                      />
+                      <textarea
+                        className={css.editorTextarea}
+                        rows={5}
+                        value={foldEditText}
+                        disabled={busy}
+                        aria-label="摘要正文"
+                        placeholder="编辑压缩摘要 Markdown 正文..."
+                        onChange={(e) => setFoldEditText(e.target.value)}
+                      />
+                      <div className={css.foldInlineEditorActions}>
+                        <span className={css.editHint}>Esc 取消 · Ctrl/⌘ + Enter 保存</span>
+                        <div className={css.matrix}>
+                          <button
+                            type="button"
+                            className={`${css.btn} ${css.btnSm} ${css.btnGhost}`}
+                            disabled={busy}
+                            onClick={onCancelEdit}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className={`${css.btn} ${css.btnSm} ${css.btnPrimary}`}
+                            disabled={busy || foldEditText.trim().length === 0}
+                            onClick={submitFoldSummaryEdit}
+                          >
+                            保存
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      className={css.foldSummaryScroll}
+                      data-variant="others"
+                    >
+                      <MarkdownText text={summaryTextBody || '(空摘要)'} labels={mdLabels} />
+                    </div>
+                  )}
+                </div>
+
+                {/* P5R2-6: Pinned items collapsed to single rows at Level 1 (nested pinned folds render at Level 0), interleaved with compact branch rows */}
+                {(pinnedChildren.length > 0 || directCrossedBranches.length > 0) && (
+                  <div className={css.foldPinnedList} data-fold-pinned-list="true">
+                    {renderSlotBranches(-1)}
+                    {pinnedChildren.map((pinnedChild, pIdx) => {
+                      const pinnedOccKey = `${occurrenceKey}/pin:${pIdx}:${pinnedChild.fold?.foldId ?? pinnedChild.nodeId}`
+                      const pinnedStepPath: readonly ChildStepRef[] = [
+                        { index: pIdx, expectedNodeId: pinnedChild.nodeId },
+                      ]
+                      return (
+                        <div key={pinnedOccKey} className={css.foldPinnedSlot}>
+                          {pinnedChild.fold ? (
+                            <div
+                              className={css.foldPinnedRow}
+                              data-fold-pinned-item={pinnedChild.nodeId}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                className={css.foldPinnedPinBtn}
+                                aria-label="已钉住嵌套压缩块（当前分支需先解压外层压缩块后才可取消钉住）"
+                                title="当前分支需先解压压缩块后才可取消钉住"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  onShowToast?.('当前分支需先解压压缩块后才可取消钉住')
+                                }}
+                              >
+                                <IconPinFillRegular size={12} aria-hidden="true" />
+                              </button>
+                              <div className={css.foldPinnedRowBody}>
+                                <ContextBlock
+                                  {...props}
+                                  occurrenceKey={pinnedOccKey}
+                                  node={pinnedChild}
+                                  topIndex={undefined}
+                                  chatTurn={undefined}
+                                  afterPlacementId={null}
+                                  isLastTop={false}
+                                  isLastUser={false}
+                                  isLastAssistantInTurn={false}
+                                  insideGroup
+                                  inFoldPinned
+                                  ownerPlacementId={`fold:${fold.foldId}`}
+                                  childPath={[node.nodeId]}
+                                  childStepPath={pinnedStepPath}
+                                  childIndex={pIdx}
+                                  parentContainerId={node.nodeId}
+                                  blockScope={undefined}
+                                  blockIndex={undefined}
+                                  editable={false}
+                                  editingTarget={null}
+                                  groupEdit={null}
+                                  selectedPosition="none"
+                                  dragSelecting={false}
+                                  jumpFlashing={false}
+                                  previewIntent={null}
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <FoldPinnedItemRow
+                              pinnedChild={pinnedChild}
+                              pinnedOccKey={pinnedOccKey}
+                              pinnedStepPath={pinnedStepPath}
+                              pIdx={pIdx}
+                              parentFoldId={fold.foldId}
+                              parentNodeId={node.nodeId}
+                              parentProps={props}
+                            />
+                          )}
+                          {renderSlotBranches(pIdx)}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
         </div>
       )
     }
@@ -2228,7 +2421,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             />
           </div>
           <div className={css.compactRowRight} data-text-interaction-exclude="" onClick={(e) => e.stopPropagation()}>
-            {branchDotsEl}
             {hasUnfold && (
               <button
                 type="button"
@@ -2448,10 +2640,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                   完成
                 </button>
               ) : (
-                <>
-                  {branchDotsEl}
-                  {renderFragmentActionCluster('编辑组')}
-                </>
+                renderFragmentActionCluster('编辑组')
               )}
             </div>
           </div>
@@ -2479,7 +2668,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           open: !collapsed,
           rightControls: (
             <>
-              {branchDotsEl}
               {node.fileRef?.path && (
                 <Tooltip label={`打开文件：${node.fileRef.path}`} side="bottom">
                   <button
@@ -2506,6 +2694,50 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   }
 
   const resolvedTopTurn = !insideGroup ? (chatTurn ?? node.origin?.turn) : undefined
+  const foldSwitchPhase =
+    !insideGroup
+    && isFoldBlock
+    && node.fold
+    && branchSwitch !== null
+    && branchSwitch.mode === 'fold'
+    && node.fold.crossedBranches.some((b) => b.forkPlacementId === branchSwitch.forkPlacementId)
+      ? branchSwitch.phase
+      : undefined
+
+  const isPinnedUserInFold = inFoldPinned && node.kind === 'user' && Boolean(node.placementId)
+
+  const emitOwnFlowHover = (): void => {
+    if (!insideGroup) {
+      if (isFoldBlock && node.fold) {
+        const coveredPids = new Set<string>(node.fold.coveredPlacementIds ?? [])
+        collectPinnedPlacementIdsRecursive(node.fold.pinnedChildren, coveredPids)
+        setLinkedHover({
+          source: 'flow',
+          kind: 'fold',
+          foldId: node.fold.foldId,
+          occurrenceKey,
+          coveredPlacementIds: coveredPids,
+          crossedForkIds: new Set(node.fold.crossedBranches.map((b) => b.forkPlacementId)),
+          commitTipPlacementId: node.fold.commitTipPlacementId,
+        })
+      } else {
+        setLinkedHover({
+          source: 'flow',
+          kind: 'block',
+          occurrenceKey,
+          ...(node.placementId !== undefined ? { placementId: node.placementId } : {}),
+          ...(resolvedTopTurn !== undefined ? { turn: resolvedTopTurn } : {}),
+        })
+      }
+    } else if (isPinnedUserInFold && node.placementId) {
+      setLinkedHover({
+        source: 'flow',
+        kind: 'block',
+        occurrenceKey,
+        placementId: node.placementId,
+      })
+    }
+  }
 
   return (
     <div
@@ -2521,7 +2753,33 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
         : {})}
       data-context-node={node.nodeId}
       data-context-kind={node.kind}
+      data-linked-hover={blockHighlight.isLinkedHover ? 'true' : undefined}
+      data-fold-switch-phase={foldSwitchPhase}
       {...(resolvedTopTurn !== undefined ? { 'data-chat-turn': resolvedTopTurn } : {})}
+      onPointerEnter={!insideGroup || isPinnedUserInFold ? () => {
+        emitOwnFlowHover()
+      } : undefined}
+      onPointerOver={!insideGroup ? (e) => {
+        const targetEl = e.target instanceof HTMLElement ? e.target : null
+        if (targetEl?.closest('[data-inline-branch-row]')) return
+        if (isFoldBlock && targetEl?.closest('[data-fold-pinned-body] [data-context-kind="user"]')) return
+        const cur = highlight.state.linkedHover
+        if (isFoldBlock && node.fold) {
+          if (cur?.source === 'flow' && cur.kind === 'fold' && cur.foldId === node.fold.foldId) return
+        } else if (cur?.source === 'flow' && cur.kind === 'block' && cur.occurrenceKey === occurrenceKey) {
+          return
+        }
+        emitOwnFlowHover()
+      } : undefined}
+      onPointerLeave={!insideGroup ? () => {
+        clearLinkedHoverIfSource('flow')
+      } : isPinnedUserInFold ? (e) => {
+        if (e.relatedTarget instanceof Node) {
+          const parentFold = blockRef.current?.closest('[data-fold-id]')
+          if (parentFold && parentFold.contains(e.relatedTarget)) return
+        }
+        clearLinkedHoverIfSource('flow')
+      } : undefined}
       onMouseOver={(e) => {
         if (inFoldPinned) return
         const owner = (e.target as HTMLElement | null)?.closest('[data-context-block]')
@@ -2648,20 +2906,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               }}
             >
               {node.pinned ? '📌 取消钉住' : '📌 钉住保护'}
-            </button>
-          )}
-          {isFoldBlock && node.fold && onPeekFold && (
-            <button
-              type="button"
-              role="menuitem"
-              className={css.handleMenuItem}
-              disabled={busy}
-              onClick={() => {
-                closeMenuImmediate()
-                onPeekFold(node.fold!.foldId)
-              }}
-            >
-              👁 查看原文
             </button>
           )}
           {isFoldBlock && node.fold && onUnfoldFold && (

@@ -211,6 +211,14 @@ export interface ContextStorageBackend {
     options?: CommitGraphOptions,
   ): void
 
+  /** Fast-path atomic CAS update for pure `cursor.set` transitions without rewriting graph tables or body files. */
+  commitCursorOnly?(
+    expectedRevision: number,
+    nextRevision: number,
+    activeCursor: ContextCursor,
+    beforeCommitTx?: () => void,
+  ): void
+
   /** Resolve ordered ancestor chain from root down to `placementId` via SQLite topology index. */
   resolvePlacementChain(placementId: string): Placement[]
 

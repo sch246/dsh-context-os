@@ -41,6 +41,7 @@ export {
   type CompiledActiveEntry,
   type CompiledActiveView,
   type CompiledFoldState,
+  type CompiledPinnedOrderItem,
   type CompiledPinnedSource,
   type CrossedBranchPoint,
   type FlattenedFoldSnapshotEntry,

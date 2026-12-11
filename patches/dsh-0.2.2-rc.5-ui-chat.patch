@@ -1,5 +1,5 @@
 diff --git a/packages/client/ui-chat/README.md b/packages/client/ui-chat/README.md
-index 1a1869e4bdd..f6511fcde3f 100644
+index 1a1869e4bdd..6a76b59dfe0 100644
 --- a/packages/client/ui-chat/README.md
 +++ b/packages/client/ui-chat/README.md
 @@ -23,6 +23,7 @@ File-mention providers receive the viewed Session ID with the closing-turn owner
@@ -19,13 +19,13 @@ index 1a1869e4bdd..f6511fcde3f 100644
 +
 +Client plugins inject `uiChatExtensions` and register a stable `ChatViewExtension.Wrapper` through `ctx.effect(() => ctx.uiChatExtensions.register(extension))`. Wrappers run in ascending priority order, with registration order breaking ties. Replacing an id keeps its position; an old registration's disposer cannot remove its replacement. Disposal publishes the new roster immediately and restores native rendering when no extension remains.
 +
-+Each wrapper receives the live Session and Chat inputs plus a stable host kit containing native row components, formatting helpers, and styles. It calls `children(null)` while inactive or supplies a view override; the first non-null override wins. Overrides can supply floating controls, a custom flow, filtered native nodes and groups, reading anchors, and explicit history/folding policies. Optional fields preserve native behavior. Registration changes remount the wrapped viewport; top-level view hooks retain their order. Extensions borrow these primitives through injection and import only the public contract types from this package.
++Each wrapper receives the live Session and Chat inputs plus a stable host kit containing native row components, formatting helpers, and styles. It calls `children(null)` while inactive or supplies a view override; the first non-null override wins. Overrides can supply floating controls, a custom flow, a custom turn navigator, filtered native nodes and groups, reading anchors, and explicit history/folding policies. Optional fields preserve native behavior. Registration changes remount the wrapped viewport; top-level view hooks retain their order. Extensions borrow these primitives through injection and import only the public contract types from this package.
 +
  <a id="scroll-ownership"></a>
  ## Scroll ownership
  
 diff --git a/packages/client/ui-chat/README.zh.md b/packages/client/ui-chat/README.zh.md
-index 8f2648fd2df..b3f2ee49361 100644
+index 8f2648fd2df..994fa878123 100644
 --- a/packages/client/ui-chat/README.zh.md
 +++ b/packages/client/ui-chat/README.zh.md
 @@ -23,6 +23,7 @@ kind: "package-reference"
@@ -45,7 +45,7 @@ index 8f2648fd2df..b3f2ee49361 100644
 +
 +客户端插件注入 `uiChatExtensions`，并通过 `ctx.effect(() => ctx.uiChatExtensions.register(extension))` 注册稳定的 `ChatViewExtension.Wrapper`。包装器按优先级升序执行，同优先级保留注册顺序。同 id 替换不移动原位置，旧注册的 disposer 不会移除替代注册。注销会立即发布新列表；所有扩展移除后恢复原生渲染。
 +
-+每个包装器接收实时 Session 与 Chat 数据，以及包含原生行组件、格式化函数和样式的稳定 host kit。不激活时调用 `children(null)`，激活时提供视图覆盖；按顺序首个非 null 覆盖生效。覆盖可以提供浮动控件、自定义消息流、过滤后的原生节点与分组、阅读锚点，以及显式的历史分页和折叠策略。省略的字段保留原生行为。注册变化会重新挂载被包装的视口，但顶层视图 hooks 顺序保持不变。扩展通过注入借用这些原语，仅从本包导入公开契约类型。
++每个包装器接收实时 Session 与 Chat 数据，以及包含原生行组件、格式化函数和样式的稳定 host kit。不激活时调用 `children(null)`，激活时提供视图覆盖；按顺序首个非 null 覆盖生效。覆盖可以提供浮动控件、自定义消息流、自定义导航轨、过滤后的原生节点与分组、阅读锚点，以及显式的历史分页和折叠策略。省略的字段保留原生行为。注册变化会重新挂载被包装的视口，但顶层视图 hooks 顺序保持不变。扩展通过注入借用这些原语，仅从本包导入公开契约类型。
 +
  <a id="scroll-ownership"></a>
  ## 滚动归属
@@ -327,7 +327,7 @@ index 1f84e97842c..5d0c037603a 100644
     `hidden="until-found"` retains a searchable zero-height box; hidden and empty
     Seats do not contribute spacing. The older-history control precedes the anchor;
 diff --git a/packages/client/ui-chat/src/client/chat/ChatView.tsx b/packages/client/ui-chat/src/client/chat/ChatView.tsx
-index d0f4c7f7bcf..97a273c7c13 100644
+index d0f4c7f7bcf..883313c979a 100644
 --- a/packages/client/ui-chat/src/client/chat/ChatView.tsx
 +++ b/packages/client/ui-chat/src/client/chat/ChatView.tsx
 @@ -1,7 +1,7 @@
@@ -402,7 +402,7 @@ index d0f4c7f7bcf..97a273c7c13 100644
    const fileImages = useMemo(() => ({
      fileDrag,
      resolve: (path: string) => fileMediaUrl(document.baseURI, resolveWorkspacePath(cwd, path)),
-@@ -223,21 +255,39 @@ export function ChatView({
+@@ -223,42 +255,80 @@ export function ChatView({
    const deferCollapse = deferCompletedTurns
      && !pendingInputs.some(item => 'requestId' in item && item.placement === 'transcript')
  
@@ -446,21 +446,49 @@ index d0f4c7f7bcf..97a273c7c13 100644
 -    loadedTurns: turnNavigationItems,
 +    loadedTurns: scrollOverride?.turns ?? filteredRawView?.loadedTurns ?? turnNavigationItems,
      transcriptView,
++    releaseFollowToken: scrollOverride?.releaseFollowToken,
    })
    const interactionSurfaceRef = useRef<HTMLDivElement>(null)
-@@ -247,9 +297,10 @@ export function ChatView({
+   const interactionIds = useInteractionIds(ids => ids)
+   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
+   const flowContext = useMemo<ChatFlowHookContext>(() => ({ motion: scroll.motion }), [scroll.motion])
  
++  const customNavigator = scroll.initialized
++    ? override?.renderNavigator?.({
++      items: activeRailItems,
++      activeTurn: scroll.activeTurn,
++      busyTurn: scroll.busyTurn,
++      initialized: scroll.initialized,
++      onNavigate: scroll.navigateToTurn,
++      scrollContainerRef: scroll.listRef,
++      flowColumnRef: scroll.columnRef,
++      t,
++    }, chatExtensionHostKit)
++    : undefined
++
    return (
      <div className={css.frame}>
 +      {override?.renderFloatingBar?.()}
        {scroll.initialized && (
-         <TurnNavigator
+-        <TurnNavigator
 -          items={railItems}
-+          items={activeRailItems}
-           activeTurn={scroll.activeTurn}
-           busyTurn={scroll.busyTurn}
-           onNavigate={scroll.navigateToTurn}
-@@ -259,6 +310,7 @@ export function ChatView({
+-          activeTurn={scroll.activeTurn}
+-          busyTurn={scroll.busyTurn}
+-          onNavigate={scroll.navigateToTurn}
+-          t={t}
+-        />
++        customNavigator !== undefined
++          ? customNavigator
++          : (
++            <TurnNavigator
++              items={activeRailItems}
++              activeTurn={scroll.activeTurn}
++              busyTurn={scroll.busyTurn}
++              onNavigate={scroll.navigateToTurn}
++              t={t}
++            />
++          )
+       )}
        <div className={css.root} data-chat-following-tail={scroll.followingTail ? '' : undefined}>
          <div ref={scroll.listRef} className={css.scroll}>
            <div ref={scroll.columnRef} className={css.column} data-chat-flow=""
@@ -468,7 +496,7 @@ index d0f4c7f7bcf..97a273c7c13 100644
              data-chat-motion={deferCompletedTurns && scroll.initialized
                && (running || motionTail || pendingInputs.length > 0) ? '' : undefined}>
              {openState === 'loading' && <div className={css.hint}>{t('chat.loadingHistory')}</div>}
-@@ -267,7 +319,7 @@ export function ChatView({
+@@ -267,7 +337,7 @@ export function ChatView({
                  {t('chat.loadError', { message: openError.message, code: openError.code })}
                </div>
              )}
@@ -477,7 +505,7 @@ index d0f4c7f7bcf..97a273c7c13 100644
                <div className={css.older} ref={scroll.historyEdgeRef} data-chat-history={historyLoadStatus}>
                  <button type="button" disabled={!hasMore}
                    onClick={scroll.loadEarlier}>
-@@ -297,8 +349,16 @@ export function ChatView({
+@@ -297,8 +367,16 @@ export function ChatView({
                textLinks={textLinks}
              >
                {renderSlot('conversation.chat.flow', {
@@ -873,6 +901,50 @@ index 70b4ded7bca..04418578d79 100644
          <span className={css.icon} aria-hidden><TriggerIcon size={14} /></span>
          <span className={css.title}>{t(details.title)}</span>
          <time className={css.time} dateTime={date.toISOString()}>{time}</time>
+diff --git a/packages/client/ui-chat/src/client/chat/use-chat-scroll.ts b/packages/client/ui-chat/src/client/chat/use-chat-scroll.ts
+index 211b3cbd9b9..83b7b58a171 100644
+--- a/packages/client/ui-chat/src/client/chat/use-chat-scroll.ts
++++ b/packages/client/ui-chat/src/client/chat/use-chat-scroll.ts
+@@ -24,6 +24,8 @@ export interface ChatScrollInput extends ChatNavigationInput {
+   /** A changed work-details preference resets fold reservations after the layout settles. */
+   readonly transcriptView: TranscriptViewMode
+   readonly loadedTurns: ReturnType<ChatSnapshot['navigation']['items']>
++  /** Optional incrementing token asking the controller to release bottom-follow ownership immediately. */
++  readonly releaseFollowToken?: number | undefined
+ }
+ 
+ interface ChatScrollState extends ChatReadingState {
+@@ -51,7 +53,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
+   const {
+     isOpen, order, firstSeq, lastKey, lastIsUser, steeringId, submissionId, submissionSteers, running,
+     deferCompletedTurns, loadedTurns, chatScroll, hasMore, loadingOlder, historyLoadStatus,
+-    loadOlder, consumeOlder, loadThrough, transcriptView,
++    loadOlder, consumeOlder, loadThrough, transcriptView, releaseFollowToken,
+   } = input
+   const { viewport, listRef, columnRef } = useChatViewport()
+   const [historyInputHeld, setHistoryInputHeld] = useState(false)
+@@ -153,7 +155,11 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
+     const previous = content.current.input
+     content.current.input = {
+       order, lastKey, lastIsUser, steeringId, submissionId, submissionSteers, running, loadedTurns,
+-      chatScroll, deferCompletedTurns, transcriptView, ...navigationInput,
++      chatScroll, deferCompletedTurns, transcriptView, releaseFollowToken, ...navigationInput,
++    }
++    if (releaseFollowToken !== undefined && releaseFollowToken !== previous.releaseFollowToken) {
++      cancelPendingFollow()
++      reading.pauseFollowing()
+     }
+     if (!deferCompletedTurns) {
+       cancelPendingFollow()
+@@ -175,7 +181,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
+   }, [
+     viewport, reading, processContent, navigationInput, isOpen, order, lastKey, lastIsUser,
+     steeringId, submissionId, submissionSteers, running, loadedTurns, chatScroll, deferCompletedTurns, transcriptView,
+-    cancelPendingFollow,
++    releaseFollowToken, cancelPendingFollow,
+   ])
+ 
+   const previousView = useRef(transcriptView)
 diff --git a/packages/client/ui-chat/src/client/chat/use-chat-viewport.ts b/packages/client/ui-chat/src/client/chat/use-chat-viewport.ts
 index afc071ae226..47daa1c09b3 100644
 --- a/packages/client/ui-chat/src/client/chat/use-chat-viewport.ts
@@ -992,6 +1064,167 @@ index 57a556bd0d0..e4faa7edf29 100644
 +    return local
 +  }
 +}
+diff --git a/packages/client/ui-chat/src/client/contract/chat-extension.ts b/packages/client/ui-chat/src/client/contract/chat-extension.ts
+new file mode 100644
+index 00000000000..f4c98cfdfd2
+--- /dev/null
++++ b/packages/client/ui-chat/src/client/contract/chat-extension.ts
+@@ -0,0 +1,155 @@
++/** Chat view extensions and the native presentation capabilities supplied to them. */
++import type { ComponentType, ReactElement, ReactNode, RefObject } from 'react'
++import type { SessionId } from '@deepseek-ai/dsh-session/types'
++import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
++import type { ConversationGroupData, ConversationGroupedView, GroupKey, GroupSnapshot, RenderEntry } from '@deepseek-ai/dsh-client-ui-conversation/client'
++import type { ChatNode } from './chat-nodes.ts'
++import type { ChatSnapshot, TurnNavigationItem } from './snapshot.ts'
++import type { ChatFlowSlotProps, ChatViewSlotProps } from './slots.ts'
++
++/** Native presentation primitives borrowed from the Chat assembly for an extension's lifetime. */
++export interface ChatExtensionHostKit {
++  readonly components: {
++    readonly ChatNodeSeat: typeof import('../chat/ChatNodeSeat.tsx').ChatNodeSeat
++    readonly CompactionItem: typeof import('../chat/CompactionItem.tsx').CompactionItem
++    readonly MessageIconActions: typeof import('../chat/MessageIconActions.tsx').MessageIconActions
++    readonly RunningStatus: typeof import('../chat/RunningStatus.tsx').RunningStatus
++    readonly PendingSteeringBubble: typeof import('../chat/MessageItem.tsx').PendingSteeringBubble
++    readonly PendingSubmissionBubble: typeof import('../chat/MessageItem.tsx').PendingSubmissionBubble
++  }
++  readonly utils: {
++    readonly isRunningTool: typeof import('./chat-nodes.ts').isRunningTool
++    readonly processActivity: typeof import('../conversation-nodes/process-activity.ts').processActivity
++    readonly contextForm: typeof import('../conversation-nodes/event-projection.ts').contextForm
++    readonly contextProducer: typeof import('../conversation-nodes/event-projection.ts').contextProducer
++    readonly markdownLabels: typeof import('../markdown-labels.ts').markdownLabels
++    readonly formatRunDuration: typeof import('../chat/message-chrome.ts').formatRunDuration
++    readonly bindControlledDisclosure: typeof import('../chat/use-disclosure.ts').bindControlledDisclosure
++    readonly PartialArguments: typeof import('@deepseek-ai/dsh-util-values').PartialArguments
++  }
++  readonly styles: {
++    readonly messageIconActions: Readonly<Record<string, string>>
++    readonly messageItem: Readonly<Record<string, string>>
++    readonly turnProcessNodeView: Readonly<Record<string, string>>
++  }
++}
++
++/** Live view data supplied equally to every registered wrapper. */
++export interface ChatViewExtensionInput {
++  readonly sessionId: SessionId
++  readonly running: boolean
++  readonly blank: boolean
++  readonly sessionRow: unknown
++  readonly agentPreset: unknown
++  readonly chatSnapshot: ChatSnapshot
++  readonly entries: readonly RenderEntry[]
++  readonly order: readonly string[]
++  readonly groupedChat: ConversationGroupedView<ConversationGroupData<'chat'>> | undefined
++  readonly turnNavigationItems: readonly TurnNavigationItem[]
++}
++
++/** Alternate reading anchors and explicit native scroll-policy overrides. */
++export interface ChatViewExtensionScrollOverride {
++  readonly order: readonly string[]
++  readonly lastKey: string | null
++  readonly turns: readonly TurnNavigationItem[]
++  readonly disableHistoryPaging?: boolean
++  readonly disableDeferCollapse?: boolean
++  readonly firstSeq?: number | null
++  /** Incrementing token requesting the host scroll controller to release tail-follow ownership before reconciling layout. */
++  readonly releaseFollowToken?: number
++}
++
++/** Branch-filtered projection of native rows and their navigation anchors. */
++export interface ChatViewExtensionRawFilter {
++  readonly entries: readonly RenderEntry[]
++  readonly order: readonly string[]
++  readonly railItems: readonly import('../chat/turn-rail-items.ts').TurnRailItem[]
++  readonly loadedTurns: readonly TurnNavigationItem[]
++  readonly filteredGroups?: ReadonlyMap<GroupKey, GroupSnapshot<ConversationGroupData<'chat'>>>
++  readonly filteredNodes?: ReadonlyMap<string, ChatNode>
++}
++
++/** Live navigation and scroll container inputs supplied to an optional custom navigator rail. */
++export interface ChatViewNavigatorSlotProps {
++  readonly items: readonly import('../chat/turn-rail-items.ts').TurnRailItem[]
++  readonly activeTurn: number | null
++  readonly busyTurn: number | null
++  readonly initialized: boolean
++  readonly onNavigate: (item: import('../chat/turn-rail-items.ts').TurnRailItem) => void
++  readonly scrollContainerRef: RefObject<HTMLDivElement | null>
++  readonly flowColumnRef: RefObject<HTMLDivElement | null>
++  readonly t: ChatViewSlotProps['t']
++}
++
++/** Optional view replacements; omitted fields retain native behavior. */
++export interface ChatViewExtensionOverride {
++  readonly hasFloatingBar?: boolean
++  readonly renderFloatingBar?: () => ReactNode
++  readonly renderFlow?: (flowProps: ChatFlowSlotProps, hostKit: ChatExtensionHostKit) => ReactNode
++  readonly renderNavigator?: (props: ChatViewNavigatorSlotProps, hostKit: ChatExtensionHostKit) => ReactNode
++  readonly scrollOverride?: ChatViewExtensionScrollOverride | null
++  readonly rawFilter?: ChatViewExtensionRawFilter | null
++  readonly hideLoadOlder?: boolean
++}
++
++/** Wrapper inputs; children receives null while this extension is inactive. */
++export interface ChatViewExtensionWrapperProps {
++  readonly input: ChatViewExtensionInput
++  readonly hostKit: ChatExtensionHostKit
++  readonly children: (override: ChatViewExtensionOverride | null) => ReactElement
++}
++
++/** Stable wrapper identity and ascending priority; equal priorities retain registration order. */
++export interface ChatViewExtension {
++  readonly id: string
++  readonly priority?: number
++  readonly Wrapper: ComponentType<ChatViewExtensionWrapperProps>
++}
++
++/** Observable extension roster owned by one Chat plugin application. */
++export interface ChatExtensionRegistry {
++  readonly extensions: ObservableSnapshot<readonly ChatViewExtension[]>
++  /**
++   * Register or replace an id without moving its equal-priority position.
++   * @param extension - Wrapper and ordering metadata.
++   * @returns idempotent disposer that removes only this registration, never its replacement.
++   */
++  register(extension: ChatViewExtension): () => void
++}
++
++declare module '@deepseek-ai/cordis' {
++  interface Context {
++    /** Chat view wrappers; consumers own registration disposers through their plugin effects. */
++    uiChatExtensions: ChatExtensionRegistry
++  }
++}
++
++/**
++ * Create an independently owned, synchronously published extension registry.
++ * @returns registry with stable observable identity and replacement-safe disposal.
++ */
++export function createChatExtensionRegistry(): ChatExtensionRegistry {
++  const extensions = createSnapshotStore<readonly ChatViewExtension[]>([])
++  const registrations = new Map<string, { readonly extension: ChatViewExtension }>()
++  const publish = (): void => {
++    extensions.set([...registrations.values()].map(item => item.extension)
++      .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0)))
++  }
++  return {
++    extensions,
++    register(extension) {
++      const registration = { extension }
++      registrations.set(extension.id, registration)
++      publish()
++      let disposed = false
++      return () => {
++        if (disposed) return
++        disposed = true
++        if (registrations.get(extension.id) !== registration) return
++        registrations.delete(extension.id)
++        publish()
++      }
++    },
++  }
++}
 diff --git a/packages/client/ui-chat/src/client/contract/slots.ts b/packages/client/ui-chat/src/client/contract/slots.ts
 index bc97ba55533..a8d3b83d239 100644
 --- a/packages/client/ui-chat/src/client/contract/slots.ts
@@ -1082,200 +1315,25 @@ index bc97ba55533..a8d3b83d239 100644
  
  /** Full props of the Chat-owned flow renderer. */
 diff --git a/packages/client/ui-chat/src/client/index.ts b/packages/client/ui-chat/src/client/index.ts
-index 9c7685d6e80..8eb13940558 100644
+index 9c7685d6e80..415a110c32e 100644
 --- a/packages/client/ui-chat/src/client/index.ts
 +++ b/packages/client/ui-chat/src/client/index.ts
-@@ -69,3 +69,8 @@ declare module './contract/chat-nodes.ts' {
+@@ -69,3 +69,9 @@ declare module './contract/chat-nodes.ts' {
  export type { ProcessActivity, ProcessActivitySummary, ProcessGroupData, RunningProcessActivity } from './contract/process-groups.ts'
  export type { ChatFileOpenRequest, ChatFileOpenTarget, ChatTextLinks, WorkspaceFileOpener, WorkspaceFileOpenPolicy } from './contract/slots.ts'
  export type { TextLink, TextLinks } from '@deepseek-ai/dsh-client-ui-primitives'
 +
 +export type {
 +  ChatExtensionHostKit, ChatExtensionRegistry, ChatViewExtension, ChatViewExtensionInput,
-+  ChatViewExtensionOverride, ChatViewExtensionRawFilter, ChatViewExtensionScrollOverride, ChatViewExtensionWrapperProps,
++  ChatViewExtensionOverride, ChatViewExtensionRawFilter, ChatViewExtensionScrollOverride,
++  ChatViewExtensionWrapperProps, ChatViewNavigatorSlotProps,
 +} from './contract/chat-extension.ts'
-diff --git a/packages/client/ui-chat/tests/chat-view.client.spec.tsx b/packages/client/ui-chat/tests/chat-view.client.spec.tsx
-index 9ce17b87e46..1fb4e315933 100644
---- a/packages/client/ui-chat/tests/chat-view.client.spec.tsx
-+++ b/packages/client/ui-chat/tests/chat-view.client.spec.tsx
-@@ -3,6 +3,7 @@ import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
- 
- import { ChatViewport } from '../src/client/chat/use-chat-viewport.ts'
- import type { ProcessGroupData } from '../src/client/contract/process-groups.ts'
-+import type { ChatViewExtension } from '../src/client/contract/chat-extension.ts'
- import type { InboxState } from '@deepseek-ai/dsh-agent/types'
- import { MessageId } from '@deepseek-ai/dsh-llm/brand'
- import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
-@@ -39,7 +40,7 @@ import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts
- import { PartialArguments } from '@deepseek-ai/dsh-util-values'
- import { createChatStore } from '../src/client/stores.ts'
- import { derivePresentationPolicy, type CollapseTiming, type FoldedReplies } from '../src/client/presentation-policy.ts'
--import { CHAT_FLOW_INJECT, CHAT_NODE_INJECT } from '../src/client/apply.ts'
-+import { CHAT_EXTENSION_HOST_KIT, CHAT_FLOW_INJECT, CHAT_NODE_INJECT } from '../src/client/apply.ts'
- import { ChatView } from '../src/client/chat/ChatView.tsx'
- import { ChatFlow } from '../src/client/chat/ChatFlow.tsx'
- import { en, zh, pt } from '../src/client/locale.ts'
-@@ -560,6 +561,8 @@ function makeHarness(
-     },
-     useStore: bindSnapshotSelector(chat),
-     actions: chat.actions,
-+    useChatExtensions: bindSnapshotSelector(createSnapshotStore<readonly ChatViewExtension[]>([])),
-+    chatExtensionHostKit: CHAT_EXTENSION_HOST_KIT,
-     useInteractionIds: bindSnapshotSelector(createSnapshotStore<readonly string[]>([])),
-     dispatchInteraction: () => null,
-     usePresentation: bindSnapshotSelector(derivePresentationPolicy(transcriptView, collapseTiming, foldedReplies)),
-diff --git a/packages/client/ui-chat/src/client/contract/chat-extension.ts b/packages/client/ui-chat/src/client/contract/chat-extension.ts
-new file mode 100644
-index 00000000000..c3e94636c13
---- /dev/null
-+++ b/packages/client/ui-chat/src/client/contract/chat-extension.ts
-@@ -0,0 +1,140 @@
-+/** Chat view extensions and the native presentation capabilities supplied to them. */
-+import type { ComponentType, ReactElement, ReactNode } from 'react'
-+import type { SessionId } from '@deepseek-ai/dsh-session/types'
-+import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-+import type { ConversationGroupData, ConversationGroupedView, GroupKey, GroupSnapshot, RenderEntry } from '@deepseek-ai/dsh-client-ui-conversation/client'
-+import type { ChatNode } from './chat-nodes.ts'
-+import type { ChatSnapshot, TurnNavigationItem } from './snapshot.ts'
-+import type { ChatFlowSlotProps } from './slots.ts'
-+
-+/** Native presentation primitives borrowed from the Chat assembly for an extension's lifetime. */
-+export interface ChatExtensionHostKit {
-+  readonly components: {
-+    readonly ChatNodeSeat: typeof import('../chat/ChatNodeSeat.tsx').ChatNodeSeat
-+    readonly CompactionItem: typeof import('../chat/CompactionItem.tsx').CompactionItem
-+    readonly MessageIconActions: typeof import('../chat/MessageIconActions.tsx').MessageIconActions
-+    readonly RunningStatus: typeof import('../chat/RunningStatus.tsx').RunningStatus
-+    readonly PendingSteeringBubble: typeof import('../chat/MessageItem.tsx').PendingSteeringBubble
-+    readonly PendingSubmissionBubble: typeof import('../chat/MessageItem.tsx').PendingSubmissionBubble
-+  }
-+  readonly utils: {
-+    readonly isRunningTool: typeof import('./chat-nodes.ts').isRunningTool
-+    readonly processActivity: typeof import('../conversation-nodes/process-activity.ts').processActivity
-+    readonly contextForm: typeof import('../conversation-nodes/event-projection.ts').contextForm
-+    readonly contextProducer: typeof import('../conversation-nodes/event-projection.ts').contextProducer
-+    readonly markdownLabels: typeof import('../markdown-labels.ts').markdownLabels
-+    readonly formatRunDuration: typeof import('../chat/message-chrome.ts').formatRunDuration
-+    readonly bindControlledDisclosure: typeof import('../chat/use-disclosure.ts').bindControlledDisclosure
-+    readonly PartialArguments: typeof import('@deepseek-ai/dsh-util-values').PartialArguments
-+  }
-+  readonly styles: {
-+    readonly messageIconActions: Readonly<Record<string, string>>
-+    readonly messageItem: Readonly<Record<string, string>>
-+    readonly turnProcessNodeView: Readonly<Record<string, string>>
-+  }
-+}
-+
-+/** Live view data supplied equally to every registered wrapper. */
-+export interface ChatViewExtensionInput {
-+  readonly sessionId: SessionId
-+  readonly running: boolean
-+  readonly blank: boolean
-+  readonly sessionRow: unknown
-+  readonly agentPreset: unknown
-+  readonly chatSnapshot: ChatSnapshot
-+  readonly entries: readonly RenderEntry[]
-+  readonly order: readonly string[]
-+  readonly groupedChat: ConversationGroupedView<ConversationGroupData<'chat'>> | undefined
-+  readonly turnNavigationItems: readonly TurnNavigationItem[]
-+}
-+
-+/** Alternate reading anchors and explicit native scroll-policy overrides. */
-+export interface ChatViewExtensionScrollOverride {
-+  readonly order: readonly string[]
-+  readonly lastKey: string | null
-+  readonly turns: readonly TurnNavigationItem[]
-+  readonly disableHistoryPaging?: boolean
-+  readonly disableDeferCollapse?: boolean
-+  readonly firstSeq?: number | null
-+}
-+
-+/** Branch-filtered projection of native rows and their navigation anchors. */
-+export interface ChatViewExtensionRawFilter {
-+  readonly entries: readonly RenderEntry[]
-+  readonly order: readonly string[]
-+  readonly railItems: readonly import('../chat/turn-rail-items.ts').TurnRailItem[]
-+  readonly loadedTurns: readonly TurnNavigationItem[]
-+  readonly filteredGroups?: ReadonlyMap<GroupKey, GroupSnapshot<ConversationGroupData<'chat'>>>
-+  readonly filteredNodes?: ReadonlyMap<string, ChatNode>
-+}
-+
-+/** Optional view replacements; omitted fields retain native behavior. */
-+export interface ChatViewExtensionOverride {
-+  readonly hasFloatingBar?: boolean
-+  readonly renderFloatingBar?: () => ReactNode
-+  readonly renderFlow?: (flowProps: ChatFlowSlotProps, hostKit: ChatExtensionHostKit) => ReactNode
-+  readonly scrollOverride?: ChatViewExtensionScrollOverride | null
-+  readonly rawFilter?: ChatViewExtensionRawFilter | null
-+  readonly hideLoadOlder?: boolean
-+}
-+
-+/** Wrapper inputs; children receives null while this extension is inactive. */
-+export interface ChatViewExtensionWrapperProps {
-+  readonly input: ChatViewExtensionInput
-+  readonly hostKit: ChatExtensionHostKit
-+  readonly children: (override: ChatViewExtensionOverride | null) => ReactElement
-+}
-+
-+/** Stable wrapper identity and ascending priority; equal priorities retain registration order. */
-+export interface ChatViewExtension {
-+  readonly id: string
-+  readonly priority?: number
-+  readonly Wrapper: ComponentType<ChatViewExtensionWrapperProps>
-+}
-+
-+/** Observable extension roster owned by one Chat plugin application. */
-+export interface ChatExtensionRegistry {
-+  readonly extensions: ObservableSnapshot<readonly ChatViewExtension[]>
-+  /**
-+   * Register or replace an id without moving its equal-priority position.
-+   * @param extension - Wrapper and ordering metadata.
-+   * @returns idempotent disposer that removes only this registration, never its replacement.
-+   */
-+  register(extension: ChatViewExtension): () => void
-+}
-+
-+declare module '@deepseek-ai/cordis' {
-+  interface Context {
-+    /** Chat view wrappers; consumers own registration disposers through their plugin effects. */
-+    uiChatExtensions: ChatExtensionRegistry
-+  }
-+}
-+
-+/**
-+ * Create an independently owned, synchronously published extension registry.
-+ * @returns registry with stable observable identity and replacement-safe disposal.
-+ */
-+export function createChatExtensionRegistry(): ChatExtensionRegistry {
-+  const extensions = createSnapshotStore<readonly ChatViewExtension[]>([])
-+  const registrations = new Map<string, { readonly extension: ChatViewExtension }>()
-+  const publish = (): void => {
-+    extensions.set([...registrations.values()].map(item => item.extension)
-+      .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0)))
-+  }
-+  return {
-+    extensions,
-+    register(extension) {
-+      const registration = { extension }
-+      registrations.set(extension.id, registration)
-+      publish()
-+      let disposed = false
-+      return () => {
-+        if (disposed) return
-+        disposed = true
-+        if (registrations.get(extension.id) !== registration) return
-+        registrations.delete(extension.id)
-+        publish()
-+      }
-+    },
-+  }
-+}
 diff --git a/packages/client/ui-chat/tests/chat-extension-seam.client.spec.tsx b/packages/client/ui-chat/tests/chat-extension-seam.client.spec.tsx
 new file mode 100644
-index 00000000000..1e0829746b7
+index 00000000000..caac2a018f3
 --- /dev/null
 +++ b/packages/client/ui-chat/tests/chat-extension-seam.client.spec.tsx
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,315 @@
 +// @vitest-environment jsdom
 +import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 +import { act, cleanup, render, screen } from '@testing-library/react'
@@ -1560,4 +1618,64 @@ index 00000000000..1e0829746b7
 +    view.rerender(<ChatFlow {...props} />)
 +    expect(screen.queryByText('0 custom rows')).toBeNull()
 +  })
++
++  it('replaces TurnNavigator when renderNavigator returns content and falls back when returning undefined', () => {
++    const h = fixture()
++    let receivedScrollRef = false
++    let receivedColumnRef = false
++    let active = true
++    const dispose = h.registry.register({
++      id: 'custom-nav',
++      Wrapper: ({ children }) => children({
++        renderNavigator: (navProps, kit) => {
++          receivedScrollRef = navProps.scrollContainerRef !== undefined
++          receivedColumnRef = navProps.flowColumnRef !== undefined
++          if (!active) return undefined
++          return (
++            <nav data-testid="custom-navigator">
++              custom rail {kit === chatExtensionHostKit ? 'with kit' : 'without kit'}
++            </nav>
++          )
++        },
++      }),
++    })
++    const view = render(<ChatView {...h.props} />)
++    expect(screen.getByTestId('custom-navigator').textContent).toBe('custom rail with kit')
++    expect(receivedScrollRef).toBe(true)
++    expect(receivedColumnRef).toBe(true)
++    active = false
++    view.rerender(<ChatView {...h.props} />)
++    expect(screen.queryByTestId('custom-navigator')).toBeNull()
++    act(() => { dispose() })
++  })
 +})
+diff --git a/packages/client/ui-chat/tests/chat-view.client.spec.tsx b/packages/client/ui-chat/tests/chat-view.client.spec.tsx
+index 9ce17b87e46..1fb4e315933 100644
+--- a/packages/client/ui-chat/tests/chat-view.client.spec.tsx
++++ b/packages/client/ui-chat/tests/chat-view.client.spec.tsx
+@@ -3,6 +3,7 @@ import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
+ 
+ import { ChatViewport } from '../src/client/chat/use-chat-viewport.ts'
+ import type { ProcessGroupData } from '../src/client/contract/process-groups.ts'
++import type { ChatViewExtension } from '../src/client/contract/chat-extension.ts'
+ import type { InboxState } from '@deepseek-ai/dsh-agent/types'
+ import { MessageId } from '@deepseek-ai/dsh-llm/brand'
+ import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+@@ -39,7 +40,7 @@ import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts
+ import { PartialArguments } from '@deepseek-ai/dsh-util-values'
+ import { createChatStore } from '../src/client/stores.ts'
+ import { derivePresentationPolicy, type CollapseTiming, type FoldedReplies } from '../src/client/presentation-policy.ts'
+-import { CHAT_FLOW_INJECT, CHAT_NODE_INJECT } from '../src/client/apply.ts'
++import { CHAT_EXTENSION_HOST_KIT, CHAT_FLOW_INJECT, CHAT_NODE_INJECT } from '../src/client/apply.ts'
+ import { ChatView } from '../src/client/chat/ChatView.tsx'
+ import { ChatFlow } from '../src/client/chat/ChatFlow.tsx'
+ import { en, zh, pt } from '../src/client/locale.ts'
+@@ -560,6 +561,8 @@ function makeHarness(
+     },
+     useStore: bindSnapshotSelector(chat),
+     actions: chat.actions,
++    useChatExtensions: bindSnapshotSelector(createSnapshotStore<readonly ChatViewExtension[]>([])),
++    chatExtensionHostKit: CHAT_EXTENSION_HOST_KIT,
+     useInteractionIds: bindSnapshotSelector(createSnapshotStore<readonly string[]>([])),
+     dispatchInteraction: () => null,
+     usePresentation: bindSnapshotSelector(derivePresentationPolicy(transcriptView, collapseTiming, foldedReplies)),

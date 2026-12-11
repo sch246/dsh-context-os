@@ -67,6 +67,7 @@ const INSERT_OPTIONS: readonly InsertMenuOption[] = [
 ]
 
 const MENU_CLOSE_DELAY_MS = 140
+const HOVER_CONTROLS_DELAY_MS = 500
 const DRAG_THRESHOLD_PX = 4
 
 export function Seam({
@@ -99,12 +100,14 @@ export function Seam({
   onDropReorder,
 }: SeamProps): ReactElement {
   const [hovered, setHovered] = useState(false)
+  const [hoverControlsReady, setHoverControlsReady] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [dropOver, setDropOver] = useState(false)
   const [isNarrowSeam, setIsNarrowSeam] = useState(false)
   const seamRef = useRef<HTMLDivElement | null>(null)
   const plusBtnRef = useRef<HTMLButtonElement | null>(null)
   const closeTimerRef = useRef<number | null>(null)
+  const hoverRevealTimerRef = useRef<number | null>(null)
   const activePointerRef = useRef<{
     pointerId: number
     startY: number
@@ -123,16 +126,24 @@ export function Seam({
     }
   }, [])
 
+  const clearHoverRevealTimer = useCallback((): void => {
+    if (hoverRevealTimerRef.current !== null) {
+      window.clearTimeout(hoverRevealTimerRef.current)
+      hoverRevealTimerRef.current = null
+    }
+  }, [])
+
   // Only cancel an active drag on actual unmount — never when parent re-renders pass a fresh callback (U9).
   useEffect(() => {
     return () => {
       clearCloseTimer()
+      clearHoverRevealTimer()
       if (activePointerRef.current !== null) {
         activePointerRef.current = null
         onSeamPointerEndRef.current?.(seamIndexRef.current, true)
       }
     }
-  }, [clearCloseTimer])
+  }, [clearCloseTimer, clearHoverRevealTimer])
 
   useEffect(() => {
     if ((disabled || isDragActive) && menuOpen) {
@@ -140,6 +151,30 @@ export function Seam({
       setMenuOpen(false)
     }
   }, [clearCloseTimer, disabled, isDragActive, menuOpen])
+
+  const canSelectAbove = seamIndex > 0 && Boolean(onSelectAbove)
+  const canSelectBelow = !isLast && Boolean(onSelectBelow)
+  const canInsertOrPaste = Boolean(onInsert) || Boolean(onPaste)
+  const hasAnyControls = canSelectAbove || canSelectBelow || canInsertOrPaste
+  const wantHoverControls = !disabled && !isDragActive && hasAnyControls && (hovered || isActiveTarget)
+
+  // Delay revealing the three seam controls (↑ / + / ↓) by 500ms of continuous hover to prevent accidental clicks,
+  // while keeping immediate seam highlight, drag-selection, drop-reorder, and Shift-click unaffected.
+  useEffect(() => {
+    clearHoverRevealTimer()
+    if (!wantHoverControls) {
+      setHoverControlsReady(false)
+      return
+    }
+    if (hoverControlsReady) return
+    hoverRevealTimerRef.current = window.setTimeout(() => {
+      hoverRevealTimerRef.current = null
+      setHoverControlsReady(true)
+    }, HOVER_CONTROLS_DELAY_MS)
+    return () => {
+      clearHoverRevealTimer()
+    }
+  }, [wantHoverControls, hoverControlsReady, clearHoverRevealTimer])
 
   const openMenu = useCallback((): void => {
     if (disabled || isDragActive) return
@@ -162,14 +197,10 @@ export function Seam({
     }, MENU_CLOSE_DELAY_MS)
   }, [clearCloseTimer])
 
-  const canSelectAbove = seamIndex > 0 && Boolean(onSelectAbove)
-  const canSelectBelow = !isLast && Boolean(onSelectBelow)
-  const canInsertOrPaste = Boolean(onInsert) || Boolean(onPaste)
-  const hasAnyControls = canSelectAbove || canSelectBelow || canInsertOrPaste
   const isInteractive =
     !disabled &&
     Boolean(onSeamPointerDown || onSeamDragStart || onSeamClick)
-  const showControls = !disabled && !isDragActive && hasAnyControls && (hovered || menuOpen || isActiveTarget)
+  const showControls = !disabled && !isDragActive && hasAnyControls && (hoverControlsReady || menuOpen)
 
   const handlePointerEnter = (): void => {
     if (disabled) return
@@ -179,6 +210,8 @@ export function Seam({
   }
 
   const handlePointerLeave = (): void => {
+    clearHoverRevealTimer()
+    setHoverControlsReady(false)
     setHovered(false)
     onHoverSeam?.(null)
     if (menuOpen) {
@@ -193,6 +226,8 @@ export function Seam({
       return
     }
     if (!onSeamPointerDown && !onSeamDragStart) return
+    clearHoverRevealTimer()
+    setHoverControlsReady(false)
     closeMenuImmediate()
     e.preventDefault()
     e.stopPropagation()
@@ -385,181 +420,177 @@ export function Seam({
             </div>
           )}
 
-          {canInsertOrPaste && (
+          {(canInsertOrPaste || canSelectBelow) && (
             <div
-              className={[css.seamSlot, css.seamSlotCenter].join(' ')}
-              data-seam-slot="insert"
+              className={[css.seamSlot, css.seamSlotRight].join(' ')}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
               onKeyDown={handleMenuKeyDown}
             >
-              <div
-                className={css.seamPlusWrap}
-                onMouseEnter={openMenu}
-                onMouseLeave={scheduleCloseMenu}
-                onFocus={openMenu}
-                onBlur={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    scheduleCloseMenu()
-                  }
-                }}
-              >
-                <button
-                  ref={plusBtnRef}
-                  type="button"
-                  className={[css.seamWingBtn, menuOpen ? css.seamWingBtnActive : '']
-                    .filter(Boolean)
-                    .join(' ')}
-                  aria-label="插入用户消息（悬浮、右键或按方向下键展开更多类型）"
-                  aria-haspopup="menu"
-                  aria-expanded={menuOpen}
-                  title="点击直接插入用户消息；悬浮或右键展开全部插入类型与粘贴"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    closeMenuImmediate()
-                    onInsert?.('user')
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    if (menuOpen) closeMenuImmediate()
-                    else openMenu()
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowDown' || e.key === 'ContextMenu') {
-                      e.preventDefault()
-                      openMenu()
+              {canInsertOrPaste && (
+                <div
+                  className={css.seamPlusWrap}
+                  data-seam-slot="insert"
+                  onMouseEnter={openMenu}
+                  onMouseLeave={scheduleCloseMenu}
+                  onFocus={openMenu}
+                  onBlur={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      scheduleCloseMenu()
                     }
                   }}
                 >
-                  +
-                </button>
+                  <button
+                    ref={plusBtnRef}
+                    type="button"
+                    className={[css.seamWingBtn, menuOpen ? css.seamWingBtnActive : '']
+                      .filter(Boolean)
+                      .join(' ')}
+                    aria-label="插入用户消息（悬浮、右键或按方向下键展开更多类型）"
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    title="点击直接插入用户消息；悬浮或右键展开全部插入类型与粘贴"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      closeMenuImmediate()
+                      onInsert?.('user')
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      if (menuOpen) closeMenuImmediate()
+                      else openMenu()
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowDown' || e.key === 'ContextMenu') {
+                        e.preventDefault()
+                        openMenu()
+                      }
+                    }}
+                  >
+                    +
+                  </button>
 
-                <PortalMenu
-                  open={menuOpen}
-                  anchorEl={plusBtnRef.current}
-                  placement="bottom-start"
-                  gap={5}
-                  ariaLabel="在此细缝插入片段"
-                  onClose={closeMenuImmediate}
-                  onMouseEnter={openMenu}
-                  onMouseLeave={scheduleCloseMenu}
-                >
-                  {onInsert &&
-                    INSERT_OPTIONS.map((option) => (
-                      <button
-                        key={option.kind}
-                        type="button"
-                        role="menuitem"
-                        className={css.seamMenuItem}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          closeMenuImmediate()
-                          onInsert(option.kind)
-                        }}
-                      >
-                        <span>{option.label}</span>
-                        <span className={css.seamMenuBadge}>{option.badge}</span>
-                      </button>
-                    ))}
+                  <PortalMenu
+                    open={menuOpen}
+                    anchorEl={plusBtnRef.current}
+                    placement="bottom-start"
+                    gap={5}
+                    ariaLabel="在此细缝插入片段"
+                    onClose={closeMenuImmediate}
+                    onMouseEnter={openMenu}
+                    onMouseLeave={scheduleCloseMenu}
+                  >
+                    {onInsert &&
+                      INSERT_OPTIONS.map((option) => (
+                        <button
+                          key={option.kind}
+                          type="button"
+                          role="menuitem"
+                          className={css.seamMenuItem}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            closeMenuImmediate()
+                            onInsert(option.kind)
+                          }}
+                        >
+                          <span>{option.label}</span>
+                          <span className={css.seamMenuBadge}>{option.badge}</span>
+                        </button>
+                      ))}
 
-                  {onPaste && (
-                    <>
-                      {onInsert && <div className={css.seamMenuSep} role="separator" />}
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className={[
-                          css.seamMenuItem,
-                          hasClipboard ? css.seamMenuPasteReady : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' ')}
-                        title={
-                          hasClipboard
-                            ? '粘贴已复制的结构化片段/分组到此位置'
-                            : '尝试从系统剪贴板粘贴内容到此位置'
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          closeMenuImmediate()
-                          onPaste()
-                        }}
-                      >
-                        <span>粘贴</span>
-                        <span
+                    {onPaste && (
+                      <>
+                        {onInsert && <div className={css.seamMenuSep} role="separator" />}
+                        <button
+                          type="button"
+                          role="menuitem"
                           className={[
-                            css.seamMenuBadge,
-                            hasClipboard ? css.seamMenuPasteBadgeReady : '',
+                            css.seamMenuItem,
+                            hasClipboard ? css.seamMenuPasteReady : '',
                           ]
                             .filter(Boolean)
                             .join(' ')}
-                        >
-                          {hasClipboard ? '已复制' : 'Ctrl+V'}
-                        </span>
-                      </button>
-                    </>
-                  )}
-
-                  {(canSelectAbove || canSelectBelow) && isNarrowSeam && (
-                    <div className={css.seamMenuNarrowSelectVisible} data-seam-narrow-select="true">
-                      <div className={css.seamMenuSep} role="separator" />
-                      {canSelectAbove && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className={css.seamMenuItem}
+                          title={
+                            hasClipboard
+                              ? '粘贴已复制的结构化片段/分组到此位置'
+                              : '尝试从系统剪贴板粘贴内容到此位置'
+                          }
                           onClick={(e) => {
                             e.stopPropagation()
                             closeMenuImmediate()
-                            onSelectAbove?.(seamIndex)
+                            onPaste()
                           }}
                         >
-                          <span>选择上方全部</span>
-                          <span className={css.seamMenuBadge}>↑</span>
+                          <span>粘贴</span>
+                          <span
+                            className={[
+                              css.seamMenuBadge,
+                              hasClipboard ? css.seamMenuPasteBadgeReady : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                          >
+                            {hasClipboard ? '已复制' : 'Ctrl+V'}
+                          </span>
                         </button>
-                      )}
-                      {canSelectBelow && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className={css.seamMenuItem}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            closeMenuImmediate()
-                            onSelectBelow?.(seamIndex)
-                          }}
-                        >
-                          <span>选择下方全部</span>
-                          <span className={css.seamMenuBadge}>↓</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </PortalMenu>
-              </div>
-            </div>
-          )}
+                      </>
+                    )}
 
-          {canSelectBelow && (
-            <div
-              className={[css.seamSlot, css.seamSlotBelow, css.seamSelectWingBtn].join(' ')}
-              data-seam-slot="below"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <button
-                type="button"
-                className={css.seamWingBtn}
-                aria-label="选择下方所有片段"
-                title={belowTitle}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onSelectBelow?.(seamIndex)
-                }}
-              >
-                ↓
-              </button>
+                    {(canSelectAbove || canSelectBelow) && isNarrowSeam && (
+                      <div className={css.seamMenuNarrowSelectVisible} data-seam-narrow-select="true">
+                        <div className={css.seamMenuSep} role="separator" />
+                        {canSelectAbove && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className={css.seamMenuItem}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              closeMenuImmediate()
+                              onSelectAbove?.(seamIndex)
+                            }}
+                          >
+                            <span>选择上方全部</span>
+                            <span className={css.seamMenuBadge}>↑</span>
+                          </button>
+                        )}
+                        {canSelectBelow && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className={css.seamMenuItem}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              closeMenuImmediate()
+                              onSelectBelow?.(seamIndex)
+                            }}
+                          >
+                            <span>选择下方全部</span>
+                            <span className={css.seamMenuBadge}>↓</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </PortalMenu>
+                </div>
+              )}
+
+              {canSelectBelow && (
+                <button
+                  type="button"
+                  className={[css.seamWingBtn, css.seamSelectWingBtn].join(' ')}
+                  data-seam-slot="below"
+                  aria-label="选择下方所有片段"
+                  title={belowTitle}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onSelectBelow?.(seamIndex)
+                  }}
+                >
+                  ↓
+                </button>
+              )}
             </div>
           )}
         </>

@@ -1,0 +1,582 @@
+/* Phase 5-R2 2D Branch-Dot & User-Bar Right Rail.
+ *
+ * Natural 2D extension of native DSH TurnNavigator:
+ * - Zero gray background pills, zero count capsules, zero blue diamonds.
+ * - Strict 10px × 10px micro-grid shared between centered horizontal user bars and branch dot rows.
+ * - Native TurnNavigator tokens & proportions: 20px × 2px bars, 2px radius, 140ms ease, 28px base width.
+ * - 3-tier bar hierarchy driven by mutually exclusive JS classes (no :hover specificity inversion):
+ *   1. Off-screen resting:     scaleX(0.6)  --dsw-alias-border-l4
+ *   2. In-viewport band:       scaleX(0.76) --dsw-alias-label-tertiary
+ *      Reading-center anchor:  scaleX(0.86) --dsw-alias-label-secondary
+ *   3. Hovered (rail or flow): scaleX(1)    --dsw-alias-label-primary
+ *   + Selection (blue) / Fold & Draft gold coverage at scaleX(1).
+ */
+
+.slot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 7;
+  height: 0;
+  padding-inline: calc(var(--dsh-composer-side-clearance, 0px) + 16px);
+  container-type: inline-size;
+  pointer-events: none;
+}
+
+:global([data-conversation-scroll]) .slot {
+  position: sticky;
+}
+
+.frame {
+  --rail-band: calc(
+    var(--dsh-conversation-viewport-height, 100dvh) - var(--dsh-composer-height, 152px)
+  );
+  --rail-inner-max: min(
+    max(0px, calc(var(--rail-band) - 64px)),
+    420px
+  );
+  --rail-outer-max: min(
+    max(120px, calc(var(--rail-band) - 48px)),
+    540px
+  );
+  --rail-preview-height: 100px;
+
+  position: absolute;
+  top: calc(var(--rail-band) / 2);
+  right: 12px;
+  width: var(--rail-width, 28px);
+  max-height: var(--rail-outer-max);
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  transform: translateY(-50%);
+}
+
+/* Layer 2: Outer secondary scroller (only engages when outer dots + inner zone exceed outer cap) */
+.outerScroller {
+  position: relative;
+  width: 100%;
+  max-height: var(--rail-outer-max);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.outerScroller::-webkit-scrollbar {
+  display: none;
+}
+
+.outerFadeTop {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 100%);
+}
+
+.outerFadeBottom {
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 24px), transparent 100%);
+}
+
+.outerFadeTop.outerFadeBottom {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent 100%
+  );
+}
+
+.column {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  /* Matches native TurnNavigator RAIL_INSET_PX (6px) - TURN_SPACING_PX / 2 (5px) = 1px */
+  padding: 2px 0;
+}
+
+/* Top & bottom collapsed outer zones (pure 10px-pitched branch dot stacks, zero bars/capsules) */
+.outerDotsBand {
+  position: relative;
+  width: 100%;
+  flex: none;
+}
+
+/* Layer 1: Inner expanded zone (shared height cap matching native TurnNavigator) */
+.innerViewport {
+  position: relative;
+  width: 100%;
+  flex: none;
+  max-height: var(--rail-inner-max);
+  overflow: hidden;
+}
+
+.innerScroller {
+  position: relative;
+  width: 100%;
+  max-height: inherit;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.innerScroller::-webkit-scrollbar {
+  display: none;
+}
+
+.innerContent {
+  position: relative;
+  width: 100%;
+}
+
+/* Accordion animated wrapper for each segment's horizontal user bars inside innerViewport */
+.segmentBand {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  flex: none;
+}
+
+/* Placeholder inside innerScroller keeping exact 10px slot height for each inner fork row */
+.innerForkPlaceholder {
+  width: 100%;
+  height: 10px;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+/* Unmasked overlay floating above innerScroller so inner fork dots never fade out at scroll edges */
+.innerDotsOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.innerDotSlot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 10px;
+  pointer-events: auto;
+  will-change: transform;
+}
+
+/* ============================================================================
+ * Atom 1: Centered Horizontal User Message Bar (10px pitch, native TurnNavigator tokens)
+ * ============================================================================ */
+
+.barRow {
+  position: relative;
+  width: 100%;
+  height: 10px;
+  flex: none;
+}
+
+.barBtn {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+}
+
+/* Tier 0: Off-screen resting (exact native TurnNavigator resting bar, centered on rail axis) */
+.barBtn::before {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 20px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--dsw-alias-border-l4);
+  content: '';
+  transform: translate(-50%, -50%) scaleX(0.6);
+  transform-origin: center center;
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+/* Tier 1a: Softly highlighted visible-viewport band (never claims top-tier black full length) */
+.barBtnViewport::before {
+  transform: translate(-50%, -50%) scaleX(0.76);
+  background: var(--dsw-alias-label-tertiary);
+}
+
+/* Tier 1b: Reading-center anchor bar (subtle half-step above viewport peers) */
+.barBtnAnchor::before {
+  transform: translate(-50%, -50%) scaleX(0.86);
+  background: var(--dsw-alias-label-secondary);
+}
+
+/* Tier 2: Hovered (either direct rail hover or middle-flow linked hover) -> crisp full-width primary */
+.barBtnHover::before {
+  transform: translate(-50%, -50%) scaleX(1);
+  background: var(--dsw-alias-label-primary);
+}
+
+/* Semantic overrides: Selection (theme blue) & Fold/Draft coverage (warm gold) */
+.barBtnSelection::before {
+  transform: translate(-50%, -50%) scaleX(1);
+  background: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+
+.barBtnGold::before {
+  transform: translate(-50%, -50%) scaleX(1);
+  background: var(--dsw-alias-state-warn-primary, #d97706);
+}
+
+.barBtnBusy::before {
+  animation: rail-mark-busy 1s ease-in-out infinite;
+}
+
+.barBtn:focus-visible {
+  outline: none;
+}
+
+.barBtn:focus-visible::before {
+  transform: translate(-50%, -50%) scaleX(1);
+  background: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
+.barBtn:focus-visible::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 20px;
+  border-radius: inherit;
+  outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+  transform: translateX(-50%);
+  content: '';
+}
+
+/* ============================================================================
+ * Atom 2: Branch Dot Row (10px × 10px micro-grid, single-track real translateX slide)
+ * ============================================================================ */
+
+.forkRow {
+  position: relative;
+  width: 100%;
+  height: 10px;
+  flex: none;
+  overflow: hidden;
+}
+
+.forkTrack {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  height: 10px;
+  display: inline-flex;
+  align-items: center;
+  transform: translate3d(calc(-1 * (var(--fork-visual-idx, 0) * 10px + 5px)), 0, 0);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.dotBtn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  flex: none;
+}
+
+.dotBtn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.forkRowSwitching .dotBtn:disabled {
+  opacity: 1;
+}
+
+.dotBtn:focus-visible {
+  outline: none;
+}
+
+.dotBtn:focus-visible::after {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+  content: '';
+}
+
+/* Hollow sibling dot: 5px diameter, 1.2px fine stroke */
+.dotGlyph {
+  display: block;
+  box-sizing: border-box;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  border: 1.2px solid var(--dsw-alias-border-l4);
+  background: transparent;
+  transition:
+    width 120ms ease,
+    height 120ms ease,
+    border-color 120ms ease,
+    background-color 120ms ease,
+    transform 120ms ease,
+    opacity 120ms ease;
+}
+
+.forkRowViewport .dotGlyph {
+  border-color: var(--dsw-alias-label-tertiary);
+}
+
+.forkRowHover .dotGlyph {
+  border-color: var(--dsw-alias-label-primary);
+}
+
+.dotBtn:hover:not(:disabled) .dotGlyph {
+  border-color: #0ea5e9;
+  transform: scale(1.18);
+}
+
+/* Solid active center dot: 6px diameter, crisp cyan-blue */
+.dotGlyphActive {
+  width: 6px;
+  height: 6px;
+  border: 0;
+  background: color-mix(in srgb, #0ea5e9 68%, var(--dsw-alias-label-tertiary));
+}
+
+.forkRowViewport .dotGlyphActive {
+  background: #0ea5e9;
+}
+
+.forkRowHover .dotGlyphActive,
+.dotBtn:hover:not(:disabled) .dotGlyphActive {
+  background: #0ea5e9;
+  transform: scale(1.12);
+}
+
+/* Closing phase of branch switch: active center dot extinguishes to hollow gray */
+.dotGlyphExtinguished {
+  width: 5px;
+  height: 5px;
+  border: 1.2px solid var(--dsw-alias-label-tertiary);
+  background: transparent;
+}
+
+/* Entering phase of branch switch: target dot ignites solid cyan-blue on center arrival */
+.dotGlyphIgnite {
+  width: 6px;
+  height: 6px;
+  border: 0;
+  background: #0ea5e9;
+  animation: rail-dot-ignite 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Fold-hover or inline-draft gold coverage highlight */
+.forkRowGold .dotGlyph {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 85%, transparent);
+}
+
+.forkRowGold .dotGlyphActive {
+  background: var(--dsw-alias-state-warn-primary, #d97706);
+}
+
+/* ============================================================================
+ * Zero-Height Horizontal Gold Seam (Fold Hover & Inline Compression Draft)
+ * ============================================================================ */
+
+.seamLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.goldSeam {
+  position: absolute;
+  left: 50%;
+  width: 22px;
+  height: 2px;
+  border-radius: 999px;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+
+.goldSeamSolid {
+  background: var(--dsw-alias-state-warn-primary, #d97706);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 45%, transparent);
+  animation: rail-gold-seam-in 120ms ease-out;
+}
+
+.goldSeamDraft {
+  width: 24px;
+  height: 0;
+  border-top: 1.5px dashed color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 85%, transparent);
+  border-radius: 0;
+  background: transparent;
+}
+
+.goldSeamClamped {
+  opacity: 0.6;
+}
+
+/* ============================================================================
+ * Monotonic Branch Switch Subtree Motion (synced with BranchSwitchCoordinator)
+ * ============================================================================ */
+
+.subtreeCollapsing {
+  opacity: 0;
+  transform: translate3d(0, -5px, 0) scaleY(0.88);
+  transform-origin: top center;
+  transition: opacity 75ms ease-in, transform 75ms ease-in;
+  pointer-events: none;
+}
+
+.subtreeExpanding {
+  animation: rail-subtree-expand 165ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ============================================================================
+ * Floating Left Preview Tooltip (aligned with native TurnNavigator.module.css)
+ * ============================================================================ */
+
+.preview {
+  position: absolute;
+  top: clamp(
+    0px,
+    calc(var(--rail-preview-center, 50%) - var(--rail-preview-height) / 2),
+    calc(100% - var(--rail-preview-height))
+  );
+  right: calc(100% + 10px);
+  box-sizing: border-box;
+  width: min(300px, calc(100cqw - 120px));
+  max-height: var(--rail-preview-height);
+  overflow: hidden;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-lg);
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-panel);
+  pointer-events: none;
+  z-index: 20;
+  animation: rail-preview-enter 120ms ease-out;
+  transition: top 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.previewPrompt,
+.previewResponse {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+}
+
+.previewPrompt {
+  font: var(--dsw-font-xs-strong-13);
+  -webkit-line-clamp: 1;
+}
+
+.previewResponse {
+  margin-top: 4px;
+  color: var(--dsw-alias-label-caption);
+  font: var(--dsw-font-xxs-12);
+  -webkit-line-clamp: 3;
+}
+
+@keyframes rail-preview-enter {
+  from {
+    opacity: 0;
+    transform: translateX(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes rail-mark-busy {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes rail-dot-ignite {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.7;
+  }
+  65% {
+    transform: scale(1.16);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes rail-gold-seam-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%) scaleX(0.5);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scaleX(1);
+  }
+}
+
+@keyframes rail-subtree-expand {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@container (max-width: 560px) {
+  .frame {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .frame,
+  .outerScroller,
+  .innerScroller,
+  .barBtn::before,
+  .barBtnBusy::before,
+  .forkTrack,
+  .dotGlyph,
+  .dotGlyphIgnite,
+  .goldSeamSolid,
+  .subtreeCollapsing,
+  .subtreeExpanding,
+  .preview {
+    transition: none;
+    animation: none;
+    scroll-behavior: auto;
+  }
+}

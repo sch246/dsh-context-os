@@ -486,15 +486,25 @@
   .disclosureHeader:hover > .rowRightControls .editClusterHoverOwner,
   .disclosureHeader:hover > .rowRightControls .rowHoverUtilityBtn,
   .containerBox:hover > .disclosureHeader > .rowRightControls .editClusterHoverOwner,
+  .containerBox:hover > .disclosureHeader > .rowRightControls .rowHoverUtilityBtn,
   .containerBox:focus-within > .disclosureHeader > .rowRightControls .editClusterHoverOwner,
+  .containerBox:focus-within > .disclosureHeader > .rowRightControls .rowHoverUtilityBtn,
   .containerBoxCollapsed:hover > .disclosureHeader > .rowRightControls .editClusterHoverOwner,
+  .containerBoxCollapsed:hover > .disclosureHeader > .rowRightControls .rowHoverUtilityBtn,
   .containerBoxCollapsed:focus-within > .disclosureHeader > .rowRightControls .editClusterHoverOwner,
+  .containerBoxCollapsed:focus-within > .disclosureHeader > .rowRightControls .rowHoverUtilityBtn,
   .turnProcessBarRow:hover > .turnProcessRight .editClusterHoverOwner,
+  .turnProcessBarRow:hover > .turnProcessRight .rowHoverUtilityBtn,
   .turnProcessWrap:hover > .turnProcessBarRow > .turnProcessRight .editClusterHoverOwner,
+  .turnProcessWrap:hover > .turnProcessBarRow > .turnProcessRight .rowHoverUtilityBtn,
   .turnProcessWrap:focus-within > .turnProcessBarRow > .turnProcessRight .editClusterHoverOwner,
+  .turnProcessWrap:focus-within > .turnProcessBarRow > .turnProcessRight .rowHoverUtilityBtn,
   .blockSelected > .blockBody > .containerBox > .disclosureHeader > .rowRightControls .editClusterHoverOwner,
+  .blockSelected > .blockBody > .containerBox > .disclosureHeader > .rowRightControls .rowHoverUtilityBtn,
   .blockSelected > .blockBody > .containerBoxCollapsed > .disclosureHeader > .rowRightControls .editClusterHoverOwner,
+  .blockSelected > .blockBody > .containerBoxCollapsed > .disclosureHeader > .rowRightControls .rowHoverUtilityBtn,
   .blockSelected > .blockBody > .turnProcessWrap > .turnProcessBarRow > .turnProcessRight .editClusterHoverOwner,
+  .blockSelected > .blockBody > .turnProcessWrap > .turnProcessBarRow > .turnProcessRight .rowHoverUtilityBtn,
   .blockItem:hover:not(:has(.blockItem:hover)) > .blockBody > .assistantBlockBody > .assistantTailWrap .editClusterHoverOwner,
   .blockItem:hover:not(:has(.blockItem:hover)) > .blockBody > .userBlockBody > .userActionsRow .editClusterHoverOwner,
   .userActionsRow:hover .editClusterHoverOwner,
@@ -1003,8 +1013,20 @@
   background: #0ea5e9;
 }
 
-/* U6: Three-point seam distribution (left 1/3 ↑, center +, right 1/3 ↓).
- * Blank seam segments between buttons remain unobstructed for drag-selection. */
+/* Seam controls: keep the center axis (50%) clear for centered branch-dot rows,
+ * and keep the far right edge clear for block copy/edit button pointer travel.
+ * Place ↑ at 1/3 (33.33%) and [+] [↓] at 2/3 (66.67%), revealed after 500ms hover dwell. */
+@keyframes seamSlotReveal {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
 .seamSlot {
   position: absolute;
   top: 50%;
@@ -1012,19 +1034,23 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   z-index: 2;
+  animation: seamSlotReveal 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .seamSlotAbove {
-  left: 33.333%;
+  left: 33.3333%;
 }
 
-.seamSlotCenter {
-  left: 50%;
+.seamSlotRight {
+  left: 66.6667%;
 }
 
-.seamSlotBelow {
-  left: 66.667%;
+@media (prefers-reduced-motion: reduce) {
+  .seamSlot {
+    animation: none;
+  }
 }
 
 .seamMenuNarrowSelectVisible {
@@ -3146,12 +3172,13 @@
 }
 
 .foldBarRow {
-  flex-wrap: wrap;
-  row-gap: 4px;
+  flex-wrap: nowrap;
 }
 
 .foldHeaderBtn {
   gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .foldLeadIcon {
@@ -3160,11 +3187,19 @@
 }
 
 .foldHeaderRight {
-  flex-wrap: wrap;
+  flex: none;
+  flex-wrap: nowrap;
   justify-content: flex-end;
-  gap: 4px;
-  height: auto;
-  min-height: calc(25px + var(--dsh-content-font-delta, 0px));
+  gap: 2px;
+  height: calc(25px + var(--dsh-content-font-delta, 0px));
+}
+
+.foldIconActionBtn {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.foldIconActionBtn:hover:not(:disabled) {
+  color: var(--dsw-alias-label-primary);
 }
 
 .foldBranchBadge {
@@ -3244,7 +3279,7 @@
 }
 
 .foldChildren {
-  gap: 8px;
+  gap: 6px;
 }
 
 .foldSummaryBody {
@@ -3272,8 +3307,8 @@
 .foldPinnedList {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-top: 6px;
+  gap: 4px;
+  padding-top: 4px;
   border-top: 0.5px dashed var(--dsw-alias-border-l2);
   min-width: 0;
 }
@@ -3282,7 +3317,7 @@
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -3291,9 +3326,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
-  margin-top: 2px;
+  width: 18px;
+  height: 18px;
+  margin-top: 3px;
   padding: 0;
   border: none;
   border-radius: var(--dsw-radius-sm);
@@ -3533,4 +3568,900 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+/* ============================================================================
+ * Phase 5: Unified Bidirectional Highlight, Centered Branch Rows, Fold Sub-regions,
+ * Accordion 2D Branch-Dot Rail, and Inline Context Compression Editor
+ * ============================================================================ */
+
+/* Layer 2: Flow <-> Rail bidirectional linked hover (subtle, restrained theme-blue range halo) */
+.previewLinkHover {
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 44%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 5.5%, transparent);
+  border-radius: 8px;
+}
+
+/* P5R2-5 / P5R2-4: Single-axis continuous centered 2D branch-dot row matching the right rail's 10px micro-grid */
+@keyframes cosBranchDotIgnite {
+  0% {
+    transform: scale(0.72);
+    opacity: 0.6;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes cosBranchEnterBelow {
+  0% {
+    opacity: 0.34;
+    transform: translate3d(0, -4px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes cosBranchEnterAbove {
+  0% {
+    opacity: 0.34;
+    transform: translate3d(0, 4px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes cosBranchEnterFade {
+  0% {
+    opacity: 0.42;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.inlineBranchRow {
+  --cos-dot-step: 10px;
+  --cos-dot-active: 6px;
+  --cos-dot-idle: 5px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 12px;
+  padding: 0;
+  margin: 1px 0;
+  border-radius: 999px;
+  background: transparent;
+  overflow: hidden;
+  transition: background-color 120ms ease;
+}
+
+.inlineBranchRowCompact {
+  height: var(--cos-dot-step);
+  padding: 0;
+  margin: 0;
+}
+
+.inlineBranchRow:hover,
+.inlineBranchRowLinked {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 7%, transparent);
+}
+
+.inlineBranchRowLinked .inlineBranchDotGlyph {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 78%, var(--dsw-alias-label-tertiary, #94a3b8));
+}
+
+.inlineBranchTrack {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  height: var(--cos-dot-step);
+  min-height: var(--cos-dot-step);
+  flex: none;
+  transform: translate3d(
+    calc(((var(--inline-fork-count, 1) - 1) / 2 - var(--inline-fork-visual-idx, 0)) * var(--cos-dot-step, 10px)),
+    0,
+    0
+  );
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.inlineBranchDotBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--cos-dot-step);
+  height: var(--cos-dot-step);
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  flex: none;
+  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.inlineBranchDotBtn:hover:not(:disabled) {
+  transform: scale(1.2);
+}
+
+.inlineBranchDotBtn:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.inlineBranchDotGlyph {
+  display: block;
+  box-sizing: border-box;
+  width: var(--cos-dot-idle);
+  height: var(--cos-dot-idle);
+  border-radius: 999px;
+  border: 1.2px solid var(--dsw-alias-label-tertiary, #94a3b8);
+  background: transparent;
+  transition: width 140ms ease, height 140ms ease, background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.inlineBranchDotBtn:hover:not(:disabled) .inlineBranchDotGlyph {
+  border-color: #0ea5e9;
+}
+
+.inlineBranchDotGlyphActive {
+  width: var(--cos-dot-active);
+  height: var(--cos-dot-active);
+  border-width: 0;
+  border-color: #0ea5e9;
+  background: #0ea5e9;
+  box-shadow: none;
+}
+
+.inlineBranchDotGlyphExtinguished {
+  width: var(--cos-dot-idle);
+  height: var(--cos-dot-idle);
+  border-width: 1.2px;
+  border-color: var(--dsw-alias-label-tertiary, #94a3b8);
+  background: transparent;
+  box-shadow: none;
+}
+
+.inlineBranchDotGlyphIgnite {
+  animation: cosBranchDotIgnite 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Zero-reflow GPU-composited branch switch flow convergence & reveal (never transforms anchor fork row itself) */
+.flowList > [data-inline-branch-row][data-branch-switch-phase="closing"] ~ *,
+.flowList > [data-fold-switch-phase="closing"] ~ * {
+  opacity: 0.34;
+  transform: translate3d(0, -4px, 0);
+  transition: opacity 85ms ease-out, transform 85ms ease-out;
+}
+
+.flowList > *:has(~ [data-inline-branch-row][data-branch-switch-phase="closing"][data-branch-switch-mode="fold"]),
+.flowList > *:has(~ [data-fold-switch-phase="closing"]) {
+  opacity: 0.34;
+  transform: translate3d(0, 4px, 0);
+  transition: opacity 85ms ease-out, transform 85ms ease-out;
+}
+
+.flowList > [data-fold-switch-phase="closing"] [data-fold-summary-body],
+.flowList > [data-fold-switch-phase="closing"] [data-fold-pinned-item] {
+  opacity: 0.42;
+  transition: opacity 85ms ease-out;
+}
+
+.flowList > [data-inline-branch-row][data-branch-switch-phase="entering"] ~ *,
+.flowList > [data-fold-switch-phase="entering"] ~ * {
+  animation: cosBranchEnterBelow 185ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.flowList > *:has(~ [data-inline-branch-row][data-branch-switch-phase="entering"][data-branch-switch-mode="fold"]),
+.flowList > *:has(~ [data-fold-switch-phase="entering"]) {
+  animation: cosBranchEnterAbove 185ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.flowList > [data-fold-switch-phase="entering"] [data-fold-summary-body],
+.flowList > [data-fold-switch-phase="entering"] [data-fold-pinned-item] {
+  animation: cosBranchEnterFade 185ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inlineBranchTrack,
+  .inlineBranchDotGlyph,
+  .flowList > [data-inline-branch-row][data-branch-switch-phase="closing"] ~ *,
+  .flowList > [data-fold-switch-phase="closing"] ~ *,
+  .flowList > *:has(~ [data-inline-branch-row][data-branch-switch-phase="closing"][data-branch-switch-mode="fold"]),
+  .flowList > *:has(~ [data-fold-switch-phase="closing"]),
+  .flowList > [data-fold-switch-phase="closing"] [data-fold-summary-body],
+  .flowList > [data-fold-switch-phase="closing"] [data-fold-pinned-item] {
+    transition: none;
+    animation: none;
+    transform: none;
+  }
+
+  .inlineBranchDotGlyphIgnite,
+  .flowList > [data-inline-branch-row][data-branch-switch-phase="entering"] ~ *,
+  .flowList > [data-fold-switch-phase="entering"] ~ *,
+  .flowList > *:has(~ [data-inline-branch-row][data-branch-switch-phase="entering"][data-branch-switch-mode="fold"]),
+  .flowList > *:has(~ [data-fold-switch-phase="entering"]),
+  .flowList > [data-fold-switch-phase="entering"] [data-fold-summary-body],
+  .flowList > [data-fold-switch-phase="entering"] [data-fold-pinned-item] {
+    animation: none;
+  }
+}
+
+/* P5R2-5: Tightly stacked compact branch rows directly BELOW a collapsed fold's horizontal rule */
+.foldStackedBranches {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  margin-top: 2px;
+  padding: 1px 0 2px;
+}
+
+.foldSlotBranches {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  padding: 1px 0;
+}
+
+.foldPinnedSlot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* P5R2-6: Level 1 primary summary area — restrained, readable, bounded-height scrollable */
+.foldSummaryPanel {
+  min-width: 0;
+  border-left: 2px solid color-mix(in srgb, var(--dsw-alias-border-l3, #94a3b8) 54%, transparent);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2, rgba(148, 163, 184, 0.08)) 48%, transparent);
+  padding: 8px 10px 8px 12px;
+}
+
+.foldSummaryScroll {
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: 1.55;
+  color: var(--dsw-alias-label-secondary);
+  word-break: break-word;
+}
+
+.foldSummaryScroll > :first-child {
+  margin-top: 0;
+}
+
+.foldSummaryScroll > :last-child {
+  margin-bottom: 0;
+}
+
+/* P5R2-6: Level 1 collapsed single-line pinned item row -> Level 2 full expanded original block */
+.foldPinnedItemWrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.foldPinnedCollapseRow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 24px;
+  padding: 1px 4px 1px 2px;
+  border-radius: 6px;
+  transition: background-color 110ms ease;
+}
+
+.foldPinnedCollapseRow:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.foldPinnedCollapseRow .foldPinnedPinBtn {
+  margin-top: 0;
+}
+
+.foldPinnedTrigger {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.foldPinnedTrigger:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.foldPinnedKindBadge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #64748b) 8%, transparent);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.foldPinnedPreviewText {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
+
+.foldPinnedChevron {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  transition: transform 140ms ease;
+}
+
+.foldPinnedChevronOpen {
+  transform: rotate(180deg);
+}
+
+.foldPinnedExpandedBody {
+  margin: 4px 0 4px 8px;
+  padding-left: 10px;
+  border-left: 1.5px solid color-mix(in srgb, #22c55e 34%, var(--dsw-alias-border-l2));
+  min-width: 0;
+}
+
+/* P5-4: Accordion 2D Branch-Dot + Bounded Turn-Bar Right Rail */
+.accordionRailSlot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 8;
+  height: 0;
+  padding-inline: calc(var(--dsh-composer-side-clearance, 0px) + 16px);
+  pointer-events: none;
+}
+
+:global([data-conversation-scroll]) .accordionRailSlot {
+  position: sticky;
+}
+
+.accordionRailFrame {
+  --rail-band: calc(
+    var(--dsh-conversation-viewport-height, 100dvh) - var(--dsh-composer-height, 152px)
+  );
+  position: absolute;
+  top: calc(var(--rail-band) / 2);
+  right: 10px;
+  min-width: 44px;
+  max-width: 124px;
+  max-height: min(max(120px, calc(var(--rail-band) - 72px)), 460px);
+  pointer-events: auto;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.accordionRailOuterScroller {
+  width: 100%;
+  max-height: inherit;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  padding: 8px 4px;
+}
+
+.accordionRailOuterScroller::-webkit-scrollbar {
+  display: none;
+}
+
+.accordionRailColumn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+}
+
+.railFadeTop {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 20px, #000 100%);
+}
+
+.railFadeBottom {
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent 100%);
+}
+
+.railFadeTop.railFadeBottom {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 20px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
+}
+
+/* 2D Fork row on the right rail: active solid cyan-blue dot ALWAYS centered horizontally */
+.railForkRow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 3px 2px;
+  border-radius: 999px;
+  transition: background-color 140ms ease, box-shadow 140ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.railForkRowFolded {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 8%, transparent);
+}
+
+.railForkRowSwitching {
+  transform: scale(1.06);
+}
+
+.railForkWingLeft {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: safe flex-end;
+  gap: 2px;
+  padding-right: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.railForkWingLeft::-webkit-scrollbar,
+.railForkWingRight::-webkit-scrollbar {
+  display: none;
+}
+
+.railForkCenter {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.railForkWingRight {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: safe flex-start;
+  gap: 2px;
+  padding-left: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.railDotBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  flex: none;
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.railDotBtn:hover:not(:disabled) {
+  transform: scale(1.22);
+}
+
+.railDotBtn:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.railDotGlyph {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  border: 1.4px solid var(--dsw-alias-label-tertiary, #94a3b8);
+  background: transparent;
+  transition: background-color 160ms ease, border-color 160ms ease, width 160ms ease, height 160ms ease, box-shadow 160ms ease;
+}
+
+.railDotBtn:hover:not(:disabled) .railDotGlyph {
+  border-color: #0ea5e9;
+}
+
+.railDotGlyphActive {
+  width: 7.5px;
+  height: 7.5px;
+  border-color: #0ea5e9;
+  background: #0ea5e9;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #0ea5e9 24%, transparent);
+}
+
+/* Accordion segment: collapsed pill vs expanded bounded-height inner scroller */
+.railSegmentCollapsed {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 16px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 9.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+
+.railSegmentCollapsed:hover {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #64748b) 10%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.railSegmentConnector {
+  width: 1.5px;
+  height: 10px;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.55;
+}
+
+.railSegmentCount {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.railSegmentExpanded {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.railSegmentInnerScroller {
+  width: 100%;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  padding: 2px 0;
+}
+
+.railSegmentInnerScroller::-webkit-scrollbar {
+  display: none;
+}
+
+.railBarList {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+}
+
+.railBarRow {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 11px;
+  border-radius: 4px;
+  transition: background-color 120ms ease;
+}
+
+/* Layer 1: Subtle Minimap viewport range band */
+.railRowViewport,
+.railBarRowViewport {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #64748b) 9%, transparent);
+}
+
+/* Layer 3: Selection / Fold coverage / Draft fold light bands */
+.railRowSelectionBand {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 14%, transparent);
+}
+
+.railRowFoldBand {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 18%, transparent);
+}
+
+.railRowDraftBand {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 18%, transparent);
+}
+
+/* Layer 2: Bidirectional linked hover (crisp theme-blue) */
+.railRowLinkedHover {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 55%, transparent);
+}
+
+.railBarBtn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 11px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.railBarLine {
+  display: block;
+  width: 12px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--dsw-alias-label-tertiary, #94a3b8);
+  opacity: 0.55;
+  transition: width 130ms ease, background-color 130ms ease, opacity 130ms ease, height 130ms ease;
+}
+
+.railBarBtnFold .railBarLine {
+  width: 16px;
+  height: 3px;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 70%, var(--dsw-alias-label-tertiary, #94a3b8));
+  opacity: 0.85;
+}
+
+.railBarBtnViewport .railBarLine {
+  width: 16px;
+  opacity: 0.85;
+  background: var(--dsw-alias-label-primary, #334155);
+}
+
+.railBarBtn:hover .railBarLine,
+.railBarBtnLinked .railBarLine {
+  width: 20px;
+  height: 2.5px;
+  opacity: 1;
+  background: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+
+/* Commit-point diamond markers (◆ solid committed fold / ◇ hollow draft fold) */
+.railCommitMarkers {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.railCommitDiamond {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border-radius: 1px;
+  transform: rotate(45deg);
+  cursor: pointer;
+  flex: none;
+  transition: transform 130ms ease, box-shadow 130ms ease;
+}
+
+.railCommitDiamond:hover {
+  transform: rotate(45deg) scale(1.25);
+}
+
+.railCommitDiamondSolid {
+  border: 1px solid var(--dsw-alias-state-business-primary, #3b82f6);
+  background: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+
+.railCommitDiamondDraft {
+  border: 1.5px solid var(--dsw-alias-state-warn-primary, #d97706);
+  background: var(--dsw-alias-bg-base, #ffffff);
+}
+
+/* Floating left preview tooltip on right rail */
+.accordionRailPreview {
+  position: absolute;
+  top: clamp(24px, var(--rail-preview-center, 50%), calc(100% - 24px));
+  right: calc(100% + 10px);
+  transform: translateY(-50%);
+  width: max-content;
+  max-width: 240px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.35));
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-base, #ffffff));
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+  pointer-events: none;
+  z-index: 20;
+}
+
+.accordionRailPreviewTitle {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--dsw-alias-label-primary);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.accordionRailPreviewSub {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+/* P5-5: Inline Context Compression Editor Card */
+.inlineCompressCard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 6px 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 52%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 4%, var(--dsw-alias-bg-base, #ffffff));
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+}
+
+.inlineCompressHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inlineCompressHeadLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.inlineCompressIcon {
+  flex: none;
+  color: var(--dsw-alias-state-warn-primary, #d97706);
+}
+
+.inlineCompressHeading {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+
+.inlineCompressNestedPill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+
+.inlineCompressHeadActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.inlineCompressPinnedBox {
+  border-radius: 8px;
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 35%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 7%, transparent);
+  overflow: hidden;
+}
+
+.inlineCompressPinnedToggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.inlineCompressPinIcon {
+  flex: none;
+  color: var(--dsw-alias-state-success-primary, #16a34a);
+}
+
+.inlineCompressPinnedList {
+  margin: 0;
+  padding: 4px 10px 8px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 22%, transparent);
+}
+
+.inlineCompressPinnedItem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+  min-width: 0;
+}
+
+.inlineCompressPinnedKind {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #64748b) 10%, transparent);
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.inlineCompressPinnedTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inlineCompressAiBar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inlineCompressFields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inlineCompressFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }

@@ -48,6 +48,85 @@ const SETTLING_TIMEOUT_MS = 2500
 const JUMP_RETRY_INTERVAL_MS = 450
 const JUMP_MAX_RETRIES = 8
 const JUMP_TIMEOUT_MS = 6000
+const MAX_CACHED_SESSIONS = 32
+const SESSION_STORAGE_PREFIX = 'dsh-context-os:v1:state:'
+const SESSION_STORAGE_INDEX_KEY = 'dsh-context-os:v1:state-index'
+const MAX_STORED_SESSIONS = 6
+const MAX_STORED_BYTES = 1_400_000
+
+/** Lightweight in-memory + sessionStorage LRU cache preventing view-mode flicker on session switch & reload. */
+const sessionStateCache = new Map<string, WorkspaceViewState>()
+
+function readPersistedSessionState(sessionId: string): WorkspaceViewState | null {
+  if (typeof window === 'undefined' || !sessionId) return null
+  try {
+    const raw = window.sessionStorage.getItem(`${SESSION_STORAGE_PREFIX}${sessionId}`)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as WorkspaceViewState | null
+    if (!parsed || parsed.sessionId !== sessionId || !Array.isArray(parsed.chain)) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function writePersistedSessionState(state: WorkspaceViewState): void {
+  if (typeof window === 'undefined' || !state.sessionId) return
+  try {
+    const serialized = JSON.stringify(state)
+    if (serialized.length > MAX_STORED_BYTES) return
+    const key = `${SESSION_STORAGE_PREFIX}${state.sessionId}`
+    let index: string[] = []
+    try {
+      const rawIdx = window.sessionStorage.getItem(SESSION_STORAGE_INDEX_KEY)
+      if (rawIdx) {
+        const parsed = JSON.parse(rawIdx)
+        if (Array.isArray(parsed)) index = parsed.filter((x): x is string => typeof x === 'string')
+      }
+    } catch {
+      index = []
+    }
+    index = index.filter((id) => id !== state.sessionId)
+    index.push(state.sessionId)
+    while (index.length > MAX_STORED_SESSIONS) {
+      const evicted = index.shift()
+      if (evicted) window.sessionStorage.removeItem(`${SESSION_STORAGE_PREFIX}${evicted}`)
+    }
+    window.sessionStorage.setItem(key, serialized)
+    window.sessionStorage.setItem(SESSION_STORAGE_INDEX_KEY, JSON.stringify(index))
+  } catch {
+    // Ignore sessionStorage quota / private-mode errors gracefully
+  }
+}
+
+function readCachedSessionState(sessionId: string): WorkspaceViewState | null {
+  if (!sessionId) return null
+  const hit = sessionStateCache.get(sessionId)
+  if (hit) {
+    // Refresh LRU recency
+    sessionStateCache.delete(sessionId)
+    sessionStateCache.set(sessionId, hit)
+    return hit
+  }
+  const persisted = readPersistedSessionState(sessionId)
+  if (persisted) {
+    sessionStateCache.set(sessionId, persisted)
+    return persisted
+  }
+  return null
+}
+
+function writeCachedSessionState(state: WorkspaceViewState): void {
+  if (!state.sessionId) return
+  sessionStateCache.delete(state.sessionId)
+  sessionStateCache.set(state.sessionId, state)
+  while (sessionStateCache.size > MAX_CACHED_SESSIONS) {
+    const oldestKey = sessionStateCache.keys().next().value
+    if (oldestKey === undefined) break
+    sessionStateCache.delete(oldestKey)
+  }
+  writePersistedSessionState(state)
+}
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
@@ -109,10 +188,11 @@ export function useContextState({
   const [settling, setSettling] = useState<{
     turn: number; sessionId: string; cursorId: string | null; revision: number
   } | null>(null)
+  const initialCached = readCachedSessionState(sessionId)
   const [available, setAvailable] = useState(true)
-  const [loading, setLoading] = useState(() => sessionId.length > 0)
+  const [loading, setLoading] = useState(() => sessionId.length > 0 && initialCached === null)
   const [error, setError] = useState<string | null>(null)
-  const [state, setStateRaw] = useState<WorkspaceViewState | null>(null)
+  const [state, setStateRaw] = useState<WorkspaceViewState | null>(() => initialCached)
   const [preferredMode, setPreferredModeRaw] = useState<ChatDisplayMode>(
     () => (sessionId ? readSessionDisplayMode(sessionId) ?? 'context' : 'context'),
   )
@@ -125,7 +205,7 @@ export function useContextState({
   const sessionIdRef = useRef(sessionId)
   const sessionGenRef = useRef(0)
   const availableRef = useRef(true)
-  const stateRef = useRef<WorkspaceViewState | null>(null)
+  const stateRef = useRef<WorkspaceViewState | null>(initialCached)
   const requestGenRef = useRef(0)
   const appliedGenRef = useRef(0)
   const inFlightControllerRef = useRef<AbortController | null>(null)
@@ -184,6 +264,7 @@ export function useContextState({
 
       appliedGenRef.current = reqGen !== undefined ? Math.max(appliedGenRef.current, reqGen) : ++requestGenRef.current
       stateRef.current = incoming
+      writeCachedSessionState(incoming)
       setStateRaw(incoming)
       setError(null)
       setLoading(false)
@@ -274,7 +355,6 @@ export function useContextState({
     inFlightControllerRef.current = null
     requestGenRef.current += 1
     appliedGenRef.current = requestGenRef.current
-    stateRef.current = null
     jumpRetryCountRef.current = 0
     lastJumpKeyRef.current = null
 
@@ -282,7 +362,10 @@ export function useContextState({
     availableRef.current = true
     setAvailable(true)
 
-    setStateRaw(null)
+    // Immediately hydrate from in-memory cache if available so switching sessions never flashes native Raw -> ContextOS.
+    const cached = readCachedSessionState(sessionId)
+    stateRef.current = cached
+    setStateRaw(cached)
     setError(null)
     setPendingScrollPlacementId(null)
     const initialMode = sessionId ? readSessionDisplayMode(sessionId) ?? 'context' : 'context'
@@ -297,7 +380,7 @@ export function useContextState({
       setLoading(false)
       return
     }
-    setLoading(true)
+    setLoading(cached === null)
     void refresh(false)
 
     return () => {

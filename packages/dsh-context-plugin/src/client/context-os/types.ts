@@ -229,6 +229,8 @@ export interface FoldCrossedBranchView {
   readonly forkNodeTitle: string
   readonly activeSiblingId?: string
   readonly siblings: readonly SiblingOption[]
+  readonly afterPinnedIndex?: number
+  readonly ownerChildFoldId?: string
 }
 
 export interface FoldBlockView {
@@ -244,6 +246,7 @@ export interface FoldBlockView {
   readonly crossedBranchCount: number
   readonly crossedBranches: readonly FoldCrossedBranchView[]
   readonly pinnedChildren: readonly ChainNodeView[]
+  readonly coveredPlacementIds?: readonly string[]
   readonly childFoldIds?: readonly string[]
 }
 
