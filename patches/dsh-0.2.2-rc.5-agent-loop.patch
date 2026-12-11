@@ -1,0 +1,1262 @@
+diff --git a/packages/compaction/compaction-basic/README.md b/packages/compaction/compaction-basic/README.md
+index c8d0c6b748e..8ea7bb853c3 100644
+--- a/packages/compaction/compaction-basic/README.md
++++ b/packages/compaction/compaction-basic/README.md
+@@ -93,6 +93,12 @@ The destination must have a registered adapter, declared context capacity, and a
+ 
+ With `dsh-command-compact` mounted, type `/compact` in a chat UI to condense immediately, even below the pressure threshold. The command reports how many history items were condensed and the estimated tokens saved. While the agent is mid-turn or condensation is already running, `/compact` reports that condensation is unavailable; prompts you send while it runs are accepted and start after it finishes.
+ 
++### External context ownership
++
++The optional global `contextProvider` can claim individual sessions through `handlesSession`. For those sessions, this backend skips native pressure and model-switch compaction, including tool-result pruning. Overflow recovery delegates to `compactSession` with `context-overflow` and retries only after a positive `foldedCount`, within the configured retry limit and while cancellation permits. Missing methods, no progress, and delegated failures preserve the original overflow error. Direct `compactIfNeeded` calls also leave claimed sessions untouched.
++
++`compactNow` reserves idle maintenance and delegates with `manual`. Its successful return maps the provider's fold count, freed tokens, and optional summary for command presentation, using existing native event seqs as read-only anchors. These seqs do not identify native compaction events or replaced items; the mapping appends no events and changes no native surface. Unclaimed sessions retain the standard backend behavior.
++
+ ### Trimming oversized tool outputs
+ 
+ Mount `dsh-compaction-tool-result-pruner` before this package to trim oversized tool results as part of condensation. Trimming makes no model call and can remove the need to summarize at all: when the trimmed conversation fits within the threshold, condensation skips the summary. Trimming only runs after a condensation trigger qualifies — a below-pressure conversation is never touched.
+diff --git a/packages/compaction/compaction-basic/src/index.ts b/packages/compaction/compaction-basic/src/index.ts
+index 096fa72fe46..491e1072af5 100644
+--- a/packages/compaction/compaction-basic/src/index.ts
++++ b/packages/compaction/compaction-basic/src/index.ts
+@@ -4,11 +4,15 @@
+  * @module @deepseek-ai/dsh-compaction-basic
+  */
+ 
++import { randomUUID } from 'node:crypto'
+ import { Context } from '@deepseek-ai/cordis'
+ import z from '@deepseek-ai/schemastery'
+-import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
++import { CompactionEngine, CompactionId, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
+ import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
+-import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
++import { SessionSeq } from '@deepseek-ai/dsh-session'
++import type { EpochHeader, Session } from '@deepseek-ai/dsh-session'
++// Type-only: declares the optional global context owner, without loading the loop.
++import type {} from '@deepseek-ai/dsh-agent-loop'
+ import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
+ import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+ import { assertNever } from '@deepseek-ai/dsh-util-values'
+@@ -158,6 +162,11 @@ export class BasicCompactionEngine extends CompactionEngine {
+       { agent, signal },
+       next,
+     ): Promise<PreStepDecision> => {
++      const cp = this.ctx.get('contextProvider')
++      if (cp?.handlesSession(agent.session.id)) {
++        ctx.logger.debug('step pressure compaction handled by external contextProvider')
++        return next()
++      }
+       if (!signal.aborted) {
+         try {
+           const result = await this.compactIfNeeded(agent, 'pressure', signal)
+@@ -182,6 +191,11 @@ export class BasicCompactionEngine extends CompactionEngine {
+     // committed header still identifies the model that can summarize the history.
+     ctx.on('agent/request', async ({ agent, signal }, next) => {
+       const config = await next()
++      const cp = this.ctx.get('contextProvider')
++      if (cp?.handlesSession(agent.session.id)) {
++        ctx.logger.debug('model-switch compaction handled by external contextProvider')
++        return config
++      }
+       const previous = agent.session.requestHeader()
+       if (signal.aborted || previous === undefined || config.provider === '' || config.model === ''
+         || (previous.config.provider === config.provider && previous.config.model === config.model)) return config
+@@ -222,6 +236,26 @@ export class BasicCompactionEngine extends CompactionEngine {
+       const retries = this.overflowRetries.get(agent) ?? 0
+       if (retries >= policy.maxOverflowRetries) return next()
+ 
++      const cp = this.ctx.get('contextProvider')
++      if (cp?.handlesSession(agent.session.id)) {
++        if (cp.compactSession === undefined) return next()
++        try {
++          const delegated = await cp.compactSession({
++            sessionId: agent.session.id, trigger: 'context-overflow', signal,
++          })
++          // oxlint-disable-next-line typescript/no-unnecessary-condition -- cancellation can arrive during delegation.
++          if (!signal.aborted && delegated !== null && delegated.foldedCount > 0) {
++            this.overflowRetries.set(agent, retries + 1)
++            ctx.logger.info(`context-overflow delegated to external contextProvider: folded ${delegated.foldedCount}; retrying`)
++            return { kind: 'retry' }
++          }
++        } catch (error: unknown) {
++          const message = error instanceof Error ? error.message : String(error)
++          ctx.logger.warn(`external contextProvider compaction failed: ${message}; preserving the original request error`)
++        }
++        return next()
++      }
++
+       const generation = agent.session.surface.replaceGeneration
+       let result: CompactionResult | null
+       try {
+@@ -294,6 +328,11 @@ export class BasicCompactionEngine extends CompactionEngine {
+     trigger: CompactionTrigger,
+     signal: AbortSignal,
+   ): Promise<CompactionResult | null> {
++    const cp = this.ctx.get('contextProvider')
++    if (cp?.handlesSession(agent.session.id)) {
++      this.ctx.logger.debug(`${trigger} compaction handled by external contextProvider`)
++      return null
++    }
+     const header = agent.session.requestHeader()
+     if (header === undefined || routedTarget(agent.session) === undefined) return null
+     switch (trigger) {
+@@ -415,6 +454,37 @@ export class BasicCompactionEngine extends CompactionEngine {
+         const operationSignal = AbortSignal.any([agentSignal, signal])
+         try {
+           operationSignal.throwIfAborted()
++          const cp = this.ctx.get('contextProvider')
++          if (cp?.handlesSession(agent.session.id)) {
++            if (cp.compactSession === undefined) return null
++            const delegated = await cp.compactSession({
++              sessionId: agent.session.id, trigger: 'manual', signal: operationSignal,
++            })
++            operationSignal.throwIfAborted()
++            if (delegated === null || delegated.foldedCount <= 0) return null
++            // Presentation-only mapping: these anchors refer to existing history;
++            // the provider persists its own folds without native surface replacements.
++            const anchorSeq = SessionSeq(Math.max(0, agent.session.seq - 1))
++            const seqs = agent.session.surface.nodes
++            const shadowedSeqs = Array.from(
++              { length: delegated.foldedCount },
++              (_, index) => seqs[index] ?? anchorSeq,
++            )
++            return {
++              compactionId: CompactionId(`external:${randomUUID()}`),
++              ...sourceCommandId === undefined ? {} : { sourceCommandId },
++              startSeq: anchorSeq,
++              summarySeq: anchorSeq,
++              endSeq: anchorSeq,
++              summary: delegated.summary ? [{ type: 'text', text: delegated.summary }] : [],
++              shadowedRange: {
++                start: shadowedSeqs[0] ?? anchorSeq,
++                end: shadowedSeqs.at(-1) ?? anchorSeq,
++              },
++              shadowedSeqs,
++              shadowedTokenCount: Math.max(0, Math.round(delegated.freedTokens ?? 0)),
++            } satisfies CompactionResult
++          }
+           const range = selectCompactableRange(
+             agent.session,
+             this.ctx.tokenMeter.measure(agent.session),
+diff --git a/packages/compaction/compaction-basic/tsconfig.json b/packages/compaction/compaction-basic/tsconfig.json
+index 8c3bbf0d201..292a80fe4d7 100644
+--- a/packages/compaction/compaction-basic/tsconfig.json
++++ b/packages/compaction/compaction-basic/tsconfig.json
+@@ -24,6 +24,9 @@
+     {
+       "path": "../../core/session"
+     },
++    {
++      "path": "../../core/agent-loop"
++    },
+     {
+       "path": "../../core/agent"
+     },
+diff --git a/packages/core/agent-loop/README.md b/packages/core/agent-loop/README.md
+index 30443d6acee..52c8cb870f9 100644
+--- a/packages/core/agent-loop/README.md
++++ b/packages/core/agent-loop/README.md
+@@ -56,6 +56,10 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
+ 
+ A configured resume records the declared route as the Session selection before publication. Programmatic resume preserves the Session choice unless its setup explicitly records another route; initial `agentOptions` alone do not override saved history.
+ 
++### External context providers
++
++The optional global `contextProvider` service claims sessions through `handlesSession` and supplies their prepared, materialized, and committed working context. Its optional `compactSession` operation accepts a session id, a `manual`, `pressure`, or `context-overflow` trigger, and an `AbortSignal`, returning a fold count with optional freed-token accounting and summary text, or `null` for no progress. Providers persist their own folds without replacing the native session surface; compaction consumers read this optional service through `ctx.get('contextProvider')`.
++
+ ### Create or resume agents programmatically
+ 
+ Plugins and hosts create agents through `ctx.agents.create()` and resume persisted sessions through `ctx.agents.resume()`; both return an `AgentHandle` whose `dispose()` owns exact teardown. The loop runs each created agent to completion — the handle is only needed when the caller must tear the agent down itself.
+diff --git a/packages/core/agent-loop/src/agent.ts b/packages/core/agent-loop/src/agent.ts
+index 7ec43dd1323..e68c2a9f8c6 100644
+--- a/packages/core/agent-loop/src/agent.ts
++++ b/packages/core/agent-loop/src/agent.ts
+@@ -19,7 +19,7 @@ import type {
+   RequestErrorAction,
+ } from '@deepseek-ai/dsh-agent'
+ import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
+-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
++import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall, ToolResultMessage } from '@deepseek-ai/dsh-llm'
+ import {
+   LlmError,
+   createAssistantMessage,
+@@ -36,11 +36,13 @@ import { renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-pro
+ import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
+ import { ToolActivationError, ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
+ import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
++import { randomUUID } from 'node:crypto'
+ import type { Context } from '@deepseek-ai/cordis'
+ import { ReactLoopInbox } from './inbox.ts'
+ import { RuntimeContextProjection } from './runtime-context.ts'
+ import { AssistantStreamAttempt } from './assistant-stream.ts'
+ import { SystemPromptProjection } from './runtime-context.ts'
++import type { ContextMaterializeOutput, ContextToolEventMeta } from './context-provider.ts'
+ 
+ /** Projected facts consumed by this driver; registration stays with the factory. */
+ interface LoopProjections {
+@@ -72,6 +74,8 @@ type PreparedStep =
+     selection: Readonly<ModelSelection>
+     /** Admission shared by the step's declarations and dispatch; the turn disposes it after the step. */
+     toolSet: ResolvedToolSet
++    /** Non-human inbox message IDs claimed to wake Step 1 (native turn-trigger classification). */
++    wakingMessageIds: readonly string[]
+   }
+ 
+ /** Remove adapter-derived values before plugins propose the next request config. */
+@@ -291,6 +295,10 @@ export class ReactLoopAgent implements Agent {
+     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
+     const signal = this.phase.abort.signal
+     const claimed = this.inbox.claim(target, position.turn)
++    const hasClaimedHuman = claimed.some(message => message.source.kind === 'user')
++    const wakingMessageIds: string[] = position.step === 1 && (target === 'next-turn' || !hasClaimedHuman)
++      ? claimed.filter(message => message.source.kind !== 'user').map(message => String(message.id))
++      : []
+     const selection = this.model.current()
+     if (selection === undefined) {
+       throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
+@@ -315,7 +323,7 @@ export class ReactLoopAgent implements Agent {
+         toolSet.dispose()
+         return decision
+       }
+-      return { ...decision, assembly, selection, toolSet }
++      return { ...decision, assembly, selection, toolSet, wakingMessageIds }
+     } catch (error: unknown) {
+       toolSet.dispose()
+       throw error
+@@ -344,8 +352,11 @@ export class ReactLoopAgent implements Agent {
+       this.throwError(error)
+     }
+     phase.turn = turn
++    const turnStartedAt = Date.now()
++    const turnRunId = `${this.session.id}:t${turn}:${randomUUID().slice(0, 8)}`
+     let turnEnds: TurnEndReason | null = null
+     let target: InboxTarget = 'next-turn'
++    const turnCursor: { id?: string } = {}
+     try {
+       while (true) {
+         signal.throwIfAborted()
+@@ -373,7 +384,11 @@ export class ReactLoopAgent implements Agent {
+           try {
+             // max-tokens is sticky: once any step hits the ceiling, later steps
+             // that complete normally must not downgrade the turn outcome.
+-            const stepEnd = await this.step(decision)
++            const stepOutcome = await this.step(decision, turnRunId, turnCursor)
++            if (stepOutcome.nextCursorId !== undefined) {
++              turnCursor.id = stepOutcome.nextCursorId
++            }
++            const stepEnd = stepOutcome.end
+             // max-tokens stays sticky: a later completed step must not
+             // downgrade the turn outcome.
+             if (turnEnds === null || turnEnds.kind !== 'max-tokens') turnEnds = stepEnd
+@@ -429,6 +444,23 @@ export class ReactLoopAgent implements Agent {
+       } catch (error: unknown) {
+         this.throwError(error)
+       }
++      const rawContextProvider = this.loopCtx.get('contextProvider')
++      const contextProvider = rawContextProvider?.handlesSession(this.session.id)
++        ? rawContextProvider
++        : undefined
++      if (contextProvider?.onTurnEnded !== undefined && turnEnds !== null) {
++        await Promise.resolve(
++          contextProvider.onTurnEnded({
++            sessionId: this.session.id,
++            runId: turnRunId,
++            turn,
++            reason: turnEnds,
++            ...turnCursor.id === undefined ? {} : { cursorId: turnCursor.id },
++            startedAt: turnStartedAt,
++            finishedAt: Date.now(),
++          }),
++        ).catch(() => {})
++      }
+     }
+     if (!this.inbox.hasPending) return false
+     phase.abort = new AbortController()
+@@ -438,7 +470,11 @@ export class ReactLoopAgent implements Agent {
+     return true
+   }
+ 
+-  private async step(decision: Extract<PreparedStep, { kind: 'enter' }>): Promise<StepEndReason | null> {
++  private async step(
++    decision: Extract<PreparedStep, { kind: 'enter' }>,
++    turnRunId: string,
++    turnCursor: { id?: string },
++  ): Promise<{ end: StepEndReason | null; nextCursorId?: string }> {
+     /* v8 ignore next -- private callers establish the running phase before executing a step */
+     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": step outside running phase`)
+     const { turn, step, abort: { signal } } = this.phase
+@@ -446,8 +482,14 @@ export class ReactLoopAgent implements Agent {
+ 
+     const { assembly } = decision
+     const renderedPrompt = renderPrompt(assembly)
++    const rawContextProvider = this.loopCtx.get('contextProvider')
++    const contextProvider = rawContextProvider?.handlesSession(this.session.id)
++      ? rawContextProvider
++      : undefined
++    let stepCursorId = turnCursor.id
+     let firstAttempt = true
+     while (true) {
++      const attemptStartedAt = Date.now()
+       const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
+       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
+         ...assembleContextFor(this, signal), modelSelection: decision.selection,
+@@ -455,6 +497,8 @@ export class ReactLoopAgent implements Agent {
+       const sections = renderContextSections(currentContext)
+       const context = this.runtimeContext.project(sections)
+       signal.throwIfAborted()
++      const priorSessionMessages =
++        firstAttempt && contextProvider !== undefined ? this.session.deriveMessages() : undefined
+       const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
+       const commits = this.systemPrompt.project(renderedPrompt, {
+         inHistory: preparedCall?.systemPromptUpdate === 'in-history',
+@@ -466,23 +510,89 @@ export class ReactLoopAgent implements Agent {
+         this.session.append('system/message', { turn, step, message }, intent)
+       }
+       let contextAdmitted = false
++      const admittedMessages: Message[] = []
++      const newUserMessages: UserMessage[] = []
+       if (firstAttempt) {
+         for (const message of decision.messages) {
+           if (message.source.kind === 'runtime-context') {
+             if (context !== undefined && !contextAdmitted) {
+               this.session.append('user/message', context, { surfaceOp: 'append' })
++              admittedMessages.push(context)
+               contextAdmitted = true
+             }
+           } else {
+             this.session.append('user/message', message, { surfaceOp: 'append' })
++            admittedMessages.push(message)
++            newUserMessages.push(message)
+           }
+         }
+       }
+       if (context !== undefined && !contextAdmitted) {
+         this.session.append('user/message', context, { surfaceOp: 'append' })
++        if (firstAttempt) {
++          admittedMessages.push(context)
++        }
++      }
++      if (firstAttempt && contextProvider !== undefined) {
++        const lineage =
++          this.session.header.parentSession !== undefined || this.session.header.isSeeded
++            ? {
++                ...(this.session.header.parentSession !== undefined
++                  ? { parentSessionId: this.session.header.parentSession }
++                  : {}),
++                ...(this.session.header.isSeeded ? { isSeeded: true } : {}),
++              }
++            : undefined
++        const prepared = await contextProvider.prepareStep({
++          sessionId: this.session.id,
++          runId: turnRunId,
++          ...stepCursorId !== undefined ? { cursorId: stepCursorId } : {},
++          prepareKey: `${turnRunId}:s${step}`,
++          ...this.session.header.cwd === undefined ? {} : { cwd: this.session.header.cwd },
++          turn,
++          step,
++          renderedSystemPrompt: renderedPrompt,
++          ...context === undefined ? {} : { runtimeContext: context },
++          newUserMessages,
++          admittedMessages,
++          ...decision.wakingMessageIds.length > 0 ? { wakingMessageIds: decision.wakingMessageIds } : {},
++          ...priorSessionMessages !== undefined && priorSessionMessages.length > 0
++            ? { seedMessages: priorSessionMessages }
++            : {},
++          ...lineage !== undefined ? { lineage } : {},
++        })
++        if (prepared?.cursorId !== undefined) {
++          stepCursorId = prepared.cursorId
++          turnCursor.id = prepared.cursorId
++        }
+       }
+       firstAttempt = false
+-      const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
++      let materialized: ContextMaterializeOutput | undefined
++      if (contextProvider !== undefined) {
++        materialized = await contextProvider.materialize({
++          sessionId: this.session.id,
++          runId: turnRunId,
++          turn,
++          step,
++          ...stepCursorId !== undefined ? { cursorId: stepCursorId } : {},
++          renderedSystemPrompt: renderedPrompt,
++          ...context === undefined ? {} : { runtimeContext: context },
++          provider: config.provider,
++          model: config.model,
++        })
++        stepCursorId = materialized.cursorId
++        turnCursor.id = materialized.cursorId
++        signal.throwIfAborted()
++      }
++      const request = this.buildRequest(
++        config,
++        preparedCall,
++        assembly.tools,
++        { turn, step },
++        startsRequestSeries,
++        signal,
++        materialized?.messages,
++      )
+       const live = new AssistantStreamAttempt(
+         this.session.id,
+         ++this.assistantAttemptCounter,
+@@ -508,21 +618,59 @@ export class ReactLoopAgent implements Agent {
+           if (signal.aborted) {
+             const content = live.interruptedBlocks()
+             if (content.length > 0) {
+-              live.settle('assistant/message', () => this.session.append('assistant/message', {
+-                turn,
+-                step,
+-                message: createAssistantMessage({
+-                  content,
+-                  source: {
++              const interruptedMessage = createAssistantMessage({
++                content,
++                source: {
++                  provider: request.provider,
++                  model: request.model,
++                  ...live.replayState === undefined ? {} : { replayState: live.replayState },
++                },
++              })
++              let interruptedSeq: number | undefined
++              live.settle('assistant/message', () => {
++                const seq = this.session.append('assistant/message', {
++                  turn,
++                  step,
++                  message: interruptedMessage,
++                  interrupted: true,
++                  ...live.usage === undefined ? {} : { usage: live.usage },
++                  stream: live.stream,
++                }, { surfaceOp: 'append' }).seq
++                interruptedSeq = seq
++                return seq
++              })
++              if (contextProvider !== undefined && materialized !== undefined) {
++                let abortedCommit: Awaited<ReturnType<typeof contextProvider.onStepCommitted>> | undefined
++                try {
++                  abortedCommit = await contextProvider.onStepCommitted({
++                    sessionId: this.session.id,
++                    runId: turnRunId,
++                    turn,
++                    step,
++                    cursorId: materialized.cursorId,
++                    commitKey: `${this.session.id}:t${turn}:s${step}:seq${interruptedSeq ?? live.attemptId}:aborted`,
++                    attemptId: String(live.attemptId),
+                     provider: request.provider,
+                     model: request.model,
+-                    ...live.replayState === undefined ? {} : { replayState: live.replayState },
+-                  },
+-                }),
+-                interrupted: true,
+-                ...live.usage === undefined ? {} : { usage: live.usage },
+-                stream: live.stream,
+-              }, { surfaceOp: 'append' }).seq)
++                    requestMessages: materialized.messages,
++                    prefixHashes: materialized.prefixHashes,
++                    toolNames: assembly.tools.map(t => t.name),
++                    assistant: interruptedMessage,
++                    toolResults: [],
++                    ...live.usage === undefined ? {} : { usage: live.usage },
++                    finishReason: 'aborted',
++                    interrupted: true,
++                    startedAt: attemptStartedAt,
++                    finishedAt: Date.now(),
++                  })
++                } catch {
++                  abortedCommit = undefined
++                }
++                if (abortedCommit?.nextCursorId !== undefined) {
++                  stepCursorId = abortedCommit.nextCursorId
++                  turnCursor.id = abortedCommit.nextCursorId
++                }
++              }
+             } else {
+               live.settle(
+                 'assistant/attempt',
+@@ -577,37 +725,129 @@ export class ReactLoopAgent implements Agent {
+             ...live.replayState !== undefined ? { replayState: live.replayState } : {},
+           },
+         })
++        let settledAssistantSeq: number | undefined
+         live.settle(
+           'assistant/message',
+-          () => this.session.append('assistant/message', {
++          () => {
++            const seq = this.session.append('assistant/message', {
++              turn,
++              step,
++              message,
++              ...live.usage === undefined ? {} : { usage: live.usage },
++              stream: live.stream,
++            }, { surfaceOp: 'append' }).seq
++            settledAssistantSeq = seq
++            return seq
++          },
++        )
++        const commitKey = `${this.session.id}:t${turn}:s${step}:seq${settledAssistantSeq ?? live.attemptId}`
++        const commitStepToContext = async (
++          toolResults: readonly ToolResultMessage[],
++          finishReason: string,
++          toolEventMeta?: Readonly<Record<string, ContextToolEventMeta>>,
++        ): Promise<string | undefined> => {
++          if (contextProvider === undefined || materialized === undefined) return stepCursorId
++          const res = await contextProvider.onStepCommitted({
++            sessionId: this.session.id,
++            runId: turnRunId,
+             turn,
+             step,
+-            message,
++            cursorId: materialized.cursorId,
++            commitKey,
++            attemptId: String(live.attemptId),
++            provider: request.provider,
++            model: request.model,
++            requestMessages: materialized.messages,
++            prefixHashes: materialized.prefixHashes,
++            toolNames: assembly.tools.map(t => t.name),
++            assistant: message,
++            toolResults,
++            ...toolEventMeta !== undefined && Object.keys(toolEventMeta).length > 0 ? { toolEventMeta } : {},
+             ...live.usage === undefined ? {} : { usage: live.usage },
+-            stream: live.stream,
+-          }, { surfaceOp: 'append' }).seq,
+-        )
+-        if (finish.kind === 'max-tokens') return { kind: 'max-tokens' }
++            finishReason,
++            startedAt: attemptStartedAt,
++            finishedAt: Date.now(),
++          })
++          const nextId = res?.nextCursorId ?? stepCursorId
++          if (nextId !== undefined) {
++            stepCursorId = nextId
++            turnCursor.id = nextId
++          }
++          return nextId
++        }
++
++        if (finish.kind === 'max-tokens') {
++          const nextCursorId = await commitStepToContext([], 'max-tokens')
++          return {
++            end: { kind: 'max-tokens' },
++            ...(nextCursorId !== undefined ? { nextCursorId } : {}),
++          }
++        }
+ 
+         const toolCalls = message.content.filter(block => block.type === 'tool-call')
+-        if (toolCalls.length === 0) return { kind: 'completed' }
++        if (toolCalls.length === 0) {
++          const nextCursorId = await commitStepToContext([], 'completed')
++          return {
++            end: { kind: 'completed' },
++            ...(nextCursorId !== undefined ? { nextCursorId } : {}),
++          }
++        }
+         const maxParallelToolCalls = this.loopCtx.agentLoop.config.maxParallelToolCalls.get()
++        const seqBeforeTools = this.session.seq
++        const collectNewToolResults = (): {
++          toolResults: ToolResultMessage[]
++          toolEventMeta: Record<string, ContextToolEventMeta>
++        } => {
++          const toolResults: ToolResultMessage[] = []
++          const toolEventMeta: Record<string, ContextToolEventMeta> = {}
++          for (const event of this.session.snapshotEvents(seqBeforeTools)) {
++            if (event.type !== 'tool/result') continue
++            const toolMsg = event.data.message
++            toolResults.push(toolMsg)
++            const callId = String(toolMsg.toolCallId)
++            if (callId.length > 0) {
++              const entry: { meta?: unknown; error?: unknown; content?: readonly unknown[] } = {}
++              if (event.data.meta !== undefined) entry.meta = event.data.meta
++              if (event.data.error !== undefined) entry.error = event.data.error
++              if (toolMsg.content.length > 0) entry.content = toolMsg.content
++              if (entry.meta !== undefined || entry.error !== undefined || entry.content !== undefined) {
++                toolEventMeta[callId] = entry
++              }
++            }
++          }
++          return { toolResults, toolEventMeta }
++        }
++        let toolExecResult: Awaited<ReturnType<typeof this.loopCtx.tools.execute>>
+         try {
+-          const result = await this.loopCtx.tools.execute({
++          toolExecResult = await this.loopCtx.tools.execute({
+             calls: toolCalls, signal, agent: this, log: { turn, step },
+             maxParallelToolCalls, toolSet: decision.toolSet,
+           })
+-          for (const context of result.additionalContexts) {
+-            this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+-          }
+-          return result.concluded ? { kind: 'completed' } : null
+         } catch (error: unknown) {
++          const { toolResults: partialResults, toolEventMeta: partialMeta } = collectNewToolResults()
++          if (partialResults.length > 0) {
++            await commitStepToContext(partialResults, 'tool-error', partialMeta).catch(() => {})
++          }
+           if (!(error instanceof ToolBatchExecutionError)) throw error
+           for (const context of error.partial.additionalContexts) {
+             this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+           }
+           throw error.cause
+         }
++        // Keep context commit outside tool execution catch so a trace/commit failure never double-commits tool results.
++        const { toolResults, toolEventMeta } = collectNewToolResults()
++        const nextCursorId = await commitStepToContext(
++          toolResults,
++          toolExecResult.concluded ? 'completed' : 'tool-calls',
++          toolEventMeta,
++        )
++        for (const context of toolExecResult.additionalContexts) {
++          this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
++        }
++        return {
++          end: toolExecResult.concluded ? { kind: 'completed' } : null,
++          ...(nextCursorId !== undefined ? { nextCursorId } : {}),
++        }
+       } catch (error: unknown) {
+         if (!live.ended) live.abandon()
+         throw error
+@@ -666,6 +906,7 @@ export class ReactLoopAgent implements Agent {
+     position: { turn: number; step: number },
+     startsRequestSeries: boolean,
+     signal: AbortSignal,
++    overrideMessages?: readonly Message[],
+   ): GenerateOptions {
+     const { session } = this
+     const surfaceGeneration = session.surface.contentGeneration
+@@ -731,7 +972,7 @@ export class ReactLoopAgent implements Agent {
+ 
+     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
+     deepFreeze(header)
+-    const boundaryMessages = session.deriveMessages()
++    const boundaryMessages = overrideMessages !== undefined ? [...overrideMessages] : session.deriveMessages()
+     for (const message of boundaryMessages) {
+       if (this.frozenMessages.has(message)) continue
+       deepFreeze(message)
+diff --git a/packages/core/agent-loop/src/index.ts b/packages/core/agent-loop/src/index.ts
+index bda53c3b567..8cd484ddf88 100644
+--- a/packages/core/agent-loop/src/index.ts
++++ b/packages/core/agent-loop/src/index.ts
+@@ -835,4 +835,19 @@ export class AgentLoop extends Service implements AgentFactory {
+   }
+ }
+ 
++export type {
++  ContextCompactionTrigger,
++  ContextCompactSessionInput,
++  ContextCompactSessionOutput,
++  ContextMaterializeInput,
++  ContextMaterializeOutput,
++  ContextPrepareStepInput,
++  ContextPrepareStepOutput,
++  ContextPrepareStepReceipt,
++  ContextProvider,
++  ContextStepCommitInput,
++  ContextStepCommitOutput,
++  ContextToolEventMeta,
++  ContextTurnEndInput,
++} from './context-provider.ts'
+ export default AgentLoop
+diff --git a/packages/core/agent-loop/src/context-provider.ts b/packages/core/agent-loop/src/context-provider.ts
+new file mode 100644
+index 00000000000..a9d9ea484e8
+--- /dev/null
++++ b/packages/core/agent-loop/src/context-provider.ts
+@@ -0,0 +1,163 @@
++import type {
++  AssistantMessage,
++  Message,
++  TokenUsage,
++  ToolResultMessage,
++  UserMessage,
++} from '@deepseek-ai/dsh-llm'
++import type { SessionId } from '@deepseek-ai/dsh-session'
++
++export interface ContextPrepareStepInput {
++  readonly sessionId: SessionId
++  /** Stable identifier for the current turn execution run. */
++  readonly runId?: string
++  /** Explicit turn-bound write cursor carried across steps in this run. */
++  readonly cursorId?: string
++  /** Optional idempotency key for this step's prepare phase (e.g. runId:sN). */
++  readonly prepareKey?: string
++  readonly cwd?: string
++  readonly turn: number
++  readonly step: number
++  readonly renderedSystemPrompt: string
++  readonly runtimeContext?: UserMessage
++  readonly newUserMessages: readonly UserMessage[]
++  /** Ordered messages admitted to the session on this step (including host context injections & runtime-context snapshots). */
++  readonly admittedMessages?: readonly Message[]
++  /** Message IDs claimed from the inbox that woke/triggered this turn (maps to native turn-trigger). */
++  readonly wakingMessageIds?: readonly string[]
++  /** Prior derived session messages before this step's new user messages (used on initial takeover / fork seeding). */
++  readonly seedMessages?: readonly Message[]
++  /** Durable host lineage metadata for fork/subagent sessions. */
++  readonly lineage?: {
++    readonly parentSessionId?: string
++    readonly isSeeded?: boolean
++  }
++}
++
++export interface ContextPrepareStepReceipt {
++  readonly runId?: string
++  readonly cursorId: string
++  readonly revision: number
++  readonly addedPlacementIds: readonly string[]
++  readonly addedNodeIds: readonly string[]
++}
++
++export interface ContextPrepareStepOutput {
++  /** Advanced write cursor after admitting this step's inputs, propagated immediately to materialize & onStepCommitted. */
++  readonly cursorId: string
++  /** Workspace revision observed after prepareStep completes. */
++  readonly revision: number
++  /** Receipt summarizing placements/nodes admitted during this prepareStep call. */
++  readonly receipt: ContextPrepareStepReceipt
++}
++
++export interface ContextMaterializeInput {
++  readonly sessionId: SessionId
++  readonly runId?: string
++  readonly turn: number
++  readonly step: number
++  /** Optional turn-bound cursor captured from prepareStep or an earlier step in this same turn. */
++  readonly cursorId?: string
++  readonly renderedSystemPrompt: string
++  readonly runtimeContext?: UserMessage
++  readonly provider: string
++  readonly model: string
++}
++
++export interface ContextMaterializeOutput {
++  readonly messages: readonly Message[]
++  readonly cursorId: string
++  readonly prefixHashes: readonly string[]
++}
++
++export interface ContextToolEventMeta {
++  readonly meta?: unknown
++  readonly error?: unknown
++  readonly content?: readonly unknown[]
++}
++
++export interface ContextStepCommitInput {
++  readonly sessionId: SessionId
++  readonly runId?: string
++  readonly turn: number
++  readonly step: number
++  readonly cursorId: string
++  /** Durable idempotency key derived from session event identity (e.g. session:turn:step:seq). */
++  readonly commitKey?: string
++  readonly attemptId?: string
++  readonly provider: string
++  readonly model: string
++  readonly requestMessages: readonly Message[]
++  readonly prefixHashes: readonly string[]
++  readonly toolNames: readonly string[]
++  readonly assistant: AssistantMessage
++  readonly toolResults: readonly ToolResultMessage[]
++  readonly toolEventMeta?: Readonly<Record<string, ContextToolEventMeta>>
++  readonly usage?: TokenUsage
++  readonly finishReason: string
++  readonly interrupted?: boolean
++  readonly startedAt: number
++  readonly finishedAt: number
++}
++
++export interface ContextStepCommitOutput {
++  /** Cursor resulting from committing this step, propagated to subsequent steps/retries in the same turn. */
++  readonly nextCursorId?: string
++}
++
++export interface ContextTurnEndInput {
++  readonly sessionId: SessionId
++  readonly runId?: string
++  readonly turn: number
++  readonly reason: {
++    readonly kind: string
++    readonly [key: string]: unknown
++  }
++  /** Final cursor tracked across steps in this turn, when at least one step materialized/committed. */
++  readonly cursorId?: string
++  readonly startedAt: number
++  readonly finishedAt: number
++}
++
++/** Why the context owner is asked to reduce its working history. */
++export type ContextCompactionTrigger = 'manual' | 'pressure' | 'context-overflow'
++
++/** Session and cancellation scope for provider-owned compaction. */
++export interface ContextCompactSessionInput {
++  readonly sessionId: SessionId
++  readonly trigger: ContextCompactionTrigger
++  readonly signal: AbortSignal
++}
++
++/** Completed provider-owned folds; a non-positive count means no progress. */
++export interface ContextCompactSessionOutput {
++  readonly foldedCount: number
++  readonly freedTokens?: number
++  readonly summary?: string
++}
++
++/**
++ * Optional Cordis service seam allowing an out-of-tree context manager (e.g. dsh-context-os)
++ * to own mutable working context & independent run traces while reusing DSH's agent-loop and tools.
++ */
++export interface ContextProvider {
++  handlesSession(sessionId: SessionId): boolean
++  /**
++   * Reduce provider-owned history without replacing the native session surface.
++   * @param input - session, trigger, and operation cancellation signal.
++   * @returns completed folds, or `null` when no useful reduction is available.
++   */
++  compactSession?(
++    input: ContextCompactSessionInput,
++  ): Promise<ContextCompactSessionOutput | null> | ContextCompactSessionOutput | null
++  prepareStep(input: ContextPrepareStepInput): Promise<ContextPrepareStepOutput | void> | ContextPrepareStepOutput | void
++  materialize(input: ContextMaterializeInput): Promise<ContextMaterializeOutput> | ContextMaterializeOutput
++  onStepCommitted(input: ContextStepCommitInput): Promise<ContextStepCommitOutput | void> | ContextStepCommitOutput | void
++  onTurnEnded?(input: ContextTurnEndInput): Promise<void> | void
++}
++
++declare module '@deepseek-ai/cordis' {
++  interface Context {
++    contextProvider?: ContextProvider
++  }
++}
+diff --git a/packages/core/agent-loop/tests/context-provider-r2.spec.ts b/packages/core/agent-loop/tests/context-provider-r2.spec.ts
+new file mode 100644
+index 00000000000..fa2ef5d6060
+--- /dev/null
++++ b/packages/core/agent-loop/tests/context-provider-r2.spec.ts
+@@ -0,0 +1,239 @@
++import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
++import { createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
++import { describe, expect, it } from 'vitest'
++import { Context } from '@deepseek-ai/cordis'
++import AgentRegistry from '@deepseek-ai/dsh-agent'
++import AgentLoop, {
++  type ContextMaterializeInput,
++  type ContextPrepareStepInput,
++  type ContextProvider,
++  type ContextStepCommitInput,
++  type ContextTurnEndInput,
++} from '@deepseek-ai/dsh-agent-loop'
++import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
++import LlmRuntime, { LlmError } from '@deepseek-ai/dsh-llm'
++import type { ContextFormed } from '@deepseek-ai/dsh-llm'
++import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
++import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
++import ToolRuntime from '@deepseek-ai/dsh-tools'
++import { MockAdapter, textResponse, toolCallResponse } from './mock-adapter.ts'
++
++declare module '@deepseek-ai/dsh-llm' {
++  interface MessageSourceMap {
++    'progress-rules': { kind: 'progress-rules' } & ContextFormed
++  }
++}
++
++async function setupHarness(adapter: MockAdapter): Promise<Context> {
++  const ctx = new Context()
++  await ctx.plugin(LlmRuntime)
++  await ctx.plugin(SessionStore)
++  await ctx.plugin(SessionProjectionRegistry)
++  await ctx.plugin(SystemPrompt)
++  await ctx.plugin(ToolRuntime)
++  await ctx.plugin(NativeToolExecutor)
++  await ctx.plugin(AgentRegistry)
++  await ctx.plugin(AgentLoop, { agents: [] })
++  ctx.llm.registerAdapter(['mock'], adapter)
++  ctx.tools.register({
++    name: 'ping',
++    description: 'ping test tool',
++    parameters: { type: 'object', properties: {}, additionalProperties: false },
++    output: {
++      schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
++      render: () => [{ type: 'text', text: 'pong' }],
++    },
++    execute: async () => ({ ok: true }),
++  })
++  return ctx
++}
++
++describe('ContextProvider R2-7 cursor propagation seam', () => {
++  it('propagates prepareStep returned cursorId immediately to materialize, onStepCommitted, and onTurnEnded across mid-turn injection', async () => {
++    const adapter = new MockAdapter([
++      toolCallResponse('call_1', 'ping', {}),
++      textResponse('final after progress rules'),
++    ])
++    const ctx = await setupHarness(adapter)
++
++    const prepareCalls: ContextPrepareStepInput[] = []
++    const materializeCalls: ContextMaterializeInput[] = []
++    const commitCalls: ContextStepCommitInput[] = []
++    const turnEndCalls: ContextTurnEndInput[] = []
++
++    // Simulated cursor chain keyed by cursorId -> messages accumulated along that branch
++    const chainByCursor = new Map<string, Message[]>()
++    let cursorSeq = 0
++    let revision = 0
++
++    const provider: ContextProvider = {
++      handlesSession: () => true,
++      prepareStep(input) {
++        prepareCalls.push(input)
++        const base = input.cursorId ? [...(chainByCursor.get(input.cursorId) ?? [])] : []
++        const added = [...(input.admittedMessages ?? [])]
++        let nextCursorId = input.cursorId ?? 'placement:p_root'
++        const addedPlacementIds: string[] = []
++        if (added.length > 0) {
++          revision += 1
++          cursorSeq += 1
++          nextCursorId = `placement:p_prep_${cursorSeq}`
++          addedPlacementIds.push(`p_prep_${cursorSeq}`)
++          chainByCursor.set(nextCursorId, [...base, ...added])
++        } else if (!chainByCursor.has(nextCursorId)) {
++          chainByCursor.set(nextCursorId, base)
++        }
++        return {
++          cursorId: nextCursorId,
++          revision,
++          receipt: {
++            ...(input.runId !== undefined ? { runId: input.runId } : {}),
++            cursorId: nextCursorId,
++            revision,
++            addedPlacementIds,
++            addedNodeIds: [],
++          },
++        }
++      },
++      materialize(input) {
++        materializeCalls.push(input)
++        const cid = input.cursorId ?? 'placement:p_root'
++        const msgs = chainByCursor.get(cid) ?? []
++        return {
++          cursorId: cid,
++          messages: msgs,
++          prefixHashes: msgs.map((_m, i) => `h_${i}`),
++        }
++      },
++      onStepCommitted(input) {
++        commitCalls.push(input)
++        const base = [...(chainByCursor.get(input.cursorId) ?? [])]
++        cursorSeq += 1
++        const nextCursorId = `placement:p_commit_${cursorSeq}`
++        chainByCursor.set(nextCursorId, [...base, input.assistant, ...input.toolResults])
++        return { nextCursorId }
++      },
++      onTurnEnded(input) {
++        turnEndCalls.push(input)
++      },
++    }
++
++    ctx.provide('contextProvider', provider)
++
++    // Inject a host progress-rules message on step 2 (replaying R2-7 Step 7!)
++    ctx.on('agent/pre-step', (event, next) => {
++      if (event.step === 2) {
++        const progressMsg = createUserMessage({
++          content: [{ type: 'text', text: '[progress-rules] finish up cleanly' }],
++          source: { kind: 'progress-rules' },
++        })
++        return Promise.resolve({
++          kind: 'enter',
++          messages: [...event.messages, progressMsg],
++        })
++      }
++      return next()
++    })
++
++    const agent = await ctx.agentLoop.create(SessionId('cp-r2-7'), { provider: 'mock', model: 'mock' })
++    agent.followup(createUserMessage({
++      content: [{ type: 'text', text: 'run ping then reply' }],
++      source: { kind: 'user' },
++    }))
++    await agent.whenIdle()
++
++    // 2 steps prepared, materialized, committed, and 1 turn ended — all sharing the same runId
++    expect(prepareCalls).toHaveLength(2)
++    expect(materializeCalls).toHaveLength(2)
++    expect(commitCalls).toHaveLength(2)
++    expect(turnEndCalls).toHaveLength(1)
++
++    const runId = prepareCalls[0]!.runId
++    expect(runId).toBeTruthy()
++    expect(prepareCalls[1]!.runId).toBe(runId)
++    expect(materializeCalls[0]!.runId).toBe(runId)
++    expect(materializeCalls[1]!.runId).toBe(runId)
++    expect(commitCalls[0]!.runId).toBe(runId)
++    expect(commitCalls[1]!.runId).toBe(runId)
++    expect(turnEndCalls[0]!.runId).toBe(runId)
++
++    // Step 1: prepareStep returns placement:p_prep_1 -> materialize & commit both receive placement:p_prep_1
++    expect(prepareCalls[0]!.cursorId).toBeUndefined()
++    expect(materializeCalls[0]!.cursorId).toBe('placement:p_prep_1')
++    expect(commitCalls[0]!.cursorId).toBe('placement:p_prep_1')
++
++    // Step 2: prepareStep receives Step 1 commit cursor (placement:p_commit_2), advances to placement:p_prep_3
++    expect(prepareCalls[1]!.cursorId).toBe('placement:p_commit_2')
++    expect(materializeCalls[1]!.cursorId).toBe('placement:p_prep_3')
++    expect(commitCalls[1]!.cursorId).toBe('placement:p_prep_3')
++
++    // Step 2 actual LLM request MUST contain the progress-rules message!
++    const step2ReqTexts = adapter.requests[1]!.messages.flatMap(m =>
++      m.content.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map(b => b.text),
++    )
++    expect(step2ReqTexts).toContain('[progress-rules] finish up cleanly')
++
++    // onTurnEnded receives Step 2's final committed cursor
++    expect(turnEndCalls[0]!.cursorId).toBe('placement:p_commit_4')
++  })
++
++  it('reuses the prepared step cursor across LLM retries without invoking prepareStep twice', async () => {
++    const adapter = new MockAdapter([
++      () => {
++        throw LlmError.fromFailure({ code: 'RATE_LIMIT', message: 'retry me' })
++      },
++      textResponse('recovered after retry'),
++    ])
++    const ctx = await setupHarness(adapter)
++
++    const prepareCalls: ContextPrepareStepInput[] = []
++    const materializeCalls: ContextMaterializeInput[] = []
++    const commitCalls: ContextStepCommitInput[] = []
++
++    ctx.on('agent/request-error', async () => ({ kind: 'retry' }))
++
++    const provider: ContextProvider = {
++      handlesSession: () => true,
++      prepareStep(input) {
++        prepareCalls.push(input)
++        return {
++          cursorId: 'placement:p_retry_prep',
++          revision: 1,
++          receipt: {
++            cursorId: 'placement:p_retry_prep',
++            revision: 1,
++            addedPlacementIds: ['p_retry_prep'],
++            addedNodeIds: ['n_retry_prep'],
++          },
++        }
++      },
++      materialize(input) {
++        materializeCalls.push(input)
++        return {
++          cursorId: input.cursorId ?? 'placement:p_fallback',
++          messages: [createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })],
++          prefixHashes: ['h_0'],
++        }
++      },
++      onStepCommitted(input) {
++        commitCalls.push(input)
++        return { nextCursorId: 'placement:p_retry_commit' }
++      },
++    }
++    ctx.provide('contextProvider', provider)
++
++    const agent = await ctx.agentLoop.create(SessionId('cp-retry'), { provider: 'mock', model: 'mock' })
++    agent.followup(createUserMessage({
++      content: [{ type: 'text', text: 'hello' }],
++      source: { kind: 'user' },
++    }))
++    await agent.whenIdle()
++
++    expect(prepareCalls).toHaveLength(1)
++    expect(materializeCalls).toHaveLength(2)
++    expect(materializeCalls[0]!.cursorId).toBe('placement:p_retry_prep')
++    expect(materializeCalls[1]!.cursorId).toBe('placement:p_retry_prep')
++    expect(commitCalls).toHaveLength(1)
++    expect(commitCalls[0]!.cursorId).toBe('placement:p_retry_prep')
++  })
++})
+diff --git a/packages/compaction/compaction-basic/tests/context-provider.spec.ts b/packages/compaction/compaction-basic/tests/context-provider.spec.ts
+new file mode 100644
+index 00000000000..66f6dc38e7b
+--- /dev/null
++++ b/packages/compaction/compaction-basic/tests/context-provider.spec.ts
+@@ -0,0 +1,184 @@
++import { describe, expect, it, onTestFinished, vi } from 'vitest'
++import { Context } from '@deepseek-ai/cordis'
++import AgentLoop from '@deepseek-ai/dsh-agent-loop'
++import type { ContextProvider, ContextCompactSessionOutput } from '@deepseek-ai/dsh-agent-loop'
++import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
++import { agentEvents } from '@deepseek-ai/dsh-agent'
++import type { Agent } from '@deepseek-ai/dsh-agent'
++import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
++import { CompactionId } from '@deepseek-ai/dsh-compaction'
++import { CommandId } from '@deepseek-ai/dsh-commands/brand'
++import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage } from '@deepseek-ai/dsh-llm'
++import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
++import TokenMeter from '@deepseek-ai/dsh-token-meter'
++import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
++
++const SIGNAL = new AbortController().signal
++
++async function harness(handles = true, compactSession?: ContextProvider['compactSession']) {
++  const ctx = new Context()
++  onTestFinished(() => ctx.fiber.dispose())
++  await mountAgentLoopTestDependencies(ctx)
++  await ctx.plugin(AgentLoop, { agents: [] })
++  await ctx.plugin(TokenMeter)
++  const agent = await ctx.agentLoop.create(SessionId('external-compaction'), { provider: 'mock', model: 'mock' })
++  const cp: ContextProvider = {
++    handlesSession: vi.fn(() => handles),
++    prepareStep: () => undefined,
++    materialize: () => ({ messages: [], cursorId: 'cursor', prefixHashes: [] }),
++    onStepCommitted: () => undefined,
++    ...compactSession === undefined ? {} : { compactSession },
++  }
++  ctx.provide('contextProvider', cp)
++  const compact = new BasicCompactionEngine(ctx, { headroomTokens: 0, maxTokens: 32 })
++  const pruner = new ToolResultPruner(ctx)
++  const prune = vi.spyOn(pruner, 'pruneSession')
++  const region = vi.spyOn(compact, 'compactRegion')
++  agent.session.append('turn/start', { turn: 1 })
++  agent.session.append('user/message', createUserMessage({
++    content: [{ type: 'text', text: 'old history '.repeat(500) }], source: { kind: 'user' },
++  }), { surfaceOp: 'append' })
++  agent.session.append('step/start', { turn: 1, step: 1 })
++  agent.session.append('request/header', {
++    header: { config: { provider: 'mock', model: 'mock' } }, reason: 'initial',
++  })
++  agent.session.append('step/end', { turn: 1, step: 1 })
++  agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
++  agent.session.append('user/message', createUserMessage({
++    content: [{ type: 'text', text: 'retained recent history' }], source: { kind: 'user' },
++  }), { surfaceOp: 'append' })
++  return { ctx, agent, compact, cp, prune, region }
++}
++
++function preStep(ctx: Context, agent: Agent) {
++  return agentEvents(ctx, agent).waterfall('agent/pre-step', {
++    modelSelection: { provider: 'mock', model: 'mock' }, messages: [], turn: 2, step: 1, signal: SIGNAL,
++  }, () => Promise.resolve({ kind: 'enter' as const, messages: [] }))
++}
++
++function recover(ctx: Context, agent: Agent, signal = SIGNAL) {
++  const next = vi.fn(() => Promise.resolve(undefined))
++  const result = agentEvents(ctx, agent).waterfall('agent/request-error', {
++    turn: 2, step: 1, provider: 'mock', signal, retryPolicy: undefined,
++    failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'overflow' },
++  }, next)
++  return { result, next }
++}
++
++describe('external context owner compaction', () => {
++  it('skips pre-step and model-switch pressure before native compaction or pruning', async () => {
++    const { ctx, agent, compact, prune, region } = await harness()
++    const automatic = vi.spyOn(compact, 'compactIfNeeded')
++    const before = agent.session.snapshotEvents()
++    await expect(preStep(ctx, agent)).resolves.toEqual({ kind: 'enter', messages: [] })
++    const selected = { provider: 'smaller', model: 'smaller' }
++    await expect(agentEvents(ctx, agent).waterfall('agent/request', {
++      turn: 2, step: 1, signal: SIGNAL,
++    }, () => Promise.resolve(selected))).resolves.toEqual(selected)
++    expect(automatic).not.toHaveBeenCalled()
++    expect(prune).not.toHaveBeenCalled()
++    expect(region).not.toHaveBeenCalled()
++    expect(agent.session.snapshotEvents()).toEqual(before)
++  })
++
++  it.each(['pressure', 'context-overflow'] as const)('also bypasses direct %s calls', async (trigger) => {
++    const { agent, compact, prune, region } = await harness()
++    await expect(compact.compactIfNeeded(agent, trigger, SIGNAL)).resolves.toBeNull()
++    expect(prune).not.toHaveBeenCalled()
++    expect(region).not.toHaveBeenCalled()
++  })
++
++  it('delegates overflow and retries only up to the configured limit without surface progress', async () => {
++    const delegate = vi.fn(() => ({ foldedCount: 2 }))
++    const { ctx, agent, prune, region } = await harness(true, delegate)
++    const before = agent.session.snapshotEvents()
++    await expect(recover(ctx, agent).result).resolves.toEqual({ kind: 'retry' })
++    expect(delegate).toHaveBeenCalledWith({ sessionId: agent.session.id, trigger: 'context-overflow', signal: SIGNAL })
++    const exhausted = recover(ctx, agent)
++    await expect(exhausted.result).resolves.toBeUndefined()
++    expect(exhausted.next).toHaveBeenCalledOnce()
++    expect(delegate).toHaveBeenCalledOnce()
++    expect(prune).not.toHaveBeenCalled()
++    expect(region).not.toHaveBeenCalled()
++    expect(agent.session.snapshotEvents()).toEqual(before)
++  })
++
++  it.each([null, { foldedCount: 0 }, { foldedCount: -1 }] satisfies (ContextCompactSessionOutput | null)[])(
++    'preserves the original overflow when delegation makes no progress: %j', async (output) => {
++      const { ctx, agent, prune, region } = await harness(true, () => output)
++      const { result, next } = recover(ctx, agent)
++      await expect(result).resolves.toBeUndefined()
++      expect(next).toHaveBeenCalledOnce()
++      expect(prune).not.toHaveBeenCalled()
++      expect(region).not.toHaveBeenCalled()
++    },
++  )
++
++  it('preserves overflow when the provider has no compaction method or throws', async () => {
++    for (const delegate of [undefined, () => { throw new Error('provider failed') }]) {
++      const { ctx, agent, prune, region } = await harness(true, delegate)
++      const { result, next } = recover(ctx, agent)
++      await expect(result).resolves.toBeUndefined()
++      expect(next).toHaveBeenCalledOnce()
++      expect(prune).not.toHaveBeenCalled()
++      expect(region).not.toHaveBeenCalled()
++    }
++  })
++
++  it('does not retry after cancellation during delegated overflow recovery', async () => {
++    const controller = new AbortController()
++    const { ctx, agent } = await harness(true, () => {
++      controller.abort('cancelled')
++      return { foldedCount: 1 }
++    })
++    const { result, next } = recover(ctx, agent, controller.signal)
++    await expect(result).resolves.toBeUndefined()
++    expect(next).toHaveBeenCalledOnce()
++  })
++
++  it('delegates manual compaction within maintenance and maps a read-only command result', async () => {
++    const delegate = vi.fn(() => ({ foldedCount: 20, freedTokens: 123.6, summary: 'external summary' }))
++    const { agent, compact, prune, region } = await harness(true, delegate)
++    const maintenance = vi.spyOn(agent, 'runMaintenance')
++    const before = agent.session.snapshotEvents()
++    const command = CommandId('external-compact')
++    const result = await compact.compactNow(agent, SIGNAL, command)
++    expect(maintenance).toHaveBeenCalledOnce()
++    expect(delegate).toHaveBeenCalledOnce()
++    expect(delegate).toHaveBeenCalledWith(expect.objectContaining({ sessionId: agent.session.id, trigger: 'manual' }))
++    expect(result?.shadowedSeqs).toHaveLength(20)
++    expect(result?.shadowedTokenCount).toBe(124)
++    expect(result?.summarySeq).toBe(before.at(-1)?.seq)
++    expect(result?.summary).toEqual([{ type: 'text', text: 'external summary' }])
++    expect(result?.sourceCommandId).toBe(command)
++    expect(agent.session.snapshotEvents()).toEqual(before)
++    expect(prune).not.toHaveBeenCalled()
++    expect(region).not.toHaveBeenCalled()
++  })
++
++  it.each([undefined, () => null, () => ({ foldedCount: 0 })])('returns null for an unavailable manual fold', async (delegate) => {
++    const { agent, compact, prune, region } = await harness(true, delegate)
++    const before = agent.session.snapshotEvents()
++    await expect(compact.compactNow(agent, SIGNAL)).resolves.toBeNull()
++    expect(agent.session.snapshotEvents()).toEqual(before)
++    expect(prune).not.toHaveBeenCalled()
++    expect(region).not.toHaveBeenCalled()
++  })
++
++  it('retains native entry dispatch and overflow pruning when the provider declines the session', async () => {
++    const delegate = vi.fn(() => ({ foldedCount: 2 }))
++    const { ctx, agent, compact, prune, region } = await harness(false, delegate)
++    const nativeResult = {
++      compactionId: CompactionId('native'), startSeq: SessionSeq(0), summarySeq: SessionSeq(0), endSeq: SessionSeq(0),
++      summary: [], shadowedRange: { start: SessionSeq(0), end: SessionSeq(0) }, shadowedSeqs: [], shadowedTokenCount: 0,
++    }
++    region.mockResolvedValue(nativeResult)
++    await expect(compact.compactIfNeeded(agent, 'context-overflow', SIGNAL)).resolves.toEqual(nativeResult)
++    expect(prune).toHaveBeenCalledOnce()
++    expect(region).toHaveBeenCalledOnce()
++    expect(delegate).not.toHaveBeenCalled()
++    const automatic = vi.spyOn(compact, 'compactIfNeeded').mockResolvedValue(null)
++    await preStep(ctx, agent)
++    expect(automatic).toHaveBeenCalledWith(expect.objectContaining({ session: agent.session }), 'pressure', SIGNAL)
++  })
++})

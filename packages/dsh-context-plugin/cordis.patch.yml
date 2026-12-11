@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-context-os
+      name: '@dsh-external/dsh-context-os'
+      config: {}
+- id: compaction-basic
+  config:
+    auto: false

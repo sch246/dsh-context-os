@@ -1,0 +1,1 @@
+export const en = { copy: 'Copy', copied: 'Copied', cancel: 'Cancel', close: 'Close', loading: 'Loading…', retry: 'Retry', save: 'Save', edit: 'Edit', delete: 'Delete', 'markdown.footnotes': 'Footnotes' }

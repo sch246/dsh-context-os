@@ -1,0 +1,361 @@
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import {
+  registerContextHttpRoutes,
+  type ConnectionLike,
+  type HostRuntimeBridge,
+  type HostToolSchemaEntry,
+  type LlmStreamChunk,
+} from './http.ts'
+import { DshContextManager } from './manager.ts'
+import { createContextTools } from './tools.ts'
+
+export {
+  ContextForbiddenError,
+  ContextSummarizeError,
+  DshContextManager,
+  type ContextCompactionTrigger,
+  type ContextCompactSessionInput,
+  type ContextCompactSessionOutput,
+  type ChainNodeView,
+  type CommitReceipt,
+  type ContextSearchHitWithSlots,
+  type ContextSearchOccurrenceWithSlot,
+  type DshPrepareStepInput,
+  type DshPrepareStepOutput,
+  type DshPrepareStepReceipt,
+  type DshStepCommitInput,
+  type DshStepCommitOutput,
+  type DshToolEventMeta,
+  type DshTurnEndInput,
+  type EnrichedFoldPeekResult,
+  type FoldBlockView,
+  type FoldCrossedBranchView,
+  type GlobalTreeConnection,
+  type GlobalTreePlacementNode,
+  type GlobalTreeSessionNode,
+  type HostSessionInspector,
+  type HostSessionMetadata,
+  type ProjectedOccurrence,
+  type RawBranchProjection,
+  type SessionCapabilities,
+  type SiblingOption,
+  type SummarizeTargetInput,
+  type WorkspaceGlobalTreePayload,
+  type WorkspaceNodeView,
+  type WorkspaceSessionHint,
+} from './manager.ts'
+export { createContextTools } from './tools.ts'
+export {
+  collectLlmTextStream,
+  registerContextHttpRoutes,
+  type CollectedLlmStream,
+  type ConnectionFetchRegistration,
+  type HostRuntimeBridge,
+  type HostToolSchemaEntry,
+  type LlmFailureLike,
+  type LlmFinishReasonLike,
+  type LlmStreamChunk,
+  type LlmTokenUsage,
+  type SummarizeDiagnostics,
+  type SummarizeErrorCode,
+} from './http.ts'
+
+export const name = 'dsh-context-os'
+export const inject = ['tools']
+
+export interface PluginConfig {
+  /** Directory storing per-session context workspaces. Defaults to $DSH_HOME/context-workspaces. */
+  rootDir?: string
+  /** Recent user/assistant turns retained by manual compaction. Default 2; non-negative integer. */
+  compactKeepRecentTurns?: number
+  /** If true, refuse activation when billion-context is detected in the same profile. Default true. */
+  refuseWithBillionContext?: boolean
+}
+
+interface CordisLikeContext {
+  provide(name: string, value: unknown): void
+  effect(fn: () => (() => void) | void, label?: string): void
+  get?(serviceName: string): unknown
+  inject?(services: string[], callback: (scope: CordisLikeContext & { connection?: ConnectionLike }) => void): void
+  tools: {
+    register(tool: unknown): () => void
+    schemas?: (scope?: unknown) => readonly {
+      name?: unknown
+      description?: unknown
+      parameters?: unknown
+    }[]
+  }
+  connection?: ConnectionLike
+  loader?: {
+    entries?: () => Iterable<{ id?: string; name?: string; disabled?: boolean }>
+  }
+  logger?: {
+    info(msg: string): void
+    warn(msg: string): void
+    error(msg: string): void
+  }
+}
+
+function isAcpPreset(preset?: string): boolean {
+  const lower = (preset ?? '').toLowerCase()
+  return (
+    lower.includes('acp')
+    || lower.startsWith('claude-code')
+    || lower.startsWith('codex-acp')
+  )
+}
+
+function buildHostInspector(ctx: CordisLikeContext) {
+  const getService = <T>(key: string): T | undefined => {
+    try {
+      return (ctx.get?.(key) ?? (ctx as unknown as Record<string, unknown>)[key]) as T | undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const extractFromLiveAgent = (sessionId: string) => {
+    const agents = getService<{
+      get?: (id: string) => {
+        session?: {
+          header?: {
+            agentPreset?: string
+            parentSession?: string
+            isSeeded?: boolean
+            origin?: 'subagent'
+            cwd?: string
+          }
+        }
+      } | undefined
+    }>('agents')
+    const live = agents?.get?.(sessionId)
+    if (!live?.session) return undefined
+    const presets = getService<{ presetForSession?: (session: unknown) => string | undefined }>('agentPresets')
+    const header = live.session.header
+    const agentPreset = presets?.presetForSession?.(live.session) ?? header?.agentPreset
+    const isAcp = isAcpPreset(agentPreset)
+    return {
+      sessionId,
+      ...(agentPreset !== undefined ? { agentPreset } : {}),
+      ...(isAcp ? { isAcp: true } : {}),
+      ...(header?.parentSession !== undefined ? { parentSessionId: header.parentSession } : {}),
+      ...(header?.isSeeded !== undefined ? { isSeeded: header.isSeeded } : {}),
+      ...(header?.origin !== undefined ? { origin: header.origin } : {}),
+      ...(header?.cwd !== undefined ? { cwd: header.cwd } : {}),
+    }
+  }
+
+  return {
+    inspectSync(sessionId: string) {
+      return extractFromLiveAgent(sessionId)
+    },
+    async inspect(sessionId: string) {
+      const liveMeta = extractFromLiveAgent(sessionId)
+      if (liveMeta) return liveMeta
+      const persistence = getService<{
+        stat?: (id: string) => Promise<{
+          header?: {
+            agentPreset?: string
+            parentSession?: string
+            isSeeded?: boolean
+            origin?: 'subagent'
+            cwd?: string
+          }
+        } | undefined>
+      }>('sessionPersistence')
+      if (!persistence?.stat) return undefined
+      try {
+        const snap = await persistence.stat(sessionId)
+        const header = snap?.header
+        if (!header) return undefined
+        const agentPreset = header.agentPreset
+        const isAcp = isAcpPreset(agentPreset)
+        return {
+          sessionId,
+          ...(agentPreset !== undefined ? { agentPreset } : {}),
+          ...(isAcp ? { isAcp: true } : {}),
+          ...(header.parentSession !== undefined ? { parentSessionId: header.parentSession } : {}),
+          ...(header.isSeeded !== undefined ? { isSeeded: header.isSeeded } : {}),
+          ...(header.origin !== undefined ? { origin: header.origin } : {}),
+          ...(header.cwd !== undefined ? { cwd: header.cwd } : {}),
+        }
+      } catch {
+        return undefined
+      }
+    },
+  }
+}
+
+function buildRuntimeBridge(
+  ctx: CordisLikeContext,
+  hostInspector: ReturnType<typeof buildHostInspector>,
+): HostRuntimeBridge {
+  const getService = <T>(key: string): T | undefined => {
+    try {
+      return (ctx.get?.(key) ?? (ctx as unknown as Record<string, unknown>)[key]) as T | undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  return {
+    getAgent(sessionId: string) {
+      const agents = getService<{ get?: (id: string) => unknown }>('agents')
+      return agents?.get?.(sessionId) as ReturnType<NonNullable<HostRuntimeBridge['getAgent']>>
+    },
+    async resumeAgent(sessionId: string) {
+      const agents = getService<{
+        get?: (id: string) => unknown
+        resume?: (opts: { sessionId: string }) => Promise<{ agent?: unknown }>
+      }>('agents')
+      const live = agents?.get?.(sessionId)
+      if (live) return live as ReturnType<NonNullable<HostRuntimeBridge['getAgent']>>
+      if (!agents?.resume) return undefined
+      try {
+        const handle = await agents.resume({ sessionId })
+        return (handle?.agent ?? agents.get?.(sessionId)) as ReturnType<NonNullable<HostRuntimeBridge['getAgent']>>
+      } catch {
+        return undefined
+      }
+    },
+    getDefaultModel() {
+      const defaultModel = getService<{ currentSelection?: () => { provider: string; model: string; reasoningEffort?: string } }>(
+        'agentDefaultModel',
+      )
+      return defaultModel?.currentSelection?.()
+    },
+    isAcpSession(sessionId: string) {
+      return Boolean(hostInspector.inspectSync(sessionId)?.isAcp)
+    },
+    async inspectSession(sessionId: string) {
+      return hostInspector.inspect(sessionId)
+    },
+    listToolSchemas(sessionId?: string) {
+      const toolsService =
+        getService<{ schemas?: (scope?: unknown) => readonly unknown[] }>('tools')
+        ?? ctx.tools
+      if (!toolsService || typeof toolsService.schemas !== 'function') {
+        return []
+      }
+      let scope: unknown
+      if (sessionId) {
+        try {
+          const agents = getService<{ get?: (id: string) => unknown }>('agents')
+          scope = agents?.get?.(sessionId)
+        } catch {
+          scope = undefined
+        }
+      }
+      let rawSchemas: readonly unknown[]
+      try {
+        rawSchemas = scope !== undefined ? toolsService.schemas(scope) : toolsService.schemas()
+      } catch {
+        if (scope === undefined) return []
+        try {
+          rawSchemas = toolsService.schemas()
+        } catch {
+          return []
+        }
+      }
+      if (!Array.isArray(rawSchemas)) return []
+      const entries: HostToolSchemaEntry[] = []
+      for (const item of rawSchemas) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Record<string, unknown>
+        const toolName = typeof rec['name'] === 'string' ? rec['name'].trim() : ''
+        if (!toolName) continue
+        const description = typeof rec['description'] === 'string' ? rec['description'] : undefined
+        let parameters: Record<string, unknown> | undefined
+        if (rec['parameters'] && typeof rec['parameters'] === 'object' && !Array.isArray(rec['parameters'])) {
+          try {
+            const cloned = JSON.parse(JSON.stringify(rec['parameters'])) as unknown
+            if (cloned && typeof cloned === 'object' && !Array.isArray(cloned)) {
+              parameters = cloned as Record<string, unknown>
+            }
+          } catch {
+            // Ignore non-serializable parameter schemas
+          }
+        }
+        entries.push({
+          name: toolName,
+          ...(description !== undefined ? { description } : {}),
+          ...(parameters !== undefined ? { parameters } : {}),
+        })
+      }
+      return entries
+    },
+    streamLlm(options) {
+      const llm = getService<{ stream?: (opts: unknown) => AsyncIterable<LlmStreamChunk> }>('llm')
+      if (!llm?.stream) {
+        throw new Error('Host LLM service is not mounted')
+      }
+      return llm.stream(options)
+    },
+    ...(ctx.logger ? { logger: ctx.logger } : {}),
+  }
+}
+
+function detectBillionContextConflict(ctx: CordisLikeContext): boolean {
+  const entries = ctx.loader?.entries?.()
+  if (!entries) return false
+  for (const entry of entries) {
+    if (entry.disabled) continue
+    if (entry.name === 'billion-context' || entry.id === 'bili-native') {
+      return true
+    }
+  }
+  return false
+}
+
+export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig = {}): void {
+  const refuseWithBili = rawConfig.refuseWithBillionContext ?? true
+  if (detectBillionContextConflict(ctx)) {
+    const msg =
+      '[dsh-context-os] Detected active "billion-context" in the same profile. '
+      + 'billion-context intercepts wire fetch/WebSocket requests with its own proxy state, which conflicts with mutable ContextOS. '
+      + 'Skipping ContextProvider activation to prevent dual context corruption (remove billion-context from this profile to enable dsh-context-os).'
+    ctx.logger?.warn(msg)
+    if (refuseWithBili) return
+  }
+
+  const dshHome = process.env['DSH_HOME'] || join(homedir(), '.dsh')
+  const rootDir = rawConfig.rootDir || join(dshHome, 'context-workspaces')
+  const hostInspector = buildHostInspector(ctx)
+  const manager = new DshContextManager(rootDir, hostInspector, ctx.logger)
+  const runtimeBridge = buildRuntimeBridge(ctx, hostInspector)
+  manager.setRuntimeBridge(runtimeBridge)
+  manager.setCompactKeepRecentTurns(rawConfig.compactKeepRecentTurns ?? 2)
+
+  ctx.provide('contextProvider', manager)
+  ctx.effect(() => () => {
+    manager.close()
+  }, 'dsh-context-os: close workspace stores')
+
+  const tools = createContextTools(manager)
+  ctx.effect(() => {
+    const disposers = tools.map((tool) => ctx.tools.register(tool))
+    return () => {
+      for (const dispose of disposers) dispose()
+    }
+  }, 'dsh-context-os: register context tools')
+
+  // Optionally attach authenticated HTTP routes when running inside DSH web host.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['connection'], (scope) => {
+      if (!scope.connection?.fetch?.register) return
+      scope.effect(
+        () => registerContextHttpRoutes(scope.connection!, manager, runtimeBridge),
+        'dsh-context-os: register HTTP routes',
+      )
+      scope.logger?.info('[dsh-context-os] Registered authenticated HTTP routes at /api/context-os.*')
+    })
+  } else if (ctx.connection?.fetch?.register) {
+    ctx.effect(
+      () => registerContextHttpRoutes(ctx.connection!, manager, runtimeBridge),
+      'dsh-context-os: register HTTP routes',
+    )
+  }
+
+  ctx.logger?.info(`[dsh-context-os] Active; mutable context workspaces at ${rootDir}`)
+}

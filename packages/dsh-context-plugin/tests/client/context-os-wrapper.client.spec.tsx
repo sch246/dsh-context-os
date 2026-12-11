@@ -1,0 +1,33 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, render, screen } from '@testing-library/react'
+import { ContextOsChatExtensionWrapper, createContextOsChatExtension } from '../../src/client/context-os/ContextOsChatExtension.tsx'
+import * as stateModule from '../../src/client/context-os/useContextState.ts'
+import { HostKitProvider } from '../../src/client/context-os/host-kit.tsx'
+import { testHostKit } from './fixtures/host.tsx'
+
+afterEach(() => { cleanup(); vi.restoreAllMocks() })
+const snapshot = { order: [], nodes: { values: () => [], get: () => undefined }, timeline: {turnOrder: [], turns: new Map()}, navigation: {items: () => []} }
+const input = {sessionId: 'wrapper-session', running: false, blank: false, sessionRow: undefined, agentPreset: undefined, chatSnapshot: snapshot, entries: [], order: [], turnNavigationItems: []} as any
+
+describe('ContextOS chat extension host boundary', () => {
+  it('keeps native rendering untouched when ContextOS is unavailable', () => {
+    vi.spyOn(stateModule, 'useContextState').mockReturnValue({available: false, state: null, effectiveMode: 'raw'} as any)
+    const child = vi.fn(() => <div>Native chat</div>)
+    render(<ContextOsChatExtensionWrapper input={input} hostKit={testHostKit}>{child}</ContextOsChatExtensionWrapper>)
+    expect(child).toHaveBeenCalledWith(null)
+    expect(screen.getByText('Native chat')).toBeTruthy()
+    expect(createContextOsChatExtension()).toMatchObject({id: 'dsh-context-os', priority: 10})
+  })
+  it('supplies ordered context scrolling and explicitly wraps the flow with the host kit', () => {
+    const state = {sessionId: input.sessionId, exists: true, revision: 1, chain: [], capabilities: {editable: true, driver: 'native'}, traceCount: 0}
+    vi.spyOn(stateModule, 'useContextState').mockReturnValue({available: true, state, effectiveMode: 'context', setState: vi.fn(), refresh: vi.fn()} as any)
+    let override: any
+    render(<ContextOsChatExtensionWrapper input={input} hostKit={testHostKit}>{value => {override = value; return <div>Context chat</div>}}</ContextOsChatExtensionWrapper>)
+    expect(override.scrollOverride).toMatchObject({order: [], disableHistoryPaging: true, disableDeferCollapse: true, firstSeq: null})
+    expect(override.hideLoadOlder).toBe(true)
+    const flow = override.renderFlow({}, testHostKit)
+    expect(flow.type).toBe(HostKitProvider)
+    expect(flow.props.kit).toBe(testHostKit)
+    expect(flow.props.children.props.contextOs.state).toBe(state)
+  })
+})

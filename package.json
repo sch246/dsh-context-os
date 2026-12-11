@@ -1,0 +1,26 @@
+{
+  "name": "dsh-context-os",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "build": "tsc -p packages/context-store/tsconfig.json && tsc -p packages/run-trace/tsconfig.json && pnpm exec tsdown --config packages/dsh-context-plugin/tsdown.config.ts --cwd packages/dsh-context-plugin",
+    "typecheck": "tsc -p packages/context-store/tsconfig.json --noEmit && tsc -p packages/run-trace/tsconfig.json --noEmit && tsc -p packages/dsh-context-plugin/tsconfig.json --noEmit && tsc -p packages/dsh-context-plugin/tsconfig.client.json --noEmit",
+    "test": "node --test packages/context-store/tests/*.test.ts packages/run-trace/tests/*.test.ts packages/dsh-context-plugin/tests/*.test.ts",
+    "test:client": "vitest run"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.3",
+    "@types/node": "^24.0.0",
+    "@types/react": "^18.3.32",
+    "@types/react-dom": "~18.3.7",
+    "jsdom": "29.1.1",
+    "lightningcss": "^1.33.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tsdown": "^0.22.14",
+    "typescript": "^5.8.0",
+    "vitest": "^4.1.12"
+  }
+}
