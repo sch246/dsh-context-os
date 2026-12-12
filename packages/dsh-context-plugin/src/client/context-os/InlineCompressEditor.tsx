@@ -1,6 +1,6 @@
 /**
  * Phase 5 (P5-5) In-place inline "Context Compression" editor rendered directly at the
- * selected range's original position in the conversation flow (replacing modal SummarizeDialog).
+ * selected range's original position in the conversation flow.
  *
  * - Selected blocks converge/hide in place while this inline card is open.
  * - Pinned items within the selection appear immediately inside a collapsible header property block.
@@ -17,10 +17,11 @@ import {
 } from 'react'
 import {
   IconChevronDownOutlineRegular,
-  IconCompactOutlineRegular,
+  IconDataOutlineRegular,
   IconPinFillRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import { ContextOsApiError, requestContextualSummary, stripResidualTitleHeader } from './api.ts'
+import { normalizeFoldTargetId, walkRetainedItems } from '@dsh-context-os/context-store/fold-content'
+import { ContextOsApiError, fetchSummaryModel, requestContextualSummary, stripResidualTitleHeader, type SummaryModelSelection } from './api.ts'
 import css from './ContextOS.module.css'
 import { InlineBranchRow } from './InlineBranchRow.tsx'
 import type { ChainNodeView, ContextOsErrorDiagnostics, SiblingOption } from './types.ts'
@@ -61,6 +62,7 @@ function formatDiagnostics(diagnostics?: ContextOsErrorDiagnostics): string | un
   } else if (typeof diagnostics.model === 'string' && diagnostics.model) {
     parts.push(diagnostics.model)
   }
+  if (typeof diagnostics.reasoningEffort === 'string') parts.push(`推理 ${diagnostics.reasoningEffort}`)
   if (typeof diagnostics.finishReason === 'string' && diagnostics.finishReason) {
     parts.push(`finish=${diagnostics.finishReason}`)
   }
@@ -134,11 +136,36 @@ export function InlineCompressEditor({
   const [error, setError] = useState<CompressErrorInfo | null>(null)
   const [aiStatus, setAiStatus] = useState<string | null>(null)
 
+  const [modelSelection, setModelSelection] = useState<SummaryModelSelection | null>(null)
+  const [modelStatus, setModelStatus] = useState('正在读取模型…')
+  const [modelUsed, setModelUsed] = useState(false)
+  const generationRef = useRef<AbortController | null>(null)
+  const previewRef = useRef<AbortController | null>(null)
+  const stopGeneration = useCallback(() => {
+    generationRef.current?.abort()
+    generationRef.current = null
+    setGenerating(false)
+    setAiStatus('已停止生成')
+  }, [])
+  useEffect(() => {
+    const controller = new AbortController()
+    previewRef.current = controller
+    setModelStatus('正在读取模型…')
+    setModelUsed(false)
+    setModelSelection(null)
+    void fetchSummaryModel(sessionId, controller.signal).then((selection) => {
+      if (!controller.signal.aborted && !generationRef.current) setModelSelection(selection)
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setModelStatus(error instanceof Error ? error.message : '模型信息暂不可用')
+    })
+    return () => { controller.abort(); generationRef.current?.abort() }
+  }, [sessionId])
   const mountedRef = useRef(true)
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      generationRef.current?.abort()
     }
   }, [])
 
@@ -149,7 +176,10 @@ export function InlineCompressEditor({
   const busy = generating || submitting
 
   const handleGenerate = useCallback(async (): Promise<void> => {
-    if (busy || selectedCount === 0) return
+    if (busy || generationRef.current || selectedCount === 0) return
+    previewRef.current?.abort()
+    const controller = new AbortController()
+    generationRef.current = controller
     setGenerating(true)
     setError(null)
     setAiStatus(null)
@@ -158,20 +188,30 @@ export function InlineCompressEditor({
       const summaryOptions =
         (targetIds && targetIds.length > 0) || (foldIds && foldIds.length > 0)
           ? {
-              ...(targetIds && targetIds.length > 0 ? { targetIds } : {}),
+              ...(targetIds && targetIds.length > 0 ? { targetIds: targetIds.map(normalizeFoldTargetId) } : {}),
               ...(foldIds && foldIds.length > 0 ? { foldIds } : {}),
             }
           : undefined
-      const res = summaryOptions
-        ? await requestContextualSummary(sessionId, placementIds, trimmedInstruction || undefined, summaryOptions)
-        : trimmedInstruction
-          ? await requestContextualSummary(sessionId, placementIds, trimmedInstruction)
-          : await requestContextualSummary(sessionId, placementIds)
-      if (!mountedRef.current) return
+      const res = await requestContextualSummary(sessionId, placementIds, trimmedInstruction || undefined, {
+        ...summaryOptions,
+        signal: controller.signal,
+        onModel: (selection) => {
+          if (controller.signal.aborted || !mountedRef.current) return
+          setModelSelection(selection)
+          setModelUsed(true)
+        },
+        onUpdate: (draft) => {
+          if (controller.signal.aborted || !mountedRef.current) return
+          setTitle(draft.suggestedTitle)
+          if (draft.summaryText) setSummaryText(draft.summaryText)
+        },
+      })
+      if (!mountedRef.current || controller.signal.aborted) return
+      if (res.modelSelection) { setModelSelection(res.modelSelection); setModelUsed(true) }
       const effectiveSummary = stripResidualTitleHeader(res.summaryText)
       if (!effectiveSummary) {
         setError({
-          message: 'AI 返回了空的摘要正文，已保留你当前的草稿，请重试或补充额外指令。',
+          message: 'AI 返回空摘要，请重试或补充指令。',
           code: 'EMPTY_OUTPUT',
           retryable: true,
         })
@@ -179,17 +219,13 @@ export function InlineCompressEditor({
       }
       setTitle(res.suggestedTitle)
       setSummaryText(effectiveSummary)
-      const effectivePinnedCount = res.pinnedCount ?? pinnedCount
-      const pinnedNote =
-        effectivePinnedCount > 0
-          ? `，含 ${effectivePinnedCount} 项钉住保留在开头属性中`
-          : ''
-      setAiStatus(`已结合完整前后文生成摘要（覆盖 ${res.targetCount} 项${pinnedNote}）`)
+      setAiStatus('已生成摘要')
     } catch (err: unknown) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || controller.signal.aborted) return
       setError(toCompressErrorInfo(err, true))
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && generationRef.current === controller) {
+        generationRef.current = null
         setGenerating(false)
       }
     }
@@ -218,6 +254,7 @@ export function InlineCompressEditor({
     if (e.key === 'Escape' && !submitting) {
       e.preventDefault()
       e.stopPropagation()
+      generationRef.current?.abort()
       onCancel()
     } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault()
@@ -238,7 +275,7 @@ export function InlineCompressEditor({
     >
       <div className={css.inlineCompressHead}>
         <div className={css.inlineCompressHeadLeft}>
-          <IconCompactOutlineRegular size={15} className={css.inlineCompressIcon} aria-hidden="true" />
+          <IconDataOutlineRegular size={15} className={css.inlineCompressIcon} aria-hidden="true" />
           <span className={css.inlineCompressHeading}>上下文压缩</span>
           <span className={css.pill}>
             覆盖 {selectedCount} 项
@@ -255,7 +292,7 @@ export function InlineCompressEditor({
             type="button"
             className={`${css.btn} ${css.btnSm} ${css.btnGhost}`}
             disabled={submitting}
-            onClick={onCancel}
+            onClick={() => { generationRef.current?.abort(); onCancel() }}
           >
             取消
           </button>
@@ -265,7 +302,7 @@ export function InlineCompressEditor({
             disabled={busy || selectedCount === 0 || !effectiveSummaryText}
             onClick={() => void handleConfirm()}
           >
-            {submitting ? '压缩中...' : '确认折叠'}
+            {submitting ? '压缩中...' : '确认压缩'}
           </button>
         </div>
       </div>
@@ -280,7 +317,7 @@ export function InlineCompressEditor({
             onClick={() => setPinnedAttrOpen((v) => !v)}
           >
             <IconPinFillRegular size={12} className={css.inlineCompressPinIcon} aria-hidden="true" />
-            <span>已收纳钉住属性（{Math.max(pinnedCount, pinnedNodes.length)} 项将完整保留，不丢失）</span>
+            <span>{Math.max(pinnedCount, pinnedNodes.length)} 项钉住内容</span>
             <IconChevronDownOutlineRegular
               size={12}
               className={[css.foldSummaryInjectionChevron, pinnedAttrOpen ? css.foldSummaryInjectionChevronOpen : ''].filter(Boolean).join(' ')}
@@ -289,7 +326,10 @@ export function InlineCompressEditor({
           </button>
           {pinnedAttrOpen && pinnedNodes.length > 0 && (
             <ul className={css.inlineCompressPinnedList}>
-              {pinnedNodes.map((pn) => (
+              {[...walkRetainedItems(pinnedNodes,
+                (node) => node.fold ? `fold:${node.fold.foldId}` : node.placementId ?? node.nodeId,
+                (node) => node.fold?.pinnedChildren ?? [],
+              )].map((pn) => (
                 <li key={pn.placementId ?? pn.foldId ?? pn.nodeId} className={css.inlineCompressPinnedItem}>
                   <span className={css.inlineCompressPinnedKind}>{pn.kind}</span>
                   <span className={css.inlineCompressPinnedTitle}>{nodePreviewLine(pn)}</span>
@@ -306,8 +346,8 @@ export function InlineCompressEditor({
           className={css.editorInput}
           value={instruction}
           disabled={busy}
-          aria-label="额外摘要指令（可选）"
-          placeholder="额外摘要指令（可选，回车触发 AI 生成）：例如保留文件路径、接口签名与未决问题"
+          aria-label="附加要求（可选）"
+          placeholder="附加要求（可选），如：保留文件路径与接口签名"
           onChange={(e) => setInstruction(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -324,8 +364,12 @@ export function InlineCompressEditor({
             disabled={busy || selectedCount === 0}
             onClick={() => void handleGenerate()}
           >
-            {generating ? '✨ 正在结合完整前后文生成...' : '✨ AI 上下文摘要'}
+            {generating ? '✨ 生成中…' : '✨ AI 生成摘要'}
           </button>
+          {generating && <button type="button" className={`${css.btn} ${css.btnSm}`} onClick={() => stopGeneration()}>停止生成</button>}
+          <span className={css.summarizeAiStatus} data-summarize-model="true">
+            {modelSelection ? `${modelUsed ? '实际使用' : '将使用'}：${modelSelection.provider}/${modelSelection.model} · 推理 ${modelSelection.reasoningEffort || '默认'}` : modelStatus}
+          </span>
           {aiStatus && <span className={css.summarizeAiStatus}>{aiStatus}</span>}
         </div>
       </div>
@@ -372,24 +416,24 @@ export function InlineCompressEditor({
           type="text"
           className={css.editorInput}
           value={title}
-          disabled={busy}
+          disabled={submitting}
           aria-label="摘要标题"
-          placeholder="上下文摘要标题（可手填或由 AI 自动填充）"
-          onChange={(e) => setTitle(e.target.value)}
+          placeholder="摘要标题"
+          onChange={(e) => { if (generationRef.current) stopGeneration(); setTitle(e.target.value) }}
         />
         <textarea
           className={css.editorTextarea}
           rows={6}
           value={summaryText}
-          disabled={busy}
+          disabled={submitting}
           aria-label="摘要正文"
-          placeholder="直接编写摘要，或点击「✨ AI 上下文摘要」基于冻结前后文生成后在此微调..."
-          onChange={(e) => setSummaryText(e.target.value)}
+          placeholder="输入摘要，或点击上方 AI 生成..."
+          onChange={(e) => { if (generationRef.current) stopGeneration(); setSummaryText(e.target.value) }}
         />
       </div>
 
       <div className={css.inlineCompressFoot}>
-        <span className={css.editHint}>已收起所选范围 · 右轨已高亮覆盖区间与空心提交菱形 ◇ · Esc 取消 · Ctrl/⌘ + Enter 确认折叠</span>
+        <span className={css.editHint}>Esc 取消 · Ctrl/⌘ + Enter 确认压缩</span>
       </div>
 
       {crossedForks && crossedForks.length > 0 && (

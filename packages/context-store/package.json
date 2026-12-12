@@ -9,6 +9,10 @@
     ".": {
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
+    },
+    "./fold-content": {
+      "types": "./lib/fold-content.d.ts",
+      "default": "./lib/fold-content.js"
     }
   },
   "dependencies": {

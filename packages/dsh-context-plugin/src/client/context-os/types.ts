@@ -53,6 +53,7 @@ export type ContextOsSummarizeErrorCode =
 export interface ContextOsErrorDiagnostics {
   readonly provider?: string
   readonly model?: string
+  readonly reasoningEffort?: string
   readonly finishReason?: string
   readonly textChars?: number
   readonly reasoningChunks?: number

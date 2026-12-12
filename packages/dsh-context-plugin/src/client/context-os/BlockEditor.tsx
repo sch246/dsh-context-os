@@ -47,7 +47,7 @@ import css from './ContextOS.module.css'
 const DEFAULT_CONTEXT_OS_COPY = {
   'contextOs.editReasoningAndNotes': '编辑思考与说明',
   'contextOs.editToolNamed': '编辑 {name}',
-  'contextOs.fileSync.syncedLive': '已同步预览 · {bytes} 字节（当前为 live 模式，切换为 snapshot 可固定此快照）',
+  'contextOs.fileSync.syncedLive': '已同步预览 · {bytes} 字节（live 模式）',
   'contextOs.fileSync.syncedSnapshot': '已同步 · {bytes} 字节',
   'contextOs.expandGroupStale': '当前组结构已变更，请刷新后重试展开编辑',
   'contextOs.draft.modified': '已修改',
@@ -930,7 +930,7 @@ export function ActionMatrix2x2({
             disabled={busy}
             aria-haspopup="menu"
             aria-expanded={openCol === 'save'}
-            title="原地保存修改，保留后续子树 (Ctrl/Cmd+Enter) · 悬浮或右键展开「重新生成」"
+            title="原地保存修改，保留后续子树 (Ctrl/Cmd+Enter)"
             onClick={() => selectAction({ mode: 'save', triggerRun: false })}
             onContextMenu={(e) => {
               e.preventDefault()
@@ -1008,8 +1008,8 @@ export function ActionMatrix2x2({
             aria-expanded={openCol === 'branch'}
             title={
               isUserMessage
-                ? '编辑并创建新分支，立即触发 Agent 生成（悬浮或右键展开「复制并分支」「分支」）'
-                : '编辑并创建新分支，不自动触发生成（悬浮或右键展开「复制并分支」「分支生成」）'
+                ? '编辑并创建新分支，立即触发 Agent 生成'
+                : '编辑并创建新分支，不自动触发生成'
             }
             onClick={() =>
               selectAction({
@@ -1392,7 +1392,7 @@ function ToolPairEditorBody({
             <button
               type="button"
               className={css.callIdChip}
-              title="点击编辑 callId（自动成对同步）"
+              title="编辑 callId"
               onClick={() => setEditingCallId(true)}
             >
               {call.callId}
@@ -1466,7 +1466,7 @@ function ToolPairEditorBody({
                 checked={Boolean(result.isError)}
                 onChange={(e) => updateResult({ isError: e.target.checked })}
               />
-              错误 (isError)
+              错误
             </label>
             <label
               className={[
@@ -1480,7 +1480,7 @@ function ToolPairEditorBody({
                 checked={Boolean(result.pruned)}
                 onChange={(e) => updateResult({ pruned: e.target.checked })}
               />
-              pruned
+              已裁剪
             </label>
           </div>
         </div>
@@ -1490,7 +1490,7 @@ function ToolPairEditorBody({
           maxRows={12}
           value={result.content}
           onChange={(e) => updateResult({ content: e.target.value })}
-          placeholder="工具返回结果（可直接瘦身或编辑）..."
+          placeholder="工具返回结果..."
           aria-label="返回结果"
         />
       </div>
@@ -1864,7 +1864,7 @@ function ToolExchangeEditorBody({
                     checked={Boolean(matchedResult?.isError)}
                     onChange={(e) => updateResult(call.callId, { isError: e.target.checked })}
                   />
-                  isError
+                  错误
                 </label>
                 <label
                   className={[
@@ -1878,7 +1878,7 @@ function ToolExchangeEditorBody({
                     checked={Boolean(matchedResult?.pruned)}
                     onChange={(e) => updateResult(call.callId, { pruned: e.target.checked })}
                   />
-                  pruned
+                  已裁剪
                 </label>
                 {toolExchange.calls.length > 1 && (
                   <button
@@ -1934,7 +1934,7 @@ function ToolExchangeEditorBody({
                 maxRows={12}
                 value={matchedResult?.content ?? ''}
                 onChange={(e) => updateResult(call.callId, { content: e.target.value })}
-                placeholder="工具返回结果（可直接瘦身或编辑）..."
+                placeholder="工具返回结果..."
               />
             </div>
           </div>
@@ -1956,7 +1956,7 @@ function ToolExchangeEditorBody({
                   checked={Boolean(res.isError)}
                   onChange={(e) => updateResult(res.callId, { isError: e.target.checked })}
                 />
-                isError
+                错误
               </label>
               <label className={css.flagTogglePill}>
                 <input
@@ -1965,7 +1965,7 @@ function ToolExchangeEditorBody({
                   checked={Boolean(res.pruned)}
                   onChange={(e) => updateResult(res.callId, { pruned: e.target.checked })}
                 />
-                pruned
+                已裁剪
               </label>
             </div>
           </div>
@@ -2201,7 +2201,7 @@ function FileRefEditorBody({
             invalidatePendingSync()
             onChange({ ...value, text: e.target.value })
           }}
-          placeholder="快照内容或可选说明（可点击上方「同步当前文件」自动读取）..."
+          placeholder="快照内容或说明..."
           aria-label="快照正文"
         />
       )}
@@ -2447,7 +2447,7 @@ export function BlockEditor({
       >
         <div className={css.matrix}>
           {onExpandToTopGroup && (
-            <Tooltip label="提升到最外层组编辑（可使用分支、重排与整组提交）" side="bottom">
+            <Tooltip label="展开为整组编辑" side="bottom">
               <button
                 type="button"
                 className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}

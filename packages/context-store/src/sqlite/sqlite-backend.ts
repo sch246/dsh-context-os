@@ -32,6 +32,7 @@ import {
   type FoldPeekItem,
   type FoldPeekResult,
 } from '../active-view.ts'
+import { walkFoldPins } from '../fold-content.ts'
 import { filterValidToolMeta, hashContent, materializeGraph } from '../materialize.ts'
 import { computeMinNextSlotSeq } from '../slot-ids.ts'
 import {
@@ -3354,8 +3355,8 @@ export class SqliteContextBackend implements ContextStorageBackend {
         rootNodeIds.push(entry.nodeId)
       } else if (entry.kind === 'fold') {
         rootNodeIds.push(entry.summaryNodeId)
-        for (const ps of entry.state.pinnedSources) {
-          rootNodeIds.push(ps.nodeId)
+        for (const item of walkFoldPins(entry.state)) {
+          rootNodeIds.push(item.kind === 'fold' ? item.state.summaryNodeId : item.source.nodeId)
         }
       } else {
         rootNodeIds.push(entry.nodeId)
@@ -3422,8 +3423,8 @@ export class SqliteContextBackend implements ContextStorageBackend {
         for (const entry of compiledView.entries) {
           if (entry.kind === 'fold') {
             rootNodeIds.push(entry.summaryNodeId)
-            for (const ps of entry.state.pinnedSources) {
-              rootNodeIds.push(ps.nodeId)
+            for (const item of walkFoldPins(entry.state)) {
+              rootNodeIds.push(item.kind === 'fold' ? item.state.summaryNodeId : item.source.nodeId)
             }
           } else {
             rootNodeIds.push(entry.nodeId)

@@ -200,6 +200,7 @@ export function buildAccordionRailModel(input: {
   readonly nativeRailItems?: readonly TurnRailItem[]
   readonly expandedFoldIds?: ReadonlySet<string>
   readonly expandedPinnedPlacementIds?: ReadonlySet<string>
+  readonly expandedPinnedGroupFoldIds?: ReadonlySet<string>
 }): AccordionRailModel {
   const {
     reconciledItems,
@@ -207,6 +208,7 @@ export function buildAccordionRailModel(input: {
     nativeRailItems,
     expandedFoldIds = EMPTY_STRING_SET,
     expandedPinnedPlacementIds = EMPTY_STRING_SET,
+    expandedPinnedGroupFoldIds = EMPTY_STRING_SET,
   } = input
 
   const nativeByTurn = new Map<number, TurnRailItem>()
@@ -342,8 +344,9 @@ export function buildAccordionRailModel(input: {
       endTopoOrderByOccurrenceKey.set(foldOccurrenceKey, foldEndTopo)
     }
 
-    if (!isFoldExpanded) {
-      // Level 0 (collapsed): show ONLY crossed branch dot rows (0 atoms if none).
+    if (!isFoldExpanded || (fold.pinnedChildren.length > 0 && !expandedPinnedGroupFoldIds.has(fold.foldId))) {
+      // Level 0 (collapsed), or Level 1 with all pinned items folded into one summary row:
+      // show ONLY crossed branch dot rows stacked (0 atoms if none), no pinned bars.
       for (const branch of fold.crossedBranches) {
         emitCrossedBranchFork(branch, foldOccurrenceKey, allFoldIds)
       }
@@ -351,7 +354,7 @@ export function buildAccordionRailModel(input: {
       return atoms.length > atomsBefore
     }
 
-    // Level 1 (expanded): interleave pinned children & crossed branch rows in true topological order,
+    // Level 2 (pinned group expanded): interleave pinned children & crossed branch rows in true topological order,
     // mirroring ContextBlock's slot placement (`afterPinnedIndex`, recursive nested folds).
     const pinnedChildren = fold.pinnedChildren
     const renderedPinnedChildFoldIds = new Set<string>()

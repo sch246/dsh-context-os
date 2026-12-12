@@ -71,6 +71,7 @@ export type SummarizeErrorCode =
 export interface SummarizeDiagnostics {
   provider: string
   model: string
+  reasoningEffort?: string
   finishReason: string | null
   textChars: number
   reasoningChunks: number
@@ -138,6 +139,7 @@ export function sanitizeTokenUsage(raw: unknown): LlmTokenUsage | undefined {
 export async function collectLlmTextStream(
   stream: AsyncIterable<LlmStreamChunk>,
   partialOut?: { current?: CollectedLlmStream },
+  onText?: (text: string) => void,
 ): Promise<CollectedLlmStream> {
   interface PartialTextBlock {
     blockType?: string
@@ -195,6 +197,7 @@ export async function collectLlmTextStream(
     }
   }
 
+  let lastText = ''
   try {
     for await (const chunk of stream) {
       if (!chunk || typeof chunk !== 'object') continue
@@ -255,6 +258,10 @@ export async function collectLlmTextStream(
         }
         default:
           break
+      }
+      if (onText) {
+        const text = buildSnapshot().text
+        if (text !== lastText) { lastText = text; onText(text) }
       }
     }
   } finally {
@@ -525,6 +532,7 @@ export function parseSummarizeProtocolOutput(
   trimmed: string,
   defaultTitle: string,
   segmentCount: number,
+  partial = false,
 ): {
   suggestedTitle: string
   summaryText: string
@@ -551,7 +559,7 @@ export function parseSummarizeProtocolOutput(
     }
 
     if (segmentCount > 1) {
-      if (parsedSegs.length !== segmentCount || parsedSegs.some((s) => s.text.length === 0)) {
+      if (!partial && (parsedSegs.length !== segmentCount || parsedSegs.some((s) => s.text.length === 0))) {
         return null
       }
       return {
@@ -562,6 +570,7 @@ export function parseSummarizeProtocolOutput(
     }
 
     const nonEmpty = parsedSegs.filter((s) => s.text.length > 0)
+    if (nonEmpty.length === 0 && partial) return { suggestedTitle: parsedSegs[0]?.title || defaultTitle, summaryText: '' }
     if (nonEmpty.length === 0) return null
     return {
       suggestedTitle: nonEmpty[0]!.title || defaultTitle,
@@ -570,7 +579,7 @@ export function parseSummarizeProtocolOutput(
   }
 
   const stripped = stripSummaryTitleHeader(trimmed)
-  if (stripped.body.length === 0) {
+  if (!partial && stripped.body.length === 0) {
     return null
   }
   return {
@@ -1146,6 +1155,22 @@ export function registerContextHttpRoutes(
     return jsonResponse({ ok: true, triggered: true })
   })
 
+  // One source of truth for both preview and execution; preview never resumes an agent.
+  const selectSummaryModel = (sessionId: string) => {
+    const live = runtime.getAgent?.(sessionId)?.model?.current?.()
+    if (isValidModelSelection(live)) return live
+    const trace = manager.getLastModelSelection(sessionId)
+    if (isValidModelSelection(trace)) return trace
+    const fallback = runtime.getDefaultModel?.()
+    return isValidModelSelection(fallback) ? fallback : undefined
+  }
+  mount('/api/context-os.summarize-model', ['GET'], (_req, url) => {
+    const selection = selectSummaryModel(requireQueryParam(url, 'sessionId'))
+    return selection
+      ? jsonResponse({ ok: true, ...selection })
+      : jsonResponse({ ok: false, code: 'NO_MODEL_AVAILABLE', error: '未检测到可用模型，请先为会话选择模型' }, 400)
+  })
+
   // POST /api/context-os.summarize  generate contextual summary using full effective context (prefix + target + suffix)
   mount('/api/context-os.summarize', ['POST'], async (req, url) => {
     const body = await readJsonBody<
@@ -1193,17 +1218,7 @@ export function registerContextHttpRoutes(
       throw error
     }
 
-    const liveAgent = runtime.getAgent?.(body.sessionId)
-    const liveSel = liveAgent?.model?.current?.()
-    const traceSel = manager.getLastModelSelection(body.sessionId)
-    const defaultSel = runtime.getDefaultModel?.()
-    const selection = isValidModelSelection(liveSel)
-      ? liveSel
-      : isValidModelSelection(traceSel)
-        ? traceSel
-        : isValidModelSelection(defaultSel)
-          ? defaultSel
-          : undefined
+    const selection = selectSummaryModel(body.sessionId)
     if (!selection) {
       return jsonResponse(
         { ok: false, error: '未检测到可用模型，请先为会话选择模型', code: 'NO_MODEL_AVAILABLE' },
@@ -1211,240 +1226,291 @@ export function registerContextHttpRoutes(
       )
     }
 
-    const logSummarize = (
-      level: 'info' | 'warn',
-      status: number,
-      code: SummarizeErrorCode | 'OK',
-      diagnostics: SummarizeDiagnostics,
-      textDeltaChunks: number,
-      blockEndTextCount: number,
-    ) => {
-      const cleanUsage = sanitizeTokenUsage(diagnostics.usage)
-      const usageSummary = cleanUsage ? JSON.stringify(cleanUsage) : 'none'
-      const line =
-        `[dsh-context-os] summarize route=${diagnostics.provider}/${diagnostics.model}`
-        + ` status=${status} code=${code} finish=${diagnostics.finishReason ?? 'none'}`
-        + ` textChars=${diagnostics.textChars} textDeltas=${textDeltaChunks}`
-        + ` blockEndText=${blockEndTextCount} reasoningChunks=${diagnostics.reasoningChunks}`
-        + ` usage=${usageSummary}`
-      if (level === 'warn') {
-        runtime.logger?.warn?.(line)
-      } else {
-        runtime.logger?.info?.(line)
+    const streamLlm = runtime.streamLlm
+    const sessionId = body.sessionId
+    const abort = new AbortController()
+    const onAbort = () => abort.abort(req.signal.reason)
+    req.signal.addEventListener('abort', onAbort, { once: true })
+    if (req.signal.aborted) onAbort()
+    let emit: ((event: string, data: unknown) => void) | undefined
+    // Messages are materialized synchronously once above: generation never rereads a moving head.
+    const execute = async (): Promise<Response> => {
+      const logSummarize = (
+        level: 'info' | 'warn',
+        status: number,
+        code: SummarizeErrorCode | 'OK',
+        diagnostics: SummarizeDiagnostics,
+        textDeltaChunks: number,
+        blockEndTextCount: number,
+      ) => {
+        const cleanUsage = sanitizeTokenUsage(diagnostics.usage)
+        const usageSummary = cleanUsage ? JSON.stringify(cleanUsage) : 'none'
+        const line =
+          `[dsh-context-os] summarize route=${diagnostics.provider}/${diagnostics.model}`
+          + ` reasoningEffort=${diagnostics.reasoningEffort ?? 'default'}`
+          + ` status=${status} code=${code} finish=${diagnostics.finishReason ?? 'none'}`
+          + ` textChars=${diagnostics.textChars} textDeltas=${textDeltaChunks}`
+          + ` blockEndText=${blockEndTextCount} reasoningChunks=${diagnostics.reasoningChunks}`
+          + ` usage=${usageSummary}`
+        if (level === 'warn') {
+          runtime.logger?.warn?.(line)
+        } else {
+          runtime.logger?.info?.(line)
+        }
       }
-    }
 
-    const failSummarize = (
-      status: number,
-      code: SummarizeErrorCode,
-      error: string,
-      diagnostics: SummarizeDiagnostics,
-      textDeltaChunks = 0,
-      blockEndTextCount = 0,
-    ) => {
-      const cleanUsage = sanitizeTokenUsage(diagnostics.usage)
-      const cleanDiagnostics: SummarizeDiagnostics = {
-        provider: diagnostics.provider,
-        model: diagnostics.model,
-        finishReason: diagnostics.finishReason,
-        textChars: diagnostics.textChars,
-        reasoningChunks: diagnostics.reasoningChunks,
-        ...(cleanUsage !== undefined ? { usage: cleanUsage } : {}),
+      const failSummarize = (
+        status: number,
+        code: SummarizeErrorCode,
+        error: string,
+        diagnostics: SummarizeDiagnostics,
+        textDeltaChunks = 0,
+        blockEndTextCount = 0,
+      ) => {
+        const cleanUsage = sanitizeTokenUsage(diagnostics.usage)
+        const cleanDiagnostics: SummarizeDiagnostics = {
+          provider: diagnostics.provider,
+          model: diagnostics.model,
+          ...(diagnostics.reasoningEffort ? { reasoningEffort: diagnostics.reasoningEffort } : {}),
+          finishReason: diagnostics.finishReason,
+          textChars: diagnostics.textChars,
+          reasoningChunks: diagnostics.reasoningChunks,
+          ...(cleanUsage !== undefined ? { usage: cleanUsage } : {}),
+        }
+        logSummarize('warn', status, code, cleanDiagnostics, textDeltaChunks, blockEndTextCount)
+        return jsonResponse({ ok: false, error, code, diagnostics: cleanDiagnostics }, status)
       }
-      logSummarize('warn', status, code, cleanDiagnostics, textDeltaChunks, blockEndTextCount)
-      return jsonResponse({ ok: false, error, code, diagnostics: cleanDiagnostics }, status)
-    }
 
-    let collected: CollectedLlmStream
-    const partialOut: { current?: CollectedLlmStream } = {}
-    try {
-      const stream = runtime.streamLlm({
-        provider: selection.provider,
-        model: selection.model,
-        ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
-        messages: built.messages,
-        maxTokens: SUMMARIZE_MAX_TOKENS,
-        sessionId: body.sessionId,
-        signal: req.signal,
-      })
-      collected = await collectLlmTextStream(stream, partialOut)
-    } catch (error) {
-      const aborted = req.signal?.aborted || (error instanceof Error && error.name === 'AbortError')
-      const detail = error instanceof Error ? error.message : String(error)
-      const partial = partialOut.current
-      const partialUsage = sanitizeTokenUsage(partial?.usage)
-      const diagnostics: SummarizeDiagnostics = {
-        provider: selection.provider,
-        model: selection.model,
-        finishReason: aborted ? 'aborted' : 'error',
-        textChars: partial?.text.length ?? 0,
-        reasoningChunks: partial?.reasoningChunks ?? 0,
-        ...(partialUsage !== undefined ? { usage: partialUsage } : {}),
-      }
-      if (aborted) {
+      let collected: CollectedLlmStream
+      const partialOut: { current?: CollectedLlmStream } = {}
+      try {
+        const stream = streamLlm({
+          provider: selection.provider,
+          model: selection.model,
+          ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+          messages: built.messages,
+          maxTokens: SUMMARIZE_MAX_TOKENS,
+          sessionId,
+          signal: abort.signal,
+        })
+        collected = await collectLlmTextStream(stream, partialOut, emit ? (text) => {
+          // Hold incomplete protocol prefixes so TITLE/SEGMENT syntax never flashes in the body.
+          let preview = text.trimStart()
+          if (/^(?:T|TI|TIT|TITL|TITLE|TITLE:)$/i.test(preview)) return
+          preview = preview.replace(/(?:^|\n)={1,3}[^\n]*$/i, '')
+          const parsed = parseSummarizeProtocolOutput(preview, built.defaultTitle, built.segmentCount, true)
+          if (parsed) emit?.('update', parsed)
+        } : undefined)
+      } catch (error) {
+        const aborted = abort.signal.aborted || (error instanceof Error && error.name === 'AbortError')
+        const detail = error instanceof Error ? error.message : String(error)
+        const partial = partialOut.current
+        const partialUsage = sanitizeTokenUsage(partial?.usage)
+        const diagnostics: SummarizeDiagnostics = {
+          provider: selection.provider,
+          model: selection.model,
+          ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+          finishReason: aborted ? 'aborted' : 'error',
+          textChars: partial?.text.length ?? 0,
+          reasoningChunks: partial?.reasoningChunks ?? 0,
+          ...(partialUsage !== undefined ? { usage: partialUsage } : {}),
+        }
+        if (aborted) {
+          return failSummarize(
+            422,
+            'LLM_ABORTED',
+            '摘要生成已取消或中断，未提交任何更改。',
+            diagnostics,
+            partial?.textDeltaChunks ?? 0,
+            partial?.blockEndTextCount ?? 0,
+          )
+        }
         return failSummarize(
-          422,
-          'LLM_ABORTED',
-          '摘要生成已取消或中断，未提交任何更改。',
+          502,
+          'LLM_ERROR',
+          detail
+            ? `调用模型生成摘要时发生异常：${detail}`
+            : '调用模型生成摘要时发生异常，请检查模型配置或稍后重试。',
           diagnostics,
           partial?.textDeltaChunks ?? 0,
           partial?.blockEndTextCount ?? 0,
         )
       }
-      return failSummarize(
-        502,
-        'LLM_ERROR',
-        detail
-          ? `调用模型生成摘要时发生异常：${detail}`
-          : '调用模型生成摘要时发生异常，请检查模型配置或稍后重试。',
-        diagnostics,
-        partial?.textDeltaChunks ?? 0,
-        partial?.blockEndTextCount ?? 0,
-      )
-    }
 
-    const finishReason = collected.finishReason
-    const finishKind = finishReason?.kind ?? null
-    const cleanUsage = sanitizeTokenUsage(collected.usage)
-    const diagnostics: SummarizeDiagnostics = {
-      provider: selection.provider,
-      model: selection.model,
-      finishReason: finishKind,
-      textChars: collected.text.length,
-      reasoningChunks: collected.reasoningChunks,
-      ...(cleanUsage !== undefined ? { usage: cleanUsage } : {}),
-    }
+      const finishReason = collected.finishReason
+      const finishKind = finishReason?.kind ?? null
+      const cleanUsage = sanitizeTokenUsage(collected.usage)
+      const diagnostics: SummarizeDiagnostics = {
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+        finishReason: finishKind,
+        textChars: collected.text.length,
+        reasoningChunks: collected.reasoningChunks,
+        ...(cleanUsage !== undefined ? { usage: cleanUsage } : {}),
+      }
 
-    if (!finishReason || finishKind === null) {
-      return failSummarize(
-        502,
-        'STREAM_INCOMPLETE',
-        '摘要流异常提前结束（未收到模型终止信号），未生成完整摘要，请稍后重试。',
-        diagnostics,
-        collected.textDeltaChunks,
-        collected.blockEndTextCount,
-      )
-    }
-
-    if (finishKind === 'error') {
-      const detail =
-        finishReason.failure?.message?.trim()
-        || finishReason.message?.trim()
-        || finishReason.error?.trim()
-        || ''
-      return failSummarize(
-        502,
-        'LLM_ERROR',
-        detail
-          ? `模型生成摘要失败（${detail}），请检查当前模型或稍后重试。`
-          : '模型返回错误，未能生成摘要，请检查当前模型配置或稍后重试。',
-        diagnostics,
-        collected.textDeltaChunks,
-        collected.blockEndTextCount,
-      )
-    }
-
-    if (finishKind === 'aborted') {
-      const detail = finishReason.failure?.message?.trim() || finishReason.message?.trim() || ''
-      return failSummarize(
-        422,
-        'LLM_ABORTED',
-        detail
-          ? `摘要生成已中断（${detail}），未提交任何更改。`
-          : '摘要生成已取消或中断，未提交任何更改。',
-        diagnostics,
-        collected.textDeltaChunks,
-        collected.blockEndTextCount,
-      )
-    }
-
-    if (finishKind === 'length' || finishKind === 'max-tokens') {
-      const trimmedLen = collected.text.trim().length
-      const hasReasoning =
-        collected.reasoningChunks > 0 || (cleanUsage?.reasoningTokens ?? 0) > 0
-      if (trimmedLen === 0 && hasReasoning) {
+      if (!finishReason || finishKind === null) {
         return failSummarize(
-          422,
-          'LLM_TRUNCATED',
-          `模型在思考阶段已耗尽输出长度预算（maxTokens=${SUMMARIZE_MAX_TOKENS}），未输出摘要正文。建议降低推理强度、切换非思考模型或缩小待总结范围后重试。`,
+          502,
+          'STREAM_INCOMPLETE',
+          '摘要流异常提前结束（未收到模型终止信号），未生成完整摘要，请稍后重试。',
           diagnostics,
           collected.textDeltaChunks,
           collected.blockEndTextCount,
         )
       }
-      if (trimmedLen === 0) {
+
+      if (finishKind === 'error') {
+        const detail =
+          finishReason.failure?.message?.trim()
+          || finishReason.message?.trim()
+          || finishReason.error?.trim()
+          || ''
         return failSummarize(
-          422,
-          'LLM_TRUNCATED',
-          `模型达到输出长度上限（maxTokens=${SUMMARIZE_MAX_TOKENS}）且未输出可用正文，请缩小待总结范围后重试。`,
+          502,
+          'LLM_ERROR',
+          detail
+            ? `模型生成摘要失败（${detail}），请检查当前模型或稍后重试。`
+            : '模型返回错误，未能生成摘要，请检查当前模型配置或稍后重试。',
           diagnostics,
           collected.textDeltaChunks,
           collected.blockEndTextCount,
         )
       }
-      return failSummarize(
-        422,
-        'LLM_TRUNCATED',
-        `模型输出达到长度上限（maxTokens=${SUMMARIZE_MAX_TOKENS}）被截断，摘要不完整。请缩小待总结范围或分段总结后重试。`,
+
+      if (finishKind === 'aborted') {
+        const detail = finishReason.failure?.message?.trim() || finishReason.message?.trim() || ''
+        return failSummarize(
+          422,
+          'LLM_ABORTED',
+          detail
+            ? `摘要生成已中断（${detail}），未提交任何更改。`
+            : '摘要生成已取消或中断，未提交任何更改。',
+          diagnostics,
+          collected.textDeltaChunks,
+          collected.blockEndTextCount,
+        )
+      }
+
+      if (finishKind === 'length' || finishKind === 'max-tokens') {
+        const trimmedLen = collected.text.trim().length
+        const hasReasoning =
+          collected.reasoningChunks > 0 || (cleanUsage?.reasoningTokens ?? 0) > 0
+        if (trimmedLen === 0 && hasReasoning) {
+          return failSummarize(
+            422,
+            'LLM_TRUNCATED',
+            `模型在思考阶段已耗尽输出长度预算（maxTokens=${SUMMARIZE_MAX_TOKENS}），未输出摘要正文。建议降低推理强度、切换非思考模型或缩小待总结范围后重试。`,
+            diagnostics,
+            collected.textDeltaChunks,
+            collected.blockEndTextCount,
+          )
+        }
+        if (trimmedLen === 0) {
+          return failSummarize(
+            422,
+            'LLM_TRUNCATED',
+            `模型达到输出长度上限（maxTokens=${SUMMARIZE_MAX_TOKENS}）且未输出可用正文，请缩小待总结范围后重试。`,
+            diagnostics,
+            collected.textDeltaChunks,
+            collected.blockEndTextCount,
+          )
+        }
+        return failSummarize(
+          422,
+          'LLM_TRUNCATED',
+          `模型输出达到长度上限（maxTokens=${SUMMARIZE_MAX_TOKENS}）被截断，摘要不完整。请缩小待总结范围或分段总结后重试。`,
+          diagnostics,
+          collected.textDeltaChunks,
+          collected.blockEndTextCount,
+        )
+      }
+
+      if (!SUCCESS_FINISH_KINDS.has(finishKind)) {
+        return failSummarize(
+          502,
+          'LLM_ERROR',
+          `模型以非预期状态结束（${finishKind}），未能生成完整摘要，请稍后重试。`,
+          diagnostics,
+          collected.textDeltaChunks,
+          collected.blockEndTextCount,
+        )
+      }
+
+      const trimmed = collected.text.trim()
+      if (trimmed.length === 0) {
+        const hasReasoning =
+          collected.reasoningChunks > 0 || (cleanUsage?.reasoningTokens ?? 0) > 0
+        return failSummarize(
+          422,
+          'EMPTY_OUTPUT',
+          hasReasoning
+            ? '模型正常结束但仅输出了思考过程，未返回摘要正文，请重试或切换模型。'
+            : '模型正常结束但返回了空白摘要，未提交任何更改，请重试或补充总结要求。',
+          diagnostics,
+          collected.textDeltaChunks,
+          collected.blockEndTextCount,
+        )
+      }
+
+      const parsed = parseSummarizeProtocolOutput(trimmed, built.defaultTitle, built.segmentCount)
+      if (!parsed || parsed.summaryText.trim().length === 0) {
+        return failSummarize(
+          422,
+          'EMPTY_OUTPUT',
+          '模型仅返回了标题行或分段标记而缺少有效摘要正文，请重试或补充总结要求。',
+          diagnostics,
+          collected.textDeltaChunks,
+          collected.blockEndTextCount,
+        )
+      }
+
+      const { suggestedTitle, summaryText, segmentSummaries } = parsed
+
+      logSummarize('info', 200, 'OK', diagnostics, collected.textDeltaChunks, collected.blockEndTextCount)
+
+      return jsonResponse({
+        ok: true,
+        suggestedTitle,
+        summaryText,
+        ...selection,
         diagnostics,
-        collected.textDeltaChunks,
-        collected.blockEndTextCount,
-      )
+        ...(segmentSummaries ? { segmentSummaries } : {}),
+        pinnedCount: built.pinnedCount,
+        skippedPinnedCount: built.pinnedCount,
+        targetCount: built.targetCount,
+        segmentCount: built.segmentCount,
+      })
     }
-
-    if (!SUCCESS_FINISH_KINDS.has(finishKind)) {
-      return failSummarize(
-        502,
-        'LLM_ERROR',
-        `模型以非预期状态结束（${finishKind}），未能生成完整摘要，请稍后重试。`,
-        diagnostics,
-        collected.textDeltaChunks,
-        collected.blockEndTextCount,
-      )
+    const cleanup = () => req.signal.removeEventListener('abort', onAbort)
+    if (!req.headers.get('accept')?.includes('text/event-stream')) {
+      try { return await execute() } finally { cleanup() }
     }
-
-    const trimmed = collected.text.trim()
-    if (trimmed.length === 0) {
-      const hasReasoning =
-        collected.reasoningChunks > 0 || (cleanUsage?.reasoningTokens ?? 0) > 0
-      return failSummarize(
-        422,
-        'EMPTY_OUTPUT',
-        hasReasoning
-          ? '模型正常结束但仅输出了思考过程，未返回摘要正文，请重试或切换模型。'
-          : '模型正常结束但返回了空白摘要，未提交任何更改，请重试或补充总结要求。',
-        diagnostics,
-        collected.textDeltaChunks,
-        collected.blockEndTextCount,
-      )
-    }
-
-    const parsed = parseSummarizeProtocolOutput(trimmed, built.defaultTitle, built.segmentCount)
-    if (!parsed || parsed.summaryText.trim().length === 0) {
-      return failSummarize(
-        422,
-        'EMPTY_OUTPUT',
-        '模型仅返回了标题行或分段标记而缺少有效摘要正文，请重试或补充总结要求。',
-        diagnostics,
-        collected.textDeltaChunks,
-        collected.blockEndTextCount,
-      )
-    }
-
-    const { suggestedTitle, summaryText, segmentSummaries } = parsed
-
-    logSummarize('info', 200, 'OK', diagnostics, collected.textDeltaChunks, collected.blockEndTextCount)
-
-    return jsonResponse({
-      ok: true,
-      suggestedTitle,
-      summaryText,
-      ...(segmentSummaries ? { segmentSummaries } : {}),
-      pinnedCount: built.pinnedCount,
-      skippedPinnedCount: built.pinnedCount,
-      targetCount: built.targetCount,
-      segmentCount: built.segmentCount,
+    const encoder = new TextEncoder()
+    let closed = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        emit = (event, data) => {
+          if (!closed && !abort.signal.aborted) controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+        }
+        emit('model', selection)
+        void (async () => {
+          try {
+            const response = await execute()
+            const data = await response.json()
+            emit?.(response.ok ? 'done' : 'error', { ...data, status: response.status })
+          } catch (error) {
+            emit?.('error', { ok: false, code: 'LLM_ERROR', error: error instanceof Error ? error.message : String(error), diagnostics: selection })
+          } finally {
+            cleanup()
+            if (!closed) { closed = true; controller.close() }
+          }
+        })()
+      },
+      cancel() { closed = true; abort.abort(); cleanup() },
     })
+    return new Response(stream, { headers: { ...NO_STORE_HEADERS, 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' } })
   })
 
   // POST /api/context-os.undo

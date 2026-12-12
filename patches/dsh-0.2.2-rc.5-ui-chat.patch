@@ -1,8 +1,17 @@
 diff --git a/packages/client/ui-chat/README.md b/packages/client/ui-chat/README.md
-index 1a1869e4bdd..6a76b59dfe0 100644
+index 1a1869e4bdd..b0d6c44f5e9 100644
 --- a/packages/client/ui-chat/README.md
 +++ b/packages/client/ui-chat/README.md
-@@ -23,6 +23,7 @@ File-mention providers receive the viewed Session ID with the closing-turn owner
+@@ -10,6 +10,8 @@ Desktop product events use the optional [product analytics service](../product-a
+ 
+ ## Summary
+ 
++Chat extensions may pass optional `leadingHandle` in the owner of `conversation.chat.node` or to the borrowed `ChatNodeSeat`. Native reasoning, context injections, and both Turn-trigger presentations forward it to the [shared handle](../ui-primitives/README.md#use-this-package). Tool-call nodes forward it to their root tool view. Extensions own pin state, menu, selection and drag callbacks; native rows own the icon and full-height rail layout. Custom tool views must explicitly support the optional handle.
++
+ Use this package to render a browser chat from recorded Session conversations, including historical images, localized actions, and restored scroll position. Work-details modes control reasoning previews and process visibility without hiding Assistant replies; Verbose keeps completed-turn process rows visible. Local transcript and steering submissions appear immediately, remain in their original surface, and disappear atomically when authoritative Session records arrive, while queued submissions stay outside Chat. The package does not assemble or modify model requests.
+ 
+ File-mention providers receive the viewed Session ID with the closing-turn owner, so links into inherited history can address the fork itself.
+@@ -23,6 +25,7 @@ File-mention providers receive the viewed Session ID with the closing-turn owner
  - [Completed-turn footer](#completed-turn-footer)
  - [Turn Process Folding](#turn-process-folding)
  - [Grouped rendering](#grouped-rendering)
@@ -10,7 +19,7 @@ index 1a1869e4bdd..6a76b59dfe0 100644
  - [Scroll ownership](#scroll-ownership)
  - [Model Experience](#model-experience)
  - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
-@@ -143,6 +144,13 @@ Process rows share one text and icon color in every Work details mode: tertiary
+@@ -143,6 +146,13 @@ Process rows share one text and icon color in every Work details mode: tertiary
  
  -----
  
@@ -25,10 +34,19 @@ index 1a1869e4bdd..6a76b59dfe0 100644
  ## Scroll ownership
  
 diff --git a/packages/client/ui-chat/README.zh.md b/packages/client/ui-chat/README.zh.md
-index 8f2648fd2df..994fa878123 100644
+index 8f2648fd2df..7a023214eb8 100644
 --- a/packages/client/ui-chat/README.zh.md
 +++ b/packages/client/ui-chat/README.zh.md
-@@ -23,6 +23,7 @@ kind: "package-reference"
+@@ -10,6 +10,8 @@ kind: "package-reference"
+ 
+ ## 概述
+ 
++Chat 扩展可在 `conversation.chat.node` 的 owner 或借用的 `ChatNodeSeat` 上传可选 `leadingHandle`。原生思考、上下文注入和两种轮次触发通知展示均将其传给[共用把手](../ui-primitives/README.zh.md#use-this-package)，工具调用节点则传给根工具视图。扩展负责钉住状态、菜单、选区与拖拽回调；宿主行负责类型图标及全高外轨布局。自定义工具视图需要显式支持此可选配置。
++
+ 使用本包可在浏览器中渲染已记录的 Session 对话，包括历史图片、本地化操作和滚动位置恢复。工作步骤展示模式控制思考预览与过程显隐，不隐藏 Assistant 回复；完全展开模式保持已完成轮次的过程行可见。本地 transcript（文本记录）与 steering（中途引导）提交会立即显示并保留在原区域，在权威会话记录到达时原子地消失，而排队中的提交始终不进入 Chat。本包不组装或修改模型请求。
+ 
+ 文件提及提供方同时接收当前查看的会话 ID 与收尾轮次的属主信息，因此继承历史中的链接可以指向 fork 自身。
+@@ -23,6 +25,7 @@ kind: "package-reference"
  - [已完成轮次的页脚](#completed-turn-footer)
  - [轮次过程折叠](#turn-process-folding)
  - [分组渲染](#grouped-rendering)
@@ -36,7 +54,7 @@ index 8f2648fd2df..994fa878123 100644
  - [滚动归属](#scroll-ownership)
  - [模型体验](#model-experience)
  - [已知限制与暂缓事项](#known-limitations-and-deferred-work)
-@@ -143,6 +144,13 @@ Chat 节点 slot 为推理与工具注入绑定重置来源的 `useDisclosure` 
+@@ -143,6 +146,13 @@ Chat 节点 slot 为推理与工具注入绑定重置来源的 `useDisclosure` 
  
  -----
  
@@ -117,6 +135,58 @@ index 222df0ac85d..680679e2462 100644
            dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
            resolveTextLinks: (text, mode) => ctx.get('chatTextLinks')?.resolve(sessionId, text, mode) ?? Promise.resolve([]),
            openTextLink: async (target, signal) => {
+diff --git a/packages/client/ui-chat/src/client/chat/AssistantMarkdown.tsx b/packages/client/ui-chat/src/client/chat/AssistantMarkdown.tsx
+index 3d946f8c911..0f66290d9e7 100644
+--- a/packages/client/ui-chat/src/client/chat/AssistantMarkdown.tsx
++++ b/packages/client/ui-chat/src/client/chat/AssistantMarkdown.tsx
+@@ -29,7 +29,7 @@ export function localPathMediaUrl(base: string, value: string): string | undefin
+ 
+ export interface AssistantMarkdownProps extends
+   Pick<PropsRenderSlots<'conversation.chat.reasoning.body' | 'conversation.chat.message.images'>, 'renderSlot'>,
+-  Pick<ChatNodeOwnerProps, 'loadImage'> {
++  Pick<ChatNodeOwnerProps, 'loadImage' | 'leadingHandle'> {
+   /** Render only the requested business portion, preserving original block indexes. */
+   groupPart?: string | undefined
+   /** Stable Hook forwarded to each independently expandable reasoning block. */
+@@ -56,7 +56,7 @@ export interface AssistantMarkdownProps extends
+ 
+ /** Renders non-blank reasoning blocks as independent disclosures alongside the response. */
+ export const AssistantMarkdown = memo(function AssistantMarkdown({
+-  blocks, streaming, textInteractionSource = false, interrupted, loadImage, groupPart, useDisclosure,
++  blocks, streaming, leadingHandle, textInteractionSource = false, interrupted, loadImage, groupPart, useDisclosure,
+   reasoningHidden = false, usePresentation, revealProcess, mentions, renderSlot, useGroupAction, t,
+ }: AssistantMarkdownProps) {
+   // Stable per locale revision (t identity changes on switch): a fresh object
+@@ -103,7 +103,7 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({
+             reveal={revealProcess}
+             useGroupAction={useGroupAction}
+           >
+-            <ReasoningRow text={block.text} running={streaming && i === last} usePresentation={usePresentation}
++            <ReasoningRow leadingHandle={leadingHandle} text={block.text} running={streaming && i === last} usePresentation={usePresentation}
+               useDisclosure={useDisclosure} renderSlot={renderSlot} textInteractionSource={textInteractionSource} t={t} />
+           </ProcessReasoning>,
+         )
+diff --git a/packages/client/ui-chat/src/client/chat/AssistantNodeView.tsx b/packages/client/ui-chat/src/client/chat/AssistantNodeView.tsx
+index ad5963c093f..566c1a85754 100644
+--- a/packages/client/ui-chat/src/client/chat/AssistantNodeView.tsx
++++ b/packages/client/ui-chat/src/client/chat/AssistantNodeView.tsx
+@@ -16,7 +16,7 @@ type AssistantNodeViewProps = ChatNodeViewProps<'assistant-step'> & InjectFace<A
+ 
+ /** Streaming, settled, and interrupted Assistant states share one keyed renderer instance. */
+ export const AssistantNodeView = memo(function AssistantNodeView({
+-  node, groupPart, useDisclosure, useGroupAction, useTurnData, turnProcess, openFile, loadImage, fileMentions,
++  node, groupPart, useDisclosure, leadingHandle, useGroupAction, useTurnData, turnProcess, openFile, loadImage, fileMentions,
+   usePresentation, renderSlot, t, sessionId, useContextMenu, resolveFilePath,
+ }: AssistantNodeViewProps) {
+   const { getTriggerProps } = useContextMenu()
+@@ -48,6 +48,7 @@ export const AssistantNodeView = memo(function AssistantNodeView({
+   const revealProcess = useCallback(() => { turnProcess?.setOpen(true) }, [turnProcess])
+   return (
+     <AssistantMarkdown
++      leadingHandle={leadingHandle}
+       blocks={data.blocks}
+       groupPart={groupPart}
+       useDisclosure={useDisclosure}
 diff --git a/packages/client/ui-chat/src/client/chat/ChatFlow.tsx b/packages/client/ui-chat/src/client/chat/ChatFlow.tsx
 index d83a3043ccf..d02fa65bd6b 100644
 --- a/packages/client/ui-chat/src/client/chat/ChatFlow.tsx
@@ -267,7 +337,7 @@ index 49d8f123002..4dff52feea4 100644
        </div>
      </div>
 diff --git a/packages/client/ui-chat/src/client/chat/ChatNodeSeat.tsx b/packages/client/ui-chat/src/client/chat/ChatNodeSeat.tsx
-index 4efdb94142b..aa84766a4f4 100644
+index 4efdb94142b..a6bc91dec7b 100644
 --- a/packages/client/ui-chat/src/client/chat/ChatNodeSeat.tsx
 +++ b/packages/client/ui-chat/src/client/chat/ChatNodeSeat.tsx
 @@ -14,6 +14,12 @@ import css from './ChatView.module.css'
@@ -288,8 +358,9 @@ index 4efdb94142b..aa84766a4f4 100644
   */
  export const ChatNodeSeat = memo(function ChatNodeSeat({
 -  nodeKey, groupPart, useChatNode, useChatNodeProcess, usePresentation,
+-  cwd, openFile, inspectCall, forkAt,
 +  nodeKey, filteredNode, readingTurn, bypassProcessFolding, groupPart, useChatNode, useChatNodeProcess, usePresentation,
-   cwd, openFile, inspectCall, forkAt,
++  cwd, openFile, inspectCall, forkAt, leadingHandle,
    loadImage, useStore, actions, renderSlot, t, useChatNodeBottom, deferCollapse, useGroupAction,
  }: ChatNodeSeatProps) {
    const bottom = useChatNodeBottom(nodeKey)
@@ -311,6 +382,18 @@ index 4efdb94142b..aa84766a4f4 100644
    const revealProcess = useCallback(() => {
      if (processMember) setOpen(true)
    }, [processMember, setOpen])
+@@ -138,9 +145,10 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
+       inspectCall,
+       forkAt,
+       loadImage,
++      leadingHandle,
+       turnProcess,
+     }, [
+-    node, groupPart, cwd, openFile, inspectCall, forkAt,
++    node, groupPart, cwd, openFile, inspectCall, forkAt, leadingHandle,
+     loadImage, turnProcess,
+   ])
+   if (routedNode === undefined || owner === null) return null
 diff --git a/packages/client/ui-chat/src/client/chat/ChatView.module.css b/packages/client/ui-chat/src/client/chat/ChatView.module.css
 index 1f84e97842c..5d0c037603a 100644
 --- a/packages/client/ui-chat/src/client/chat/ChatView.module.css
@@ -570,10 +653,26 @@ index 006b5705574..dd7d5742484 100644
          <span className={css.compactionLeading} aria-hidden>
            <span className={css.compactionContextIcon} data-compaction-icon="context">
 diff --git a/packages/client/ui-chat/src/client/chat/ContextInjectionRow.tsx b/packages/client/ui-chat/src/client/chat/ContextInjectionRow.tsx
-index 742b746090a..d1e7683635b 100644
+index 742b746090a..638a0ee9322 100644
 --- a/packages/client/ui-chat/src/client/chat/ContextInjectionRow.tsx
 +++ b/packages/client/ui-chat/src/client/chat/ContextInjectionRow.tsx
-@@ -15,6 +15,10 @@ export interface ContextInjectionRowProps {
+@@ -1,12 +1,14 @@
+ import { useState } from 'react'
+ import type { ChatViewSlotProps } from '../contract/slots.ts'
+-import { DisclosureRow, IconBrowseOutlineRegular, IconContextInjectionOutlineRegular, ReferenceIconRegular } from '@deepseek-ai/dsh-client-ui-primitives'
++import { DisclosureRow, type LeadingHandleOptions, IconBrowseOutlineRegular, IconContextInjectionOutlineRegular, ReferenceIconRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+ import type { ContextMessageNode } from '../contract/snapshot.ts'
+ import { contextBody } from './ContextBody.tsx'
+ import css from './ContextInjectionRow.module.css'
+ 
+ /** Props for the logged non-user message presentation. */
+ export interface ContextInjectionRowProps {
++  /** External type-icon handle supplied by a chat extension. */
++  leadingHandle?: LeadingHandleOptions | undefined
+   content: ContextMessageNode['content']
+   source: ContextMessageNode['source']
+   /** Role and producer name projected from the durable source. */
+@@ -15,6 +17,10 @@ export interface ContextInjectionRowProps {
    form: ContextMessageNode['form']
    /** The owning view's locale seat, passed down as a plain prop. */
    t: ChatViewSlotProps['t']
@@ -584,14 +683,14 @@ index 742b746090a..d1e7683635b 100644
  }
  
  /**
-@@ -28,8 +32,12 @@ export interface ContextInjectionRowProps {
+@@ -28,8 +34,12 @@ export interface ContextInjectionRowProps {
   * @param props - Durable content, its projected producer role/name and form, and the locale seat.
   * @returns A collapsed context row with a bounded, form-specific body.
   */
 -export function ContextInjectionRow({ content, source, producer, form, t }: ContextInjectionRowProps) {
 -  const [open, setOpen] = useState(false)
 +export function ContextInjectionRow({
-+  content, source, producer, form, t, open: controlledOpen, onOpenChange,
++  content, source, producer, form, t, leadingHandle, open: controlledOpen, onOpenChange,
 +}: ContextInjectionRowProps) {
 +  const [localOpen, setLocalOpen] = useState(false)
 +  const isControlled = controlledOpen !== undefined
@@ -599,7 +698,15 @@ index 742b746090a..d1e7683635b 100644
    // Resolved rather than declared: a form whose fields are unreadable renders
    // the opaque body, and the marker must say what the row actually shows.
    const { rendered, summary, body } = contextBody(form, { content, source, t })
-@@ -79,7 +87,11 @@ export function ContextInjectionRow({ content, source, producer, form, t }: Cont
+@@ -49,6 +59,7 @@ export function ContextInjectionRow({ content, source, producer, form, t }: Cont
+ 
+   return (
+     <DisclosureRow
++      leadingHandle={leadingHandle}
+       className={css.root}
+       icon={toolBlocks !== undefined ? <IconBrowseOutlineRegular size={14} /> : producer.role === 'recall'
+         ? <span data-context-recall-icon><ReferenceIconRegular kind="session" /></span>
+@@ -79,7 +90,11 @@ export function ContextInjectionRow({ content, source, producer, form, t }: Cont
        open={open && single === undefined}
        expandable={single === undefined}
        expandOnRowClick
@@ -754,21 +861,23 @@ index c6300d33113..e67dac600c1 100644
    )
  }
 diff --git a/packages/client/ui-chat/src/client/chat/MessageItem.tsx b/packages/client/ui-chat/src/client/chat/MessageItem.tsx
-index f9551a86980..2df8168f9ec 100644
+index f9551a86980..50154fc3f85 100644
 --- a/packages/client/ui-chat/src/client/chat/MessageItem.tsx
 +++ b/packages/client/ui-chat/src/client/chat/MessageItem.tsx
-@@ -361,7 +361,9 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
+@@ -361,15 +361,20 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
  })
  
  /** Injected-context keyed Chat renderer. */
 -export const ContextMessageNodeView = memo(function ContextMessageNodeView({ node, t }: ChatNodeViewProps<'context'>) {
 +export const ContextMessageNodeView = memo(function ContextMessageNodeView({
-+  node, t, disclosureOpen, onDisclosureOpenChange,
++  node, t, disclosureOpen, onDisclosureOpenChange, leadingHandle,
 +}: ChatNodeViewProps<'context'>) {
    const data = node.data
    return (
      <ContextInjectionRow
-@@ -370,6 +372,8 @@ export const ContextMessageNodeView = memo(function ContextMessageNodeView({ nod
++      leadingHandle={leadingHandle}
+       content={data.content}
+       source={data.source}
        producer={data.producer}
        form={data.form}
        t={t}
@@ -777,6 +886,50 @@ index f9551a86980..2df8168f9ec 100644
      />
    )
  })
+diff --git a/packages/client/ui-chat/src/client/chat/ReasoningRow.module.css b/packages/client/ui-chat/src/client/chat/ReasoningRow.module.css
+index 0fe5aabfd5b..7072b01b119 100644
+--- a/packages/client/ui-chat/src/client/chat/ReasoningRow.module.css
++++ b/packages/client/ui-chat/src/client/chat/ReasoningRow.module.css
+@@ -3,7 +3,7 @@
+   flex-direction: column;
+ }
+ 
+-.root:not([data-expanded]) {
++.root:not([data-expanded]):not(:has([data-leading-handle-root])) {
+   contain: size layout;
+   height: calc(24px + var(--dsh-content-font-delta, 0px));
+ }
+diff --git a/packages/client/ui-chat/src/client/chat/ReasoningRow.tsx b/packages/client/ui-chat/src/client/chat/ReasoningRow.tsx
+index a91ef3a1981..2e7405353ad 100644
+--- a/packages/client/ui-chat/src/client/chat/ReasoningRow.tsx
++++ b/packages/client/ui-chat/src/client/chat/ReasoningRow.tsx
+@@ -1,6 +1,6 @@
+ /** Assistant reasoning disclosure, independent of Tool-call presentation. */
+ import { memo, useMemo } from 'react'
+-import { DisclosureRow, IconThinkOutlineRegular, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
++import { DisclosureRow, type LeadingHandleOptions, IconThinkOutlineRegular, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
+ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+ import type { ChatViewSlotProps, UseDisclosure, UsePresentation } from '../contract/slots.ts'
+ import { reasoningText } from '../reasoning-text.ts'
+@@ -47,8 +47,9 @@ function latestCompletedParagraphFirstLine(text: string): string {
+  * @returns the reasoning disclosure.
+  */
+ export const ReasoningRow = memo(function ReasoningRow({
+-  text: rawText, running, textInteractionSource = false, usePresentation, useDisclosure, renderSlot, t,
++  text: rawText, running, leadingHandle, textInteractionSource = false, usePresentation, useDisclosure, renderSlot, t,
+ }: {
++  leadingHandle?: LeadingHandleOptions | undefined
+   text: string
+   running: boolean
+   textInteractionSource?: boolean
+@@ -93,6 +94,7 @@ export const ReasoningRow = memo(function ReasoningRow({
+     >
+       {running && <span className={a11yCss.visuallyHidden}>{t('row.running')}</span>}
+       <DisclosureRow
++        leadingHandle={leadingHandle}
+         rowClassName={css.row}
+         leadingClassName={css.leading}
+         titleClassName={css.title}
 diff --git a/packages/client/ui-chat/src/client/chat/TurnTailNodeView.tsx b/packages/client/ui-chat/src/client/chat/TurnTailNodeView.tsx
 index c29b831ce81..b3b4938035e 100644
 --- a/packages/client/ui-chat/src/client/chat/TurnTailNodeView.tsx
@@ -867,25 +1020,42 @@ index c29b831ce81..b3b4938035e 100644
        />
      </div>
 diff --git a/packages/client/ui-chat/src/client/chat/TurnTriggerNodeView.tsx b/packages/client/ui-chat/src/client/chat/TurnTriggerNodeView.tsx
-index 70b4ded7bca..04418578d79 100644
+index 70b4ded7bca..6a522efd45d 100644
 --- a/packages/client/ui-chat/src/client/chat/TurnTriggerNodeView.tsx
 +++ b/packages/client/ui-chat/src/client/chat/TurnTriggerNodeView.tsx
-@@ -27,8 +27,12 @@ const TRIGGER_ICONS: Record<TurnTriggerIcon, ComponentType<IconProps>> = {
+@@ -1,7 +1,7 @@
+ /** Recorded Turn triggers and compact manual-continuation receipts. */
+ import { useId, useState, type ComponentType } from 'react'
+ import {
+-  IconAgentPresetOutlineRegular, IconClockOutlineRegular, IconBranchOutlineRegular,
++  LeadingHandle, IconAgentPresetOutlineRegular, IconClockOutlineRegular, IconBranchOutlineRegular,
+   IconChevronDownOutlineRegular, IconContextInjectionOutlineRegular, IconCordisPluginOutlineRegular,
+   IconGoalOutlineRegular, IconGlobeOutlineRegular, IconPaperPlaneOutlineRegular, IconQueueOutlineRegular,
+   IconUsersOutlineRegular, IconPlayOutlineRegular, type IconProps,
+@@ -27,23 +27,36 @@ const TRIGGER_ICONS: Record<TurnTriggerIcon, ComponentType<IconProps>> = {
  }
  
  /** Render recorded trigger attribution above the whole-Turn disclosure. */
 -export function TurnTriggerNodeView({ node, t }: Pick<ChatNodeViewProps<'turn-trigger'>, 'node' | 't'>) {
 -  const [open, setOpen] = useState(false)
 +export function TurnTriggerNodeView({
-+  node, t, disclosureOpen, onDisclosureOpenChange,
-+}: Pick<ChatNodeViewProps<'turn-trigger'>, 'node' | 't' | 'disclosureOpen' | 'onDisclosureOpenChange'>) {
++  node, t, disclosureOpen, onDisclosureOpenChange, leadingHandle,
++}: Pick<ChatNodeViewProps<'turn-trigger'>, 'node' | 't' | 'disclosureOpen' | 'onDisclosureOpenChange' | 'leadingHandle'>) {
 +  const [localOpen, setLocalOpen] = useState(false)
 +  const isControlled = disclosureOpen !== undefined
 +  const open = isControlled ? disclosureOpen : localOpen
    const bodyId = useId()
    const details = turnTriggerDetails(node.data)
    const TriggerIcon = TRIGGER_ICONS[details.icon]
-@@ -40,9 +44,14 @@ export function TurnTriggerNodeView({ node, t }: Pick<ChatNodeViewProps<'turn-tr
+   if (details.compact) return (
+-    <div className={css.continuation} data-generation-continuation>
+-      <span className={css.icon} aria-hidden><TriggerIcon size={14} /></span>
++    <div className={css.continuation} data-generation-continuation style={leadingHandle?.style}
++      data-leading-handle-root={leadingHandle !== undefined ? '' : undefined}>
++      {leadingHandle !== undefined ? <LeadingHandle icon={<TriggerIcon size={14} />} handle={leadingHandle} />
++        : <span className={css.icon} aria-hidden><TriggerIcon size={14} /></span>}
+       <span>{t(details.title)}</span>
+     </div>
    )
    const date = new Date(node.data.time)
    const time = formatMessageClock(node.data.time, t)
@@ -895,12 +1065,17 @@ index 70b4ded7bca..04418578d79 100644
 +    onDisclosureOpenChange?.(next)
 +  }
    return (
-     <section className={css.root} data-turn-trigger>
+-    <section className={css.root} data-turn-trigger>
 -      <button className={css.header} type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => { setOpen(!open) }}>
+-        <span className={css.icon} aria-hidden><TriggerIcon size={14} /></span>
++    <section className={css.root} data-turn-trigger style={leadingHandle?.style}
++      data-leading-handle-root={leadingHandle !== undefined ? '' : undefined}>
++      {leadingHandle !== undefined && <LeadingHandle icon={<TriggerIcon size={14} />} handle={leadingHandle} />}
 +      <button className={css.header} type="button" aria-expanded={open} aria-controls={bodyId} onClick={toggleOpen}>
-         <span className={css.icon} aria-hidden><TriggerIcon size={14} /></span>
++        {leadingHandle === undefined && <span className={css.icon} aria-hidden><TriggerIcon size={14} /></span>}
          <span className={css.title}>{t(details.title)}</span>
          <time className={css.time} dateTime={date.toISOString()}>{time}</time>
+         <IconChevronDownOutlineRegular size={12} className={open ? css.openChevron : css.chevron} />
 diff --git a/packages/client/ui-chat/src/client/chat/use-chat-scroll.ts b/packages/client/ui-chat/src/client/chat/use-chat-scroll.ts
 index 211b3cbd9b9..83b7b58a171 100644
 --- a/packages/client/ui-chat/src/client/chat/use-chat-scroll.ts
@@ -1226,7 +1401,7 @@ index 00000000000..f4c98cfdfd2
 +  }
 +}
 diff --git a/packages/client/ui-chat/src/client/contract/slots.ts b/packages/client/ui-chat/src/client/contract/slots.ts
-index bc97ba55533..a8d3b83d239 100644
+index bc97ba55533..886192678f8 100644
 --- a/packages/client/ui-chat/src/client/contract/slots.ts
 +++ b/packages/client/ui-chat/src/client/contract/slots.ts
 @@ -1,5 +1,5 @@
@@ -1245,6 +1420,15 @@ index bc97ba55533..a8d3b83d239 100644
    MessageImageLoader, MessageImageSource, MessageImagesOwnerProps, RenderEntry, TurnLocation, UserTextFacts, UserTextInput,
  } from '@deepseek-ai/dsh-client-ui-conversation/client'
  import type {
+@@ -17,7 +17,7 @@ import type {
+ } from '@deepseek-ai/dsh-client-ui-slots'
+ import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+ import type { ConnectionStateSource } from '@deepseek-ai/dsh-client-connection/client'
+-import type { FileDragActions, MarkdownDelegateFenceInfo, MarkdownFileMentions, MarkdownLabels, TextLink, TextLinks } from '@deepseek-ai/dsh-client-ui-primitives'
++import type { LeadingHandleOptions, FileDragActions, MarkdownDelegateFenceInfo, MarkdownFileMentions, MarkdownLabels, TextLink, TextLinks } from '@deepseek-ai/dsh-client-ui-primitives'
+ import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context-menu/client'
+ import type { ChatKey } from '../locale.ts'
+ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 @@ -33,6 +33,7 @@ import type {
  } from './snapshot.ts'
  import type { TurnProcessSpec } from './turn-process.ts'
@@ -1262,7 +1446,16 @@ index bc97ba55533..a8d3b83d239 100644
  }
  
  /** Slot-level Hook factories for keyed Chat renderers. */
-@@ -313,6 +316,20 @@ export interface ChatNodeOwnerProps {
+@@ -303,6 +306,8 @@ export interface UserBeforeOwnerProps {
+ 
+ /** Stable owner currency delivered to a keyed Chat renderer. */
+ export interface ChatNodeOwnerProps {
++  /** Optional native type-icon handle, forwarded to reasoning/context/tool/trigger rows. */
++  leadingHandle?: LeadingHandleOptions | undefined
+   /** Renderer-owned Node portion selected by the grouping Definition. */
+   groupPart?: string
+   cwd?: string | undefined
+@@ -313,6 +318,20 @@ export interface ChatNodeOwnerProps {
    loadImage: MessageImageLoader
    /** Turn-process state when this Node belongs to a projected Turn. */
    turnProcess?: TurnProcessOwnerProps | undefined
@@ -1283,7 +1476,7 @@ index bc97ba55533..a8d3b83d239 100644
  }
  
  /** One attachment in the original user-message display order. */
-@@ -389,6 +406,8 @@ export interface PerformanceUsageInjected {
+@@ -389,6 +408,8 @@ export interface PerformanceUsageInjected {
  
  /** Business callbacks injected into the Chat view. */
  export interface ChatViewInjected {
@@ -1292,7 +1485,7 @@ index bc97ba55533..a8d3b83d239 100644
    resolveTextLinks: TextLinks['resolve']
    openTextLink: (target: string, signal?: AbortSignal) => Promise<void>
    /** File preparation and failure callbacks owned by the file-drag plugin. */
-@@ -400,6 +419,8 @@ export interface ChatViewInjected {
+@@ -400,6 +421,8 @@ export interface ChatViewInjected {
    hooks: {
      /** Live plugin IDs; removed plugins dismiss their active surface. */
      interactionIds: ObservableSnapshot<readonly string[]>
@@ -1301,7 +1494,7 @@ index bc97ba55533..a8d3b83d239 100644
      /** Live presentation policy derived from the accepted work-details mode. */
      presentation: ObservableSnapshot<ChatPresentationPolicy>
    }
-@@ -445,6 +466,12 @@ export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
+@@ -445,6 +468,12 @@ export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
    readonly pendingInputs: readonly (PendingSubmission | InboxState['next-step'][number])[]
    readonly lastInputTurn: number | undefined
    readonly deferCollapse: boolean
@@ -1679,3 +1872,82 @@ index 9ce17b87e46..1fb4e315933 100644
      useInteractionIds: bindSnapshotSelector(createSnapshotStore<readonly string[]>([])),
      dispatchInteraction: () => null,
      usePresentation: bindSnapshotSelector(derivePresentationPolicy(transcriptView, collapseTiming, foldedReplies)),
+diff --git a/packages/client/ui-chat/tests/reasoning-row.client.spec.tsx b/packages/client/ui-chat/tests/reasoning-row.client.spec.tsx
+index 6494ce61c5a..cc1ce9522cf 100644
+--- a/packages/client/ui-chat/tests/reasoning-row.client.spec.tsx
++++ b/packages/client/ui-chat/tests/reasoning-row.client.spec.tsx
+@@ -20,6 +20,22 @@ afterEach(() => {
+ 
+ const t = makeTranslate(zh, commonZh)
+ 
++it('routes a native reasoning handle through AssistantMarkdown without replacing its type icon', () => {
++  const click = vi.fn<(event: import('react').MouseEvent<HTMLButtonElement>) => void>()
++  const view = render(<AssistantMarkdown renderSlot={renderSlot} useDisclosure={useDisclosure}
++    useGroupAction={useSearchableHidden} usePresentation={useDetailedPresentation} loadImage={unusedImageLoader}
++    t={t} blocks={[{ kind: 'reasoning', text: 'Thought\n\nDetails' }]} streaming={false}
++    leadingHandle={{ label: 'Reasoning handle', pinned: true, buttonProps: { onClick: click } }} />)
++  const handle = view.getByRole('button', { name: 'Reasoning handle' })
++  const icon = handle.querySelector('svg')?.outerHTML
++  fireEvent.click(handle, { shiftKey: true })
++  expect(click.mock.calls[0]?.[0].shiftKey).toBe(true)
++  expect(view.queryByText('Details')).toBeNull()
++  fireEvent.click(view.container.querySelector('[data-disclosure-row]')!)
++  expect(view.getByText('Details')).toBeTruthy()
++  expect(handle.querySelector('svg')?.outerHTML).toBe(icon)
++})
++
+ describe('AssistantMarkdown reasoning blocks', () => {
+   const props = {
+     renderSlot, useDisclosure, useGroupAction: useSearchableHidden,
+diff --git a/packages/client/ui-chat/tests/tool-updates.client.spec.tsx b/packages/client/ui-chat/tests/tool-updates.client.spec.tsx
+index 82e93013390..61cd783c781 100644
+--- a/packages/client/ui-chat/tests/tool-updates.client.spec.tsx
++++ b/packages/client/ui-chat/tests/tool-updates.client.spec.tsx
+@@ -33,6 +33,19 @@ describe.each([
+   })
+ })
+ 
++it('exposes an independent native context handle while retaining title disclosure', () => {
++  const view = render(<ContextInjectionRow content={[{ type: 'text', text: 'Context body' }]}
++    source={{ kind: 'custom' }} producer={{ role: 'inject', label: 'custom' }} form={null}
++    t={makeTranslate(en, commonEn)} leadingHandle={{ label: 'Context handle' }} />)
++  const handle = view.getByRole('button', { name: 'Context handle' })
++  const icon = handle.querySelector('svg')?.outerHTML
++  fireEvent.click(handle)
++  expect(view.queryByText('Context body')).toBeNull()
++  fireEvent.click(view.container.querySelector('[data-disclosure-row]')!)
++  expect(view.getByText('Context body')).toBeTruthy()
++  expect(handle.querySelector('svg')?.outerHTML).toBe(icon)
++})
++
+ it.each([
+   ['tool-addition', 'Tool added: last_tool'],
+   ['tool-removal', 'Tool removed: last_tool'],
+diff --git a/packages/client/ui-chat/tests/turn-trigger.client.spec.tsx b/packages/client/ui-chat/tests/turn-trigger.client.spec.tsx
+index e12ca7973e4..cb78944ed98 100644
+--- a/packages/client/ui-chat/tests/turn-trigger.client.spec.tsx
++++ b/packages/client/ui-chat/tests/turn-trigger.client.spec.tsx
+@@ -23,6 +23,23 @@ function trigger(source: unknown): ChatNode<'turn-trigger'> {
+   }
+ }
+ 
++it.each([false, true])('offers the native trigger handle when compact=%s', (compact) => {
++  const node = trigger(compact ? { kind: 'retry' } : { kind: 'schedule' })
++  if (compact) node.data.content = []
++  const view = render(<TurnTriggerNodeView node={node} t={makeTranslate(en)}
++    leadingHandle={{ label: 'Trigger handle', pinned: true }} />)
++  const button = view.getByRole('button', { name: 'Trigger handle' })
++  expect(button.querySelector('svg')).toBeTruthy()
++  expect(button.hasAttribute('data-pinned')).toBe(true)
++  expect(view.container.querySelector('button button')).toBeNull()
++  fireEvent.click(button)
++  if (!compact) {
++    expect(view.container.querySelector('[aria-expanded="true"]')).toBeNull()
++    fireEvent.click(view.getByRole('button', { name: /Automation task/ }))
++    expect(view.container.querySelector('[aria-expanded="true"]')).toBeTruthy()
++  }
++})
++
+ describe('Turn trigger notices', () => {
+   it.each([
+     [en, 'Requested to continue generation'],

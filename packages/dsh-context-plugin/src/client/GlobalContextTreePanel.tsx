@@ -1048,7 +1048,7 @@ export function GlobalContextTreePanel({
         })
         emitChanged(session.sessionId)
         await refresh()
-        showNotice('ok', node.pinned ? '已取消钉住保护' : '已钉住保护（📌）')
+        showNotice('ok', node.pinned ? '已取消钉住' : '已钉住')
       } catch (err) {
         showNotice('error', `更新钉住失败：${err instanceof Error ? err.message : String(err)}`)
       } finally {
@@ -1081,7 +1081,7 @@ export function GlobalContextTreePanel({
       e.stopPropagation()
       if (!session.capabilities.editable) return
       if (node.pinned) {
-        showNotice('warn', '该节点已钉住（📌），请先取消钉住再删除')
+        showNotice('warn', '该节点已钉住，请先取消钉住再删除')
         return
       }
       const key = `${session.sessionId}:${node.placementId}:delete`
@@ -1272,7 +1272,7 @@ export function GlobalContextTreePanel({
           </div>
 
           {node.pinned && (
-            <span className="dsh-gtree-node-pin" title="已钉住保护">
+            <span className="dsh-gtree-node-pin" title="已钉住">
               📌
             </span>
           )}
@@ -1297,7 +1297,7 @@ export function GlobalContextTreePanel({
                 type="button"
                 className={`dsh-gtree-act-btn ${node.pinned ? 'dsh-gtree-act-btn-pinned' : ''}`}
                 disabled={isBusy}
-                title={node.pinned ? '取消钉住保护' : '钉住保护'}
+                title={node.pinned ? '取消钉住' : '钉住'}
                 onClick={(e) => {
                   void handleTogglePin(session, node, e)
                 }}
@@ -1309,7 +1309,7 @@ export function GlobalContextTreePanel({
               type="button"
               className="dsh-gtree-act-btn"
               disabled={isBusy}
-              title="复制到 ContextOS 剪贴板（支持跨会话粘贴）"
+              title="复制节点"
               onClick={(e) => {
                 void handleCopyNode(session, node, e)
               }}
@@ -1583,9 +1583,9 @@ export function GlobalContextTreePanel({
             ) : (
               <div className="dsh-gtree-placeholder">
                 {isAcp
-                  ? '外部 ACP 只读会话（点击标题查看原生对话）'
+                  ? '外部 ACP 只读会话'
                   : !editable
-                    ? '历史只读会话（点击标题打开原生对话）'
+                    ? '历史只读会话'
                     : session.blank
                       ? '空白会话，发送首条消息后自动建立上下文树'
                       : '当前暂无上下文节点'}

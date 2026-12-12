@@ -1,3 +1,4 @@
+import { walkFoldPins } from './fold-content.ts'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
@@ -1187,7 +1188,16 @@ function materializeFoldEntry(
   const pinnedEntries: Array<{ role: string; title: string; text: string }> = []
   const collectedContentBlocks: unknown[] = []
 
-  for (const ps of entry.state.pinnedSources) {
+  for (const item of walkFoldPins(entry.state)) {
+    if (item.kind === 'fold') {
+      const node = graph.nodes[item.state.summaryNodeId]
+      if (node) pinnedEntries.push({
+        role: 'summary', title: node.title,
+        text: readBodyCached(node.id)?.text ?? node.inlineText ?? '',
+      })
+      continue
+    }
+    const ps = item.source
     const pinnedNode = graph.nodes[ps.nodeId]
     if (!pinnedNode) continue
     const leaves = flattenPinnedLeaves(graph, pinnedNode, readBodyCached, Boolean(pinnedNode.pinned))
@@ -1237,7 +1247,7 @@ function materializeFoldEntry(
       },
     ],
     foldId: entry.foldId,
-    pinnedSourceCount: entry.state.pinnedSources.length,
+    pinnedSourceCount: [...walkFoldPins(entry.state)].length,
     stale: entry.state.stale,
   }
 }

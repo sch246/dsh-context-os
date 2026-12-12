@@ -1,3 +1,4 @@
+import z from '@deepseek-ai/schemastery'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -8,6 +9,7 @@ import {
   type LlmStreamChunk,
 } from './http.ts'
 import { DshContextManager } from './manager.ts'
+import { normalizeDefaultPinRules, type DefaultPinRule } from './default-pin-rules.ts'
 import { createContextTools } from './tools.ts'
 
 export {
@@ -46,6 +48,7 @@ export {
   type WorkspaceSessionHint,
 } from './manager.ts'
 export { createContextTools } from './tools.ts'
+export type { DefaultPinRule } from './default-pin-rules.ts'
 export {
   collectLlmTextStream,
   registerContextHttpRoutes,
@@ -69,9 +72,33 @@ export interface PluginConfig {
   rootDir?: string
   /** Recent user/assistant turns retained by manual compaction. Default 2; non-negative integer. */
   compactKeepRecentTurns?: number
+  /** Rules for newly created message nodes. Defaults to system and user; [] disables default pins. */
+  defaultPinRules?: readonly DefaultPinRule[]
   /** If true, refuse activation when billion-context is detected in the same profile. Default true. */
   refuseWithBillionContext?: boolean
 }
+
+const pinKind = z.union([
+  z.const('system').description('系统'),
+  z.const('user').description('用户'),
+  z.const('context').description('上下文注入'),
+  z.const('reasoning').description('思考'),
+  z.const('assistant').description('助手'),
+  z.const('tool-pair').description('工具调用与结果'),
+]).required()
+
+interface ResolvedPluginConfig extends Omit<PluginConfig, 'defaultPinRules'> {
+  defaultPinRules: { get(): readonly DefaultPinRule[] | undefined }
+}
+
+/** Host settings expose default pin rules as a live, persisted plugin field. */
+export const Config: z<PluginConfig, ResolvedPluginConfig> = z.object({
+  rootDir: z.string().description('上下文工作区目录'),
+  compactKeepRecentTurns: z.number().min(0).step(1).default(2).description('手动压缩保留的最近轮数'),
+  defaultPinRules: z.transform(z.array(z.object({ kind: pinKind })), normalizeDefaultPinRules)
+    .default([{ kind: 'system' }, { kind: 'user' }]).description('新消息的默认钉住规则；空列表关闭默认钉住').volatile(),
+  refuseWithBillionContext: z.boolean().default(true).description('检测到 billion-context 时拒绝启用'),
+}) as z<PluginConfig, ResolvedPluginConfig>
 
 interface CordisLikeContext {
   provide(name: string, value: unknown): void
@@ -308,7 +335,7 @@ function detectBillionContextConflict(ctx: CordisLikeContext): boolean {
   return false
 }
 
-export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig = {}): void {
+export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig | ResolvedPluginConfig = {}): void {
   const refuseWithBili = rawConfig.refuseWithBillionContext ?? true
   if (detectBillionContextConflict(ctx)) {
     const msg =
@@ -325,6 +352,7 @@ export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig = {}): voi
   const manager = new DshContextManager(rootDir, hostInspector, ctx.logger)
   const runtimeBridge = buildRuntimeBridge(ctx, hostInspector)
   manager.setRuntimeBridge(runtimeBridge)
+  manager.setDefaultPinRules(rawConfig.defaultPinRules)
   manager.setCompactKeepRecentTurns(rawConfig.compactKeepRecentTurns ?? 2)
 
   ctx.provide('contextProvider', manager)

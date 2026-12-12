@@ -1,3 +1,4 @@
+export { normalizeFoldTargetId, orderedFoldPins, walkFoldPins, type RetainedFoldItem } from './fold-content.ts'
 export * from './types.ts'
 export {
   MAX_SAFE_SLOT_SEQ,

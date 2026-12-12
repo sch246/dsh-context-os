@@ -408,7 +408,7 @@ export function FoldPeekModal({
               onClick={() => void handleUnfoldClick()}
             >
               <IconUnarchiveOutlineRegular size={13} aria-hidden="true" />
-              {unfolding ? '正在解压…' : '恢复到当前上下文（解压）'}
+              {unfolding ? '正在解压…' : '解压'}
             </Button>
           </div>
         </div>

@@ -2694,6 +2694,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
       assert.deepEqual(truncLen.json['diagnostics'], {
         provider: 'deepseek',
         model: 'deepseek-reasoner',
+        reasoningEffort: 'high',
         finishReason: 'length',
         textChars: 0,
         reasoningChunks: 2,
@@ -2752,6 +2753,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
       assert.ok(logs.length >= 9)
       const allLogs = logs.join('\n')
       assert.match(allLogs, /route=deepseek\/deepseek-reasoner/)
+      assert.match(allLogs, /reasoningEffort=high/)
       assert.ok(!allLogs.includes('SECRET_USER_PROMPT_DO_NOT_LOG'))
       assert.ok(!allLogs.includes('SECRET_SUMMARY_BODY'))
       assert.ok(!allLogs.includes('PRIVATE_REASONING_NEVER_LOG'))

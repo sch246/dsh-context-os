@@ -10,6 +10,7 @@ import {
   type MouseEvent,
   type ReactElement,
 } from 'react'
+import { normalizeFoldTargetId } from '@dsh-context-os/context-store/fold-content'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ChatFlowContextOsProps, ChatFlowSlotProps } from './host-kit.tsx'
@@ -1542,18 +1543,18 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       setSelectedIdentity(null)
     }
     if (meta.strategy === 'branchAndDelete') {
-      showToast('已分叉并删除所选内容（原分支已保留）')
+      showToast('已分叉并删除所选内容')
       return
     }
     if (meta.toastKind === 'forceSingle') {
-      showToast('已删除受保护片段')
+      showToast('已删除钉住片段')
       return
     }
     if (meta.toastKind === 'batch') {
       const removed = res.removedCount ?? Math.max(0, meta.totalCount - meta.pinnedCount)
       const skipped = res.skippedPinnedCount ?? meta.pinnedCount
       if (skipped > 0) {
-        showToast(`已删除 ${removed} 项，跳过 ${skipped} 项已钉住保护片段`)
+        showToast(`已删除 ${removed} 项，跳过 ${skipped} 项已钉住片段`)
       } else {
         showToast(`已删除 ${removed} 项`)
       }
@@ -1772,7 +1773,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         },
         { expectedRevision: target.baseRevision },
       )
-      if (res) showToast('已从组中删除受保护片段')
+      if (res) showToast('已从组中删除钉住片段')
     }
   }, [pendingForceDelete, executeTopLevelDelete, applyOp, showToast])
 
@@ -1870,7 +1871,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         return
       }
       if (placementPinnedCount >= placementIds.length) {
-        showToast(`所选 ${placementIds.length} 项均已钉住保护 📌，已全部跳过`)
+        showToast(`所选 ${placementIds.length} 项均已钉住，已全部跳过`)
         return
       }
       void executeTopLevelDelete({
@@ -1885,7 +1886,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
 
     if (pinnedNodesCount >= totalCount) {
-      showToast(`所选 ${totalCount} 项均已钉住保护 📌，已全部跳过`)
+      showToast(`所选 ${totalCount} 项均已钉住，已全部跳过`)
       return
     }
 
@@ -1904,7 +1905,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       const removed = res.removedCount ?? (totalCount - pinnedNodesCount)
       const skipped = res.skippedPinnedCount ?? pinnedNodesCount
       if (skipped > 0) {
-        showToast(`已从组内删除 ${removed} 项，跳过 ${skipped} 项已钉住保护片段`)
+        showToast(`已从组内删除 ${removed} 项，跳过 ${skipped} 项已钉住片段`)
       } else {
         showToast(`已从组内删除 ${removed} 项`)
       }
@@ -2280,9 +2281,9 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     const { node } = pendingForceDelete
     const pinnedTotal = countPinnedRecursiveView(node)
     if (node.kind === 'container') {
-      return `分组「${node.title || '分组'}」包含 ${pinnedTotal} 项已钉住保护 📌 的内容。确定要强制删除整个分组吗？`
+      return `分组「${node.title || '分组'}」包含 ${pinnedTotal} 项已钉住的内容。确定要强制删除整个分组吗？`
     }
-    return `片段「${node.title || node.kind}」已钉住保护 📌。确定要强制删除吗？`
+    return `片段「${node.title || node.kind}」已钉住。确定要强制删除吗？`
   }, [pendingForceDelete])
 
   const rootSelection = useMemo(
@@ -2375,7 +2376,9 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           }
         }
       }
-      if (node.fold && node.fold.pinnedChildren.length > 0) {
+      if (node.fold && node.pinned) {
+        pinnedNodes.push(node)
+      } else if (node.fold && node.fold.pinnedChildren.length > 0) {
         for (const pc of node.fold.pinnedChildren) pinnedNodes.push(pc)
       } else if (hasPinnedRecursiveView(node)) {
         pinnedNodes.push(node)
@@ -2601,7 +2604,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
             ? { foldIds: summarizeTarget.foldIds }
             : {}),
           ...(summarizeTarget.targetIds && summarizeTarget.targetIds.length > 0
-            ? { targetIds: summarizeTarget.targetIds }
+            ? { targetIds: summarizeTarget.targetIds.map(normalizeFoldTargetId) }
             : {}),
           summaryTitle,
           summaryText,
@@ -2612,7 +2615,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       setState(res.state)
       setSummarizeTarget(null)
       setSelectedIdentity(null)
-      showToast('已折叠为摘要')
+      showToast('已压缩')
     } finally {
       setBusy(false)
     }
@@ -2654,7 +2657,11 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         </div>
       )}
 
-      {toast && <div className={css.toast} data-text-interaction-exclude="">{toast}</div>}
+      {toast && (
+        <div className={css.toastAnchor} data-text-interaction-exclude="">
+          <div className={css.toast} role="status">{toast}</div>
+        </div>
+      )}
 
       {/* Independent stage-level overlay sticky handle for top-level multi-select ranges */}
       {rootSelection && summarizeTarget === null && (
@@ -2883,15 +2890,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               onDeleteGroupChild={handleDeleteGroupChild}
               onUnfoldSummary={(pid) => void applyOp({ type: 'range.unfold', summaryPlacementId: pid })}
               onUnfoldFold={(fid) => void handleUnfoldFold(fid)}
-              onSummarizeFold={(fid, pinnedCount) =>
-                setSummarizeTarget({
-                  placementIds: [],
-                  foldIds: [fid],
-                  targetIds: [`fold:${fid}`],
-                  pinnedCount,
-                  baseRevision: state.revision,
-                })
-              }
               onShowToast={showToast}
               onHoverBlockPreview={handleHoverBlockPreview}
               onTempGroupPreviewChange={setTempGroupPreview}
@@ -2954,7 +2952,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           }}
           closeLabel={t('close')}
           title="跨分支点删除确认"
-          description="你正在尝试跨分支点删除内容，这将影响可见范围外的其它分支。"
+          description="你正在尝试跨分支点删除内容，这将影响可见范围外的其他分支。"
           footer={(
             <>
               <Button
@@ -2986,7 +2984,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
             将涉及 {pendingCrossBranchDelete.plan.branchPointPlacementIds.length} 个分支点、
             {pendingCrossBranchDelete.plan.affectedExternalBranches} 条可见范围外的其他分支
             {pendingCrossBranchDelete.plan.affectedFoldIds.length > 0
-              ? `；同时会使 ${pendingCrossBranchDelete.plan.affectedFoldIds.length} 个压缩块标记为来源有变，不会删除其摘要。`
+              ? `；同时会使 ${pendingCrossBranchDelete.plan.affectedFoldIds.length} 个压缩块标记为来源有变。`
               : '。'}
           </p>
         </Modal>
@@ -2997,7 +2995,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           open
           onClose={() => setPendingForceDelete(null)}
           closeLabel={t('close')}
-          title="删除已钉住保护的内容"
+          title="删除已钉住的内容"
           description={forceDeleteDescription}
           footer={(
             <>

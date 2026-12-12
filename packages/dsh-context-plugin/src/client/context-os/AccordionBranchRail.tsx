@@ -362,6 +362,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       nativeRailItems,
       expandedFoldIds: highlightState.expandedFoldIds,
       expandedPinnedPlacementIds: highlightState.expandedPinnedPlacementIds,
+      expandedPinnedGroupFoldIds: highlightState.expandedPinnedGroupFoldIds,
     }),
     [
       reconciledItems,
@@ -369,6 +370,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       nativeRailItems,
       highlightState.expandedFoldIds,
       highlightState.expandedPinnedPlacementIds,
+      highlightState.expandedPinnedGroupFoldIds,
     ],
   )
 
@@ -501,6 +503,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     branchSwitch?.phase,
     highlightState.expandedFoldIds,
     highlightState.expandedPinnedPlacementIds,
+    highlightState.expandedPinnedGroupFoldIds,
   ])
 
   // Target expanded segment range [startSeg, endSeg]:

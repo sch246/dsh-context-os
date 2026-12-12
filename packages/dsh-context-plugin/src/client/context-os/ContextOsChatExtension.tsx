@@ -293,6 +293,16 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children }: Chat
       return { ...prev, expandedPinnedPlacementIds: next }
     })
   }, [])
+  const setFoldPinnedGroupExpanded = useCallback((foldId: string, expanded: boolean) => {
+    setHighlightState((prev) => {
+      const has = prev.expandedPinnedGroupFoldIds.has(foldId)
+      if (has === expanded) return prev
+      const next = new Set(prev.expandedPinnedGroupFoldIds)
+      if (expanded) next.add(foldId)
+      else next.delete(foldId)
+      return { ...prev, expandedPinnedGroupFoldIds: next }
+    })
+  }, [])
 
   const state = contextState.state?.sessionId === input.sessionId ? contextState.state : null
   const stateRef = useRef<WorkspaceViewState | null>(state)
@@ -519,6 +529,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children }: Chat
     setActionPreview,
     setFoldExpanded,
     setPinnedItemExpanded,
+    setFoldPinnedGroupExpanded,
     flipRegistry: flipRegistryRef.current,
   }), [
     highlightState,
@@ -534,6 +545,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children }: Chat
     setActionPreview,
     setFoldExpanded,
     setPinnedItemExpanded,
+    setFoldPinnedGroupExpanded,
   ])
 
   const bootingContextMode =

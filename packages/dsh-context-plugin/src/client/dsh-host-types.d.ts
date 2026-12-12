@@ -11,7 +11,16 @@ declare module '@deepseek-ai/dsh-client-store' {
   export function createSnapshotStore<T>(init: T, opts?: { flush?: 'raf' | 'sync'; persist?: { name: string } }): SnapshotStore<T>
 }
 declare module '@deepseek-ai/dsh-client-ui-primitives' {
-  import type { ButtonHTMLAttributes, ComponentType, ForwardRefExoticComponent, KeyboardEventHandler, ReactElement, ReactNode, RefAttributes, SVGProps } from 'react'
+  import type { ButtonHTMLAttributes, ComponentType, CSSProperties, ForwardRefExoticComponent, KeyboardEventHandler, ReactElement, ReactNode, Ref, RefAttributes, SVGProps } from 'react'
+  export interface LeadingHandleOptions {
+    readonly label: string
+    readonly pinned?: boolean | undefined
+    readonly buttonRef?: Ref<HTMLButtonElement> | undefined
+    readonly style?: (CSSProperties & { [key: `--dsh-leading-handle-${string}`]: string | number | undefined }) | undefined
+    readonly buttonProps?: Pick<ButtonHTMLAttributes<HTMLButtonElement>,
+      'onClick' | 'onContextMenu' | 'onMouseEnter' | 'onMouseLeave' | 'onPointerDown' | 'onPointerUp'
+      | 'onFocus' | 'onBlur' | 'onKeyDown' | 'draggable' | 'onDragStart' | 'onDragEnd' | 'title'> | undefined
+  }
   export type MarkdownLabels = import('./context-os/host-kit.tsx').MarkdownLabels
   export interface IconProps extends SVGProps<SVGSVGElement> { readonly size?: number | string }
   export const IconApiOutlineRegular: ComponentType<IconProps>
@@ -21,6 +30,7 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
   export const IconChevronUpOutlineRegular: ComponentType<IconProps>
   export const IconChevronRightOutlineRegular: ComponentType<IconProps>
   export const IconCompactOutlineRegular: ComponentType<IconProps>
+  export const IconDataOutlineRegular: ComponentType<IconProps>
   export const IconContextInjectionOutlineRegular: ComponentType<IconProps>
   export const IconCopyOutlineRegular: ComponentType<IconProps>
   export const IconDeliverDocRegular: ComponentType<IconProps>
@@ -61,6 +71,18 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
     readonly children?: ReactNode
   }
   export const Button: ForwardRefExoticComponent<ButtonProps & RefAttributes<HTMLButtonElement>>
+  export interface MenuProps {
+    readonly open: boolean
+    readonly anchor: ReactNode
+    readonly items?: readonly { id: string; label: ReactNode; disabled?: boolean }[]
+    readonly selectedId?: string
+    readonly onSelect?: (id: string) => void
+    readonly onClose: () => void
+    readonly portal?: boolean
+    readonly compact?: boolean
+    readonly autoFocus?: boolean
+  }
+  export const Menu: ComponentType<MenuProps>
   export interface ModalBaseProps {
     readonly open: boolean
     readonly onClose: () => void

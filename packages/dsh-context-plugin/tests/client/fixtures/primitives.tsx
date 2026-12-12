@@ -15,6 +15,7 @@ export function IconChevronDownOutlineRegular(_props: Record<string, unknown>) {
 export function IconChevronRightOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconChevronUpOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconCompactOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
+export function IconDataOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconContextInjectionOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconCopyOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconDeliverDocRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }

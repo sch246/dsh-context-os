@@ -110,6 +110,12 @@ export interface ContextHighlightState {
   readonly expandedFoldIds: ReadonlySet<string>
   /** Pinned placement IDs expanded to Level 2 (full body visible; user messages appear as black bars on rail). */
   readonly expandedPinnedPlacementIds: ReadonlySet<string>
+  /**
+   * Fold IDs whose pinned group is expanded to Level 2 (all pinned items laid out in topological order).
+   * An expanded fold NOT in this set shows its pinned items as one summary row, so the rail treats its
+   * crossed branches like Level 0 (stacked, no pinned bars).
+   */
+  readonly expandedPinnedGroupFoldIds: ReadonlySet<string>
 }
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>()
@@ -122,6 +128,7 @@ export const EMPTY_HIGHLIGHT_STATE: ContextHighlightState = {
   actionPreview: null,
   expandedFoldIds: EMPTY_STRING_SET,
   expandedPinnedPlacementIds: EMPTY_STRING_SET,
+  expandedPinnedGroupFoldIds: EMPTY_STRING_SET,
 }
 
 export interface BlockHighlightResolution {
@@ -460,6 +467,7 @@ export interface ContextHighlightController {
   readonly setActionPreview: (next: ActionPreviewHighlight | null) => void
   readonly setFoldExpanded: (foldId: string, expanded: boolean) => void
   readonly setPinnedItemExpanded: (placementId: string, expanded: boolean) => void
+  readonly setFoldPinnedGroupExpanded: (foldId: string, expanded: boolean) => void
   readonly flipRegistry: ForkFlipRegistry
 }
 
@@ -484,6 +492,7 @@ const DEFAULT_CONTROLLER: ContextHighlightController = {
   setActionPreview: () => {},
   setFoldExpanded: () => {},
   setPinnedItemExpanded: () => {},
+  setFoldPinnedGroupExpanded: () => {},
   flipRegistry: NOOP_FLIP_REGISTRY,
 }
 

@@ -2,7 +2,7 @@
 import { render } from './fixtures/render.tsx'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, renderHook, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { makeTranslate } from './fixtures/locale.ts'
 import { zh as commonZh } from './fixtures/common-zh.ts'
 import type { ChatNode } from '../../src/client/context-os/host-kit.tsx'
@@ -12,7 +12,6 @@ import { TurnTailNodeView } from './fixtures/host.tsx'
 import { clearAvailableToolsCache } from '../../src/client/context-os/api.ts'
 import { ContextFlow } from '../../src/client/context-os/ContextFlow.tsx'
 import { extractVisibleScrollOrder, reconcileContextFlowItems, type ReconciledFlowItem } from '../../src/client/context-os/reconcile-step.ts'
-import { SummarizeDialog } from '../../src/client/context-os/SummarizeDialog.tsx'
 import type {
   ChainNodeView,
   FoldBlockView,
@@ -310,9 +309,9 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
         expect(screen.getByRole('dialog')).toBeTruthy()
       })
       expect(screen.getByText('跨分支点删除确认')).toBeTruthy()
-      expect(screen.getByText('你正在尝试跨分支点删除内容，这将影响可见范围外的其它分支。')).toBeTruthy()
+      expect(screen.getByText('你正在尝试跨分支点删除内容，这将影响可见范围外的其他分支。')).toBeTruthy()
       expect(screen.getByText(/1 个分支点、2 条可见范围外的其他分支/)).toBeTruthy()
-      expect(screen.getByText(/同时会使 1 个压缩块标记为来源有变，不会删除其摘要/)).toBeTruthy()
+      expect(screen.getByText(/同时会使 1 个压缩块标记为来源有变/)).toBeTruthy()
 
       fireEvent.click(screen.getByRole('button', { name: '取消' }))
       await waitFor(() => {
@@ -711,7 +710,7 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
       expect(missingCard.textContent).toContain('该原文已在其他分支被删除')
 
       // Unfold from modal footer triggers range.unfold
-      fireEvent.click(screen.getByRole('button', { name: /恢复到当前上下文（解压）/ }))
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '解压' }))
       await waitFor(() => {
         const unfoldCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('context-os.op'))
         expect(unfoldCall).toBeTruthy()
@@ -723,157 +722,47 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
     })
   })
 
-  describe('3. SummarizeDialog with all-pinned selection & nested fold targets', () => {
-    it('allows generating and confirming fold when all selected items are pinned, without segmentSummaries', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(
-        jsonResponse({
-          ok: true,
-          suggestedTitle: '全钉住区间脉络',
-          summaryText: '整体架构要点总结',
-          pinnedCount: 2,
-          skippedPinnedCount: 0,
-          targetCount: 2,
-        }),
-      )
-      vi.stubGlobal('fetch', fetchMock)
-
-      const onConfirmFold = vi.fn().mockResolvedValue(undefined)
-      render(
-        <SummarizeDialog
-          sessionId="sess-p4"
-          placementIds={['pl-1', 'pl-2']}
-          pinnedCount={2}
-          onCancel={vi.fn()}
-          onConfirmFold={onConfirmFold}
-        />,
-      )
-
-      expect(
-        screen.getByText(
-          '选区内包含 2 个已钉住项：它们将完整保留在压缩块开头的钉住属性中，不会被丢弃，摘要仅负责提炼整体脉络。',
-        ),
-      ).toBeTruthy()
-
-      const genBtn = screen.getByRole('button', { name: /AI 上下文摘要/ }) as HTMLButtonElement
-      expect(genBtn.disabled).toBe(false)
-      fireEvent.click(genBtn)
-
-      await waitFor(() => {
-        const summaryTextarea = screen.getByPlaceholderText(/直接编写摘要/) as HTMLTextAreaElement
-        expect(summaryTextarea.value).toBe('整体架构要点总结')
-      })
-
-      const confirmBtn = screen.getByRole('button', { name: '确认折叠' }) as HTMLButtonElement
-      expect(confirmBtn.disabled).toBe(false)
-      fireEvent.click(confirmBtn)
-
-      await waitFor(() => {
-        expect(onConfirmFold).toHaveBeenCalledWith('全钉住区间脉络', '整体架构要点总结')
-      })
-    })
-
-    it('passes targetIds and foldIds when summarizing a selection that includes existing fold blocks', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(
-        jsonResponse({
-          ok: true,
-          suggestedTitle: '二次嵌套摘要',
-          summaryText: '合并了旧压缩块与新消息',
-          targetCount: 2,
-        }),
-      )
-      vi.stubGlobal('fetch', fetchMock)
-
-      render(
-        <SummarizeDialog
-          sessionId="sess-p4"
-          placementIds={['pl-3']}
-          foldIds={['fold-1']}
-          targetIds={['fold:fold-1', 'pl-3']}
-          pinnedCount={1}
-          onCancel={vi.fn()}
-          onConfirmFold={vi.fn().mockResolvedValue(undefined)}
-        />,
-      )
-
-      expect(screen.getByText(/选区包含 1 个已有压缩块：将执行嵌套压缩/)).toBeTruthy()
-      fireEvent.click(screen.getByRole('button', { name: /AI 上下文摘要/ }))
-
-      await waitFor(() => {
-        expect(fetchMock).toHaveBeenCalledTimes(1)
-      })
-      const reqBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))
-      expect(reqBody).toEqual({
-        sessionId: 'sess-p4',
-        placementIds: ['pl-3'],
-        targetIds: ['fold:fold-1', 'pl-3'],
-        foldIds: ['fold-1'],
-      })
-    })
-
-    it('supports selecting a fold block together with normal blocks and submits nested range.fold with targetIds and foldIds', async () => {
-      const foldNode = makeChainNode({
-        placementId: undefined,
-        foldId: 'fold-inner',
-        fold: makeFoldBlockView({ foldId: 'fold-inner', pinnedChildren: [] }),
-        nodeId: 'n-sum-inner',
-        kind: 'summary',
-        title: '内层压缩块',
-        body: { text: '内层摘要' },
-      })
-      const userNode = makeChainNode({
-        placementId: 'pl-after',
-        nodeId: 'n-after',
-        kind: 'user',
-        title: '后续问题',
-        body: { text: '继续追问' },
-      })
-
-      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input)
-        if (url.includes('context-os.op')) {
-          return jsonResponse({ ok: true, foldId: 'fold-outer', state: makeWorkspaceState([], 6) })
-        }
-        return jsonResponse({}, 404)
-      })
-      vi.stubGlobal('fetch', fetchMock)
-
-      const { container } = renderFlow([foldNode, userNode], vi.fn(), 5)
-      const foldEl = container.querySelector('[data-fold-id="fold-inner"]') as HTMLElement
-      const userEl = container.querySelector('[data-placement-id="pl-after"]') as HTMLElement
-      expect(foldEl).toBeTruthy()
-      expect(userEl).toBeTruthy()
-
-      // Shift-select across fold block and subsequent placement
-      fireEvent.click(foldEl)
-      fireEvent.click(userEl, { shiftKey: true })
-
-      // Open selection sticky rail menu and click ✦ 总结
-      const railBtn = container.querySelector('[data-temp-selection-rail="true"] button') as HTMLButtonElement
-      expect(railBtn).toBeTruthy()
-      fireEvent.click(railBtn)
-      fireEvent.click(await screen.findByRole('menuitem', { name: /总结/ }))
-
-      expect(screen.getByText(/选区包含 1 个已有压缩块：将执行嵌套压缩/)).toBeTruthy()
-      fireEvent.change(screen.getByPlaceholderText(/直接编写摘要/), { target: { value: '外层合并摘要' } })
-      fireEvent.click(screen.getByRole('button', { name: '确认折叠' }))
-
-      await waitFor(() => {
-        const foldOpCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('context-os.op'))
-        expect(foldOpCall).toBeTruthy()
-        expect(JSON.parse(String(foldOpCall?.[1]?.body)).op).toEqual({
-          type: 'range.fold',
-          placementIds: ['pl-after'],
-          foldIds: ['fold-inner'],
-          targetIds: ['fold:fold-inner', 'pl-after'],
-          summaryTitle: '上下文摘要',
-          summaryText: '外层合并摘要',
-          respectPinned: true,
-        })
-      })
-    })
-  })
 })
 
+
+describe('P5R4 natural fold recursion', () => {
+  it('offers pin only and preserves the pinned fold in a larger compression draft', async () => {
+    const fold = makeChainNode({ placementId: undefined, nodeId: 'n-inner', kind: 'summary', title: '内层摘要', pinned: true,
+      foldId: 'inner', fold: makeFoldBlockView({ foldId: 'inner', summaryNodeId: 'n-inner', crossedBranches: [] }), body: { text: 'INNER_SUMMARY' } })
+    const tail = makeChainNode({ placementId: 'tail', nodeId: 'n-tail', kind: 'assistant', title: '尾部消息' })
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), body: JSON.parse(String(init?.body ?? '{}')) })
+      if (String(input).includes('summarize-model')) return jsonResponse({ ok: true, provider: 'p', model: 'm' })
+      return jsonResponse({ ok: true, suggestedTitle: '外层摘要', summaryText: 'OUTER_SUMMARY', targetCount: 2, state: makeWorkspaceState([fold, tail]) })
+    }))
+    const { container } = renderFlow([fold, tail])
+    const block = container.querySelector('[data-context-node="n-inner"]') as HTMLElement
+    const handle = block.querySelector('[aria-label*="上下文把手"]') as HTMLButtonElement
+    fireEvent.contextMenu(handle)
+    expect(screen.getByRole('menuitem', { name: /取消钉住/ })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: /解压|二次压缩/ })).toBeNull()
+    expect(block.querySelector('button[aria-label="解压"]')).toBeTruthy()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    fireEvent.click(block)
+    fireEvent.click(container.querySelector('[data-context-node="n-tail"]')!, { shiftKey: true })
+    fireEvent.click(container.querySelector('[data-temp-selection-rail="true"] button')!)
+    fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
+    const draft = container.querySelector('[data-inline-compress-editor="true"]') as HTMLElement
+    expect(draft).toBeTruthy()
+    expect(draft.textContent).toContain('内层摘要')
+    expect(draft.textContent).toContain('核心架构约束')
+    fireEvent.click(screen.getByRole('button', { name: /AI 生成摘要/ }))
+    await waitFor(() => expect(requests.some((request) => request.url.includes('context-os.summarize') && !request.url.includes('summarize-model'))).toBe(true))
+    const summary = requests.find((request) => request.url.includes('context-os.summarize') && !request.url.includes('summarize-model'))!
+    expect(summary.body.targetIds).toEqual(['inner', 'tail'])
+    await waitFor(() => expect(screen.getByDisplayValue('OUTER_SUMMARY')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: '确认压缩' }))
+    await waitFor(() => expect(requests.some((request) => request.url.includes('context-os.op'))).toBe(true))
+    const op = requests.find((request) => request.url.includes('context-os.op'))!.body.op as { targetIds: string[] }
+    expect(op.targetIds).toEqual(['inner', 'tail'])
+  })
+})
 
 describe('P4-1 streaming handoff without blank frames', () => {
   function streamingSnapshot(open: boolean): ChatSnapshot {

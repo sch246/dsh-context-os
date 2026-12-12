@@ -1,0 +1,804 @@
+diff --git a/packages/client/ui-primitives/README.md b/packages/client/ui-primitives/README.md
+index 5c817b94b21..92660ac1e64 100644
+--- a/packages/client/ui-primitives/README.md
++++ b/packages/client/ui-primitives/README.md
+@@ -9,6 +9,8 @@ English | [中文](README.zh.md)
+ 
+ ## Summary
+ 
++`DisclosureRow.leadingHandle` opts into an always-visible native type-icon handle. `LeadingHandleOptions` supplies a localized `label`, `pinned`, `buttonRef`, standard gesture `buttonProps`, and rail CSS variables through `style`. The icon remains visible while expanded; handle clicks never implicitly toggle disclosure. The full-height rail emits `data-leading-handle-rail`; its sticky 22px button emits `data-leading-handle` and `data-pinned` when pinned. Variables under `--dsh-leading-handle-` are `left` (−28px), `rail-width` (28px), `size` (22px), `icon-size` (14px), `sticky-top` (0px), `z-index` (4), and `pinned-color` (success token). Below 440px, `narrow-left` defaults to 0px and `narrow-inset` to 28px. An owner that already reserves a rail overrides both narrow variables. Standalone `LeadingHandle` parents carry `data-leading-handle-root` to establish positioning across the entire body. Omission preserves native icons, hover chevrons, and disclosure gestures.
++
+ Use `dsh-client-ui-primitives` to build web-client controls and render agent output with shared React UI. It includes standard controls, icons, anchored overlays, and renderers for Markdown with TeX, terminal output, file reads, diffs, search, web retrieval, and JSON. The renderers handle untrusted model output by dropping raw HTML, restricting links, and parsing ANSI escape sequences. The components import no Cordis runtime; callers supply localized labels, and theme-facing colors use `--dsw-*` design tokens.
+ 
+ ## Table of Contents
+diff --git a/packages/client/ui-primitives/README.zh.md b/packages/client/ui-primitives/README.zh.md
+index f3e1c1719a7..3e9bf0cec30 100644
+--- a/packages/client/ui-primitives/README.zh.md
++++ b/packages/client/ui-primitives/README.zh.md
+@@ -9,6 +9,8 @@ kind: "package-library"
+ 
+ ## 概述
+ 
++`DisclosureRow.leadingHandle` 可将原有类型图标变成始终可见的把手。`LeadingHandleOptions` 提供本地化 `label`、`pinned`、`buttonRef`、标准事件 `buttonProps`，以及 `style` 中的外轨 CSS 变量。展开后仍显示类型图标；把手点击不会自动触发 disclosure。全高外轨输出 `data-leading-handle-rail`，其中 22px sticky 按钮输出 `data-leading-handle`，钉住时增加 `data-pinned`。`--dsh-leading-handle-` 前缀变量包括 `left`（−28px）、`rail-width`（28px）、`size`（22px）、`icon-size`（14px）、`sticky-top`（0px）、`z-index`（4）和 `pinned-color`（success token）。440px 以下，`narrow-left` 默认 0px，`narrow-inset` 默认 28px；已预留外轨的属主需覆盖这两个窄屏变量。单独使用 `LeadingHandle` 时，父容器标记 `data-leading-handle-root`，让定位覆盖整个正文。省略配置时保留原图标、悬停箭头和 disclosure 交互。
++
+ 使用 `dsh-client-ui-primitives`，通过共享 React UI 构建 Web 客户端控件并渲染 agent 输出。它提供标准控件、图标、锚定浮层，以及用于带 TeX 公式的 Markdown、终端输出、文件读取、差异、搜索、网页检索和 JSON 的渲染器。这些渲染器会丢弃原始 HTML、限制链接并解析 ANSI 转义序列，以处理不受信任的模型输出。组件不 import Cordis 运行时；调用方提供本地化 label，主题相关颜色使用 `--dsw-*` 设计 token。
+ 
+ ## 目录
+diff --git a/packages/client/ui-primitives/src/DisclosureRow.tsx b/packages/client/ui-primitives/src/DisclosureRow.tsx
+index 024c8777f77..fa2241be149 100644
+--- a/packages/client/ui-primitives/src/DisclosureRow.tsx
++++ b/packages/client/ui-primitives/src/DisclosureRow.tsx
+@@ -2,10 +2,13 @@ import { memo, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react
+ import clsx from 'clsx'
+ import { IconChevronDownOutlineRegular, IconChevronUpOutlineRegular } from './icons/index.tsx'
+ import { TextShimmer } from './TextShimmer.tsx'
++import { LeadingHandle, type LeadingHandleOptions } from './LeadingHandle.tsx'
+ import css from './DisclosureRow.module.css'
+ 
+ /** Shared 24px process row: tertiary text and icons, secondary on hover. */
+ export interface DisclosureRowProps {
++  /** Opt-in external type-icon handle; omission preserves native disclosure chrome. */
++  leadingHandle?: LeadingHandleOptions | undefined
+   icon: ReactNode
+   title: string
+   open: boolean
+@@ -42,6 +45,7 @@ export interface DisclosureRowProps {
+  */
+ export const DisclosureRow = memo(function DisclosureRow({
+   icon,
++  leadingHandle,
+   title,
+   open,
+   expandable,
+@@ -84,7 +88,9 @@ export const DisclosureRow = memo(function DisclosureRow({
+     : collapsedLeading
+ 
+   return (
+-    <div className={clsx(css.root, className)} data-open={open || undefined}>
++    <div className={clsx(css.root, className)} data-open={open || undefined} style={leadingHandle?.style}
++      data-leading-handle-root={leadingHandle !== undefined ? '' : undefined}>
++      {leadingHandle !== undefined && <LeadingHandle icon={icon} handle={leadingHandle} />}
+       <div className={css.header} data-disclosure-header data-has-accessory={!!headerAccessory || undefined}>
+         <div
+           className={clsx(css.row, rowClassName)}
+@@ -96,7 +102,7 @@ export const DisclosureRow = memo(function DisclosureRow({
+           onClick={rowExpands ? onToggle : undefined}
+           onKeyDown={rowExpands ? toggleFromKeyboard : undefined}
+         >
+-          {expandable && !rowExpands ? (
++          {leadingHandle !== undefined ? null : expandable && !rowExpands ? (
+             <button
+               type="button"
+               className={clsx(css.leading, leadingClassName)}
+diff --git a/packages/client/ui-primitives/src/LeadingHandle.module.css b/packages/client/ui-primitives/src/LeadingHandle.module.css
+new file mode 100644
+index 00000000000..697f539cf6c
+--- /dev/null
++++ b/packages/client/ui-primitives/src/LeadingHandle.module.css
+@@ -0,0 +1,78 @@
++/* The owning row establishes the containing block across header and body. */
++:global([data-leading-handle-root]) {
++  position: relative;
++}
++
++.rail {
++  position: absolute;
++  inset-block: 0;
++  left: var(--dsh-leading-handle-left, -28px);
++  width: var(--dsh-leading-handle-rail-width, 28px);
++  box-sizing: border-box;
++  pointer-events: none;
++  z-index: var(--dsh-leading-handle-z-index, 4);
++}
++
++.sticky {
++  position: sticky;
++  top: var(--dsh-leading-handle-sticky-top, 0px);
++  display: flex;
++  align-items: center;
++  width: 100%;
++  padding-top: 1px;
++  padding-right: 6px;
++  box-sizing: border-box;
++  pointer-events: auto;
++}
++
++.button {
++  display: inline-flex;
++  flex: none;
++  align-items: center;
++  justify-content: center;
++  width: var(--dsh-leading-handle-size, 22px);
++  height: var(--dsh-leading-handle-size, 22px);
++  padding: 0;
++  border: 0.5px solid transparent;
++  border-radius: var(--dsw-radius-sm);
++  background: transparent;
++  color: var(--dsw-alias-label-tertiary);
++  cursor: grab;
++  user-select: none;
++  opacity: 1;
++}
++
++.button > span {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++}
++
++.button svg {
++  width: var(--dsh-leading-handle-icon-size, 14px);
++  height: var(--dsh-leading-handle-icon-size, 14px);
++}
++
++.button[data-pinned] {
++  color: var(--dsh-leading-handle-pinned-color, var(--dsw-alias-state-success-primary));
++}
++
++.button:hover {
++  background: var(--dsw-alias-interactive-bg-hover);
++}
++
++.button:focus-visible {
++  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
++  outline-offset: 1px;
++}
++
++/* Keep the handle reachable when the extension's outer rail moves into its grid. */
++@media (max-width: 439px) {
++  :global([data-leading-handle-root]) {
++    padding-left: var(--dsh-leading-handle-narrow-inset, 28px);
++  }
++
++  .rail {
++    left: var(--dsh-leading-handle-narrow-left, 0px);
++  }
++}
+diff --git a/packages/client/ui-primitives/src/LeadingHandle.tsx b/packages/client/ui-primitives/src/LeadingHandle.tsx
+new file mode 100644
+index 00000000000..901417fc58e
+--- /dev/null
++++ b/packages/client/ui-primitives/src/LeadingHandle.tsx
+@@ -0,0 +1,51 @@
++/** Optional native type-icon handle, with owner-supplied gestures and rail geometry. */
++import type { ButtonHTMLAttributes, CSSProperties, ReactNode, Ref } from 'react'
++import css from './LeadingHandle.module.css'
++
++/** CSS variables accepted on one full-height native leading rail. */
++export type LeadingHandleStyle = CSSProperties & {
++  [name: `--dsh-leading-handle-${string}`]: string | number | undefined
++}
++
++/** An opt-in handle. Clicks belong to the owner, never implicitly toggle disclosure. */
++export interface LeadingHandleOptions {
++  /** Localized accessible name, including pin state when applicable. */
++  readonly label: string
++  readonly pinned?: boolean | undefined
++  /** Geometry is scoped to this rail; inherited CSS variables also work. */
++  readonly style?: LeadingHandleStyle | undefined
++  readonly buttonRef?: Ref<HTMLButtonElement> | undefined
++  /** Standard button gestures; Shift and menu anchor are available on the original event. */
++  readonly buttonProps?: Pick<ButtonHTMLAttributes<HTMLButtonElement>,
++    'onClick' | 'onContextMenu' | 'onMouseEnter' | 'onMouseLeave' | 'onPointerDown' | 'onPointerUp'
++    | 'onFocus' | 'onBlur' | 'onKeyDown' | 'draggable' | 'onDragStart' | 'onDragEnd' | 'title'> | undefined
++}
++
++/**
++ * Render a type icon in a full-height external rail; the parent establishes position:relative.
++ * @param props - Native icon and the extension's state, localized label, and gestures.
++ * @returns A transparent rail with one always-visible sticky button.
++ */
++export function LeadingHandle({ icon, handle }: { icon: ReactNode; handle: LeadingHandleOptions }) {
++  const props = handle.buttonProps
++  return (
++    <div className={css.rail} style={handle.style} data-leading-handle-rail>
++      <div className={css.sticky}>
++        <button
++          {...props}
++          ref={handle.buttonRef}
++          type="button"
++          className={css.button}
++          aria-label={handle.label}
++          data-leading-handle
++          data-pinned={handle.pinned === true ? '' : undefined}
++          onClick={(event) => { event.stopPropagation(); props?.onClick?.(event) }}
++          onContextMenu={(event) => { event.stopPropagation(); props?.onContextMenu?.(event) }}
++          onKeyDown={(event) => { event.stopPropagation(); props?.onKeyDown?.(event) }}
++        >
++          <span aria-hidden>{icon}</span>
++        </button>
++      </div>
++    </div>
++  )
++}
+diff --git a/packages/client/ui-primitives/src/index.ts b/packages/client/ui-primitives/src/index.ts
+index ebce334d8ef..ae1f3dd827d 100644
+--- a/packages/client/ui-primitives/src/index.ts
++++ b/packages/client/ui-primitives/src/index.ts
+@@ -7,6 +7,8 @@ export { UserMessageBubble } from './UserMessageBubble.tsx'
+ export type { UserMessageBubbleProps } from './UserMessageBubble.tsx'
+ export { StateDot } from './StateDot.tsx'
+ export type { StateDotState } from './StateDot.tsx'
++export { LeadingHandle } from './LeadingHandle.tsx'
++export type { LeadingHandleOptions, LeadingHandleStyle } from './LeadingHandle.tsx'
+ export { DisclosureRow } from './DisclosureRow.tsx'
+ export type { DisclosureRowProps } from './DisclosureRow.tsx'
+ export { AnimatedRows } from './AnimatedRows.tsx'
+diff --git a/packages/client/ui-primitives/tests/leading-handle.client.spec.tsx b/packages/client/ui-primitives/tests/leading-handle.client.spec.tsx
+new file mode 100644
+index 00000000000..a60fe6b7383
+--- /dev/null
++++ b/packages/client/ui-primitives/tests/leading-handle.client.spec.tsx
+@@ -0,0 +1,80 @@
++// @vitest-environment jsdom
++import { createRef } from 'react'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import { cleanup, fireEvent, render } from '@testing-library/react'
++import { DisclosureRow } from '../src/DisclosureRow.tsx'
++import type { LeadingHandleOptions } from '../src/LeadingHandle.tsx'
++
++afterEach(cleanup)
++
++describe('native leading handles', () => {
++  it('keeps native disclosure chrome when no handle is requested', () => {
++    const toggle = vi.fn()
++    const view = render(<DisclosureRow icon={<span data-testid="type">type</span>} title="Title"
++      expandable open={false} onToggle={toggle}>body</DisclosureRow>)
++    expect(view.container.querySelector('[data-leading-handle]')).toBeNull()
++    fireEvent.click(view.getByRole('button', { name: 'Title' }))
++    expect(toggle).toHaveBeenCalledOnce()
++    view.rerender(<DisclosureRow icon={<span data-testid="type">type</span>} title="Title"
++      expandable open onToggle={toggle}>body</DisclosureRow>)
++    expect(view.queryByTestId('type')).toBeNull()
++    expect(view.getByText('body')).toBeTruthy()
++  })
++
++  it.each([false, true])('preserves the type icon and separate owner gestures when open=%s', (open) => {
++    const toggle = vi.fn()
++    const click = vi.fn<(event: import('react').MouseEvent<HTMLButtonElement>) => void>()
++    const context = vi.fn()
++    const enter = vi.fn()
++    const leave = vi.fn()
++    const focus = vi.fn()
++    const blur = vi.fn()
++    const drag = vi.fn()
++    const end = vi.fn()
++    const key = vi.fn()
++    const outerClick = vi.fn()
++    const ref = createRef<HTMLButtonElement>()
++    const handle: LeadingHandleOptions = {
++      label: 'Pinned context', pinned: true, buttonRef: ref,
++      style: { '--dsh-leading-handle-left': '-28px', '--dsh-leading-handle-sticky-top': '46px',
++        '--dsh-leading-handle-narrow-inset': '0px' },
++      buttonProps: { onClick: click, onContextMenu: context, onMouseEnter: enter, onMouseLeave: leave,
++        onFocus: focus, onBlur: blur, onKeyDown: key, draggable: true, onDragStart: drag, onDragEnd: end },
++    }
++    const view = render(<div onClick={outerClick}><DisclosureRow
++      icon={<span data-testid="type">type</span>} title="Title" expandable expandOnRowClick
++      open={open} onToggle={toggle} leadingHandle={handle}>body</DisclosureRow></div>)
++    const button = view.getByRole('button', { name: 'Pinned context' })
++    expect(ref.current).toBe(button)
++    expect(button.hasAttribute('data-pinned')).toBe(true)
++    expect(button.querySelector('[data-testid="type"]')).toBeTruthy()
++    expect(view.getAllByTestId('type')).toHaveLength(1)
++    expect(button.closest('[data-leading-handle-root]')?.getAttribute('style')).toContain('--dsh-leading-handle-narrow-inset: 0px')
++    expect(button.closest('[data-leading-handle-rail]')?.getAttribute('style')).toContain('46px')
++    fireEvent.click(button, { shiftKey: true })
++    expect(click.mock.calls[0]?.[0].shiftKey).toBe(true)
++    expect(toggle).not.toHaveBeenCalled()
++    expect(outerClick).not.toHaveBeenCalled()
++    fireEvent.contextMenu(button)
++    fireEvent.mouseEnter(button)
++    fireEvent.mouseLeave(button)
++    fireEvent.focus(button)
++    fireEvent.blur(button)
++    fireEvent.keyDown(button, { key: 'Enter' })
++    fireEvent.dragStart(button)
++    fireEvent.dragEnd(button)
++    for (const callback of [context, enter, leave, focus, blur, key, drag, end]) expect(callback).toHaveBeenCalledOnce()
++    fireEvent.click(view.getByRole('button', { name: 'Title' }))
++    expect(toggle).toHaveBeenCalledOnce()
++  })
++
++  it('offers an unpinned handle even when the native row has no disclosure', () => {
++    const view = render(<DisclosureRow icon={<span>type</span>} title="Passive" open={false}
++      expandable={false} onToggle={vi.fn()} leadingHandle={{ label: 'Context menu' }} />)
++    const button = view.getByRole('button', { name: 'Context menu' })
++    expect(button.hasAttribute('data-pinned')).toBe(false)
++    fireEvent.click(button)
++    fireEvent.contextMenu(button)
++    fireEvent.keyDown(button, { key: ' ' })
++  })
++})
+diff --git a/packages/client/ui-tool/README.md b/packages/client/ui-tool/README.md
+index 448a4e197b0..139d913b32e 100644
+--- a/packages/client/ui-tool/README.md
++++ b/packages/client/ui-tool/README.md
+@@ -9,6 +9,8 @@ English | [中文](README.zh.md)
+ 
+ ## Summary
+ 
++The optional `leadingHandle` on `conversation.chat.node` reaches only the root call through `tool.call.toolview`; nested calls retain native icons. All built-in views, including Bash and question rows, support the [shared native handle](../ui-primitives/README.md#use-this-package). Its original type icon remains visible when expanded, and the owner controls gestures and pin state. Custom keyed views receive the same optional owner field and decide whether to support it. With no configuration, native rendering remains unchanged.
++
+ `dsh-client-ui-tool` is the client Tool presentation plugin of the dsh web client: it renders every tool call in the conversation. `ui-conversation` dispatches each ordered `tool-call` Conversation Node through the matching key of `conversation.chat.node`; this package renders its root and PTC dispatch children, then dispatches every atomic call through the keyed `tool.call.toolview` slot. Unregistered Tool names use the generic card. Business UI packages register only their wire Tool names and atomic views — they do not pair Session events, rebuild the transcript, or own root/subcall topology, because the Runtime remains authoritative for call/result pairing, lifecycle, and recursive `subCalls` projection.
+ 
+ ## Table of Contents
+diff --git a/packages/client/ui-tool/README.zh.md b/packages/client/ui-tool/README.zh.md
+index 37757c47a75..134a0d03128 100644
+--- a/packages/client/ui-tool/README.zh.md
++++ b/packages/client/ui-tool/README.zh.md
+@@ -9,6 +9,8 @@ kind: "package-reference"
+ 
+ ## 概述
+ 
++`conversation.chat.node` 上可选的 `leadingHandle` 经 `tool.call.toolview` 仅传给根调用，子调用保留原图标。所有内置视图（包括 Bash 与问题行）支持[共用原生把手](../ui-primitives/README.zh.md#use-this-package)：展开后仍显示类型图标，属主控制交互和钉住状态。自定义 keyed 视图收到同一个可选 owner 字段，并自行决定是否支持。未配置时保持原生渲染。
++
+ `dsh-client-ui-tool` 是 dsh Web 客户端的 Client 工具展示插件：它渲染对话中的每一次工具调用。`ui-conversation` 通过 `conversation.chat.node` 的匹配 key 分发每个已排序的 `tool-call` Conversation Node；本包渲染其中的 root 及其 PTC dispatch 子调用，并把每个原子调用通过 keyed slot `tool.call.toolview` 分发。没有注册的工具名称使用通用卡片。业务 UI 包只注册 wire 工具名称和原子视图——它们不配对会话事件、不重建 transcript（文本记录），也不拥有 root/subcall 拓扑，因为运行时仍对 call/result 配对、生命周期与递归 `subCalls` 投影拥有最终决定权。
+ 
+ ## 目录
+diff --git a/packages/client/ui-tool/src/client/contract/slots.ts b/packages/client/ui-tool/src/client/contract/slots.ts
+index d3f45dc789d..50db14c19e3 100644
+--- a/packages/client/ui-tool/src/client/contract/slots.ts
++++ b/packages/client/ui-tool/src/client/contract/slots.ts
+@@ -2,6 +2,7 @@
+ import type {
+   HostObservable, InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime, SessionIdOf,
+ } from '@deepseek-ai/dsh-client-ui-slots'
++import type { LeadingHandleOptions } from '@deepseek-ai/dsh-client-ui-primitives'
+ import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
+ import type {
+   OpenFileOptions, PreparingToolCall, StartedToolCall,
+@@ -54,6 +55,8 @@ export interface ToolImagesOwnerProps {
+ 
+ /** Standard owner currency supplied to every atomic Tool view. */
+ export interface ToolCallCommonProps {
++  /** Optional handle of the owning root call; nested calls keep their native icons. */
++  leadingHandle?: LeadingHandleOptions | undefined
+   /** Stable Hook; each invocation owns its open state and subscribes to enclosing-Turn resets. */
+   useDisclosure: UseDisclosure
+   /** Call identity, stable across all stages. */
+diff --git a/packages/client/ui-tool/src/client/tool/ToolCallTree.tsx b/packages/client/ui-tool/src/client/tool/ToolCallTree.tsx
+index 9355ddac427..58e36224f35 100644
+--- a/packages/client/ui-tool/src/client/tool/ToolCallTree.tsx
++++ b/packages/client/ui-tool/src/client/tool/ToolCallTree.tsx
+@@ -18,8 +18,8 @@ function callName(call: ToolCallPhaseProps): string {
+ 
+ /** One atomic call dispatched through the Tool-owned keyed slot. */
+ const ToolCall = memo(function ToolCall({
+-  renderSlot, callId, toolName, call, openFile, renderFallback, cwd, home, inspectCall, loadImage, useDisclosure, children,
+-}: Pick<ToolTreeProps, 'renderSlot' | 'openFile' | 'cwd' | 'inspectCall' | 'loadImage' | 'useDisclosure'> & {
++  renderSlot, callId, toolName, call, openFile, renderFallback, cwd, home, inspectCall, loadImage, useDisclosure, leadingHandle, children,
++}: Pick<ToolTreeProps, 'renderSlot' | 'openFile' | 'cwd' | 'inspectCall' | 'loadImage' | 'useDisclosure' | 'leadingHandle'> & {
+   renderFallback: (owner: ToolCallOwnerProps) => ReactNode
+   callId: string
+   toolName: string
+@@ -36,8 +36,9 @@ const ToolCall = memo(function ToolCall({
+     home,
+     loadImage,
+     useDisclosure,
++    leadingHandle,
+     inspect: inspectCall === undefined ? undefined : () => { inspectCall(callId) },
+-  }), [callId, toolName, call, openFile, cwd, home, loadImage, inspectCall, useDisclosure])
++  }), [callId, toolName, call, openFile, cwd, home, loadImage, inspectCall, useDisclosure, leadingHandle])
+   const autoReviewDenied = useMemo(
+     () => call.phase === 'result' && toolRowModel(toolName, call.block).autoReviewDenial !== null,
+     [toolName, call],
+@@ -60,8 +61,8 @@ const ToolCall = memo(function ToolCall({
+ })
+ 
+ const ToolCallBranch = memo(function ToolCallBranch({
+-  renderSlot, block, cwd, home, openFile, renderFallback, inspectCall, loadImage, useDisclosure,
+-}: Pick<ToolTreeProps, 'renderSlot' | 'cwd' | 'openFile' | 'inspectCall' | 'loadImage' | 'useDisclosure'> & {
++  renderSlot, block, cwd, home, openFile, renderFallback, inspectCall, loadImage, useDisclosure, leadingHandle,
++}: Pick<ToolTreeProps, 'renderSlot' | 'cwd' | 'openFile' | 'inspectCall' | 'loadImage' | 'useDisclosure' | 'leadingHandle'> & {
+   renderFallback: (owner: ToolCallOwnerProps) => ReactNode
+   block: ToolCallBlock
+   home?: string | undefined
+@@ -73,6 +74,7 @@ const ToolCallBranch = memo(function ToolCallBranch({
+       callId={call.block.callId}
+       toolName={callName(call)}
+       call={call}
++      leadingHandle={leadingHandle}
+       openFile={openFile}
+       renderFallback={renderFallback}
+       cwd={cwd}
+@@ -110,7 +112,8 @@ const ToolCallBranch = memo(function ToolCallBranch({
+  * @returns the Tool call tree.
+  */
+ export function ToolCallTree({
+-  renderSlot, node, cwd, openFile, inspectCall, loadImage, useDisclosure, useHostInfo, t, useContextMenu, sessionId, resolveFilePath,
++  renderSlot, node, leadingHandle, cwd, openFile, inspectCall, loadImage, useDisclosure,
++  useHostInfo, t, useContextMenu, sessionId, resolveFilePath,
+ }: ToolTreeProps) {
+   const { getTriggerProps } = useContextMenu()
+   const getFileTriggerProps = useCallback((path: string) => getTriggerProps(() => ({
+@@ -123,6 +126,7 @@ export function ToolCallTree({
+     <ToolCallBranch
+       renderSlot={renderSlot}
+       block={node.data.root}
++      leadingHandle={leadingHandle}
+       cwd={cwd}
+       home={home}
+       openFile={openFile}
+diff --git a/packages/client/ui-tool/src/client/tool/components/QuestionToolRow.tsx b/packages/client/ui-tool/src/client/tool/components/QuestionToolRow.tsx
+index 2ce27821555..d4e27c0e98a 100644
+--- a/packages/client/ui-tool/src/client/tool/components/QuestionToolRow.tsx
++++ b/packages/client/ui-tool/src/client/tool/components/QuestionToolRow.tsx
+@@ -7,7 +7,7 @@ import css from './ToolRow.module.css'
+ import questionCss from './QuestionToolRow.module.css'
+ 
+ type QuestionToolRowProps = Pick<ToolRowProps,
+-  'useDisclosure' | 't' | 'summary' | 'bodyRaw' | 'output' | 'askQuestion' | 'state' | 'inspect'> & {
++  'leadingHandle' | 'useDisclosure' | 't' | 'summary' | 'bodyRaw' | 'output' | 'askQuestion' | 'state' | 'inspect'> & {
+     readonly openPanel: () => boolean
+     readonly panelLabel: string
+   }
+@@ -18,7 +18,7 @@ type QuestionToolRowProps = Pick<ToolRowProps,
+  * @returns The question's summary and optional expanded record.
+  */
+ export function QuestionToolRow({
+-  useDisclosure, t, summary, bodyRaw, output, askQuestion, state, inspect, openPanel, panelLabel,
++  leadingHandle, useDisclosure, t, summary, bodyRaw, output, askQuestion, state, inspect, openPanel, panelLabel,
+ }: QuestionToolRowProps) {
+   const { expanded, toggle } = useDisclosure()
+   const expandable = bodyRaw != null || output != null || askQuestion != null
+@@ -27,6 +27,7 @@ export function QuestionToolRow({
+     <div className={css.root} data-variant="others" data-tool="ask_user_question" data-state={state}>
+       {state === 'running' && <span className={css.visuallyHidden}>{t('row.running')}</span>}
+       <DisclosureRow
++        leadingHandle={leadingHandle}
+         rowClassName={css.row} leadingClassName={css.leading} titleClassName={css.title}
+         chevronClassName={css.chevron} icon={<IconQuestionOutlineRegular />} title={t('ask.rowTitle')}
+         running={state === 'running'} open={open} expandable={expandable}
+diff --git a/packages/client/ui-tool/src/client/tool/components/ToolRow.tsx b/packages/client/ui-tool/src/client/tool/components/ToolRow.tsx
+index 9985614f80b..fa15e640ba0 100644
+--- a/packages/client/ui-tool/src/client/tool/components/ToolRow.tsx
++++ b/packages/client/ui-tool/src/client/tool/components/ToolRow.tsx
+@@ -3,7 +3,7 @@ import clsx from 'clsx'
+ import {
+   CodeBlock, DiffBlock, DisclosureRow, IconInspectOutlineRegular, ReadBlock, SearchBlock,
+   TerminalBlock, TextShimmer, WebBlock,
+-  diffTotals,
++  diffTotals, type LeadingHandleOptions,
+ } from '@deepseek-ai/dsh-client-ui-primitives'
+ import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context-menu/client'
+ import type { PropsRenderSlots, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+@@ -30,6 +30,8 @@ import { ExitCodeBadge } from './ExitCodeBadge.tsx'
+ import css from './ToolRow.module.css'
+ 
+ export interface ToolRowProps {
++  /** Optional native type-icon handle. */
++  leadingHandle?: LeadingHandleOptions | undefined
+   /** Subscribe here, where the row owns its expanded body. */
+   useDisclosure: UseDisclosure
+   t: TranslateNS<'conversation'>
+@@ -192,6 +194,7 @@ export const ToolRow = memo(function ToolRow({
+   href,
+   inspect,
+   useDisclosure,
++  leadingHandle,
+ }: ToolRowProps) {
+   const { expanded, toggle: toggleExpand } = useDisclosure()
+   const terminalLabels = useMemo(() => terminalBlockLabels(t), [t])
+@@ -460,6 +463,7 @@ export const ToolRow = memo(function ToolRow({
+     <div className={css.root} data-variant={variant} data-tool={toolName} data-state={state}>
+       {status !== null && <span className={css.visuallyHidden}>{status}</span>}
+       <DisclosureRow
++        leadingHandle={leadingHandle}
+         rowClassName={css.row}
+         leadingClassName={css.leading}
+         titleClassName={css.title}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/GenericToolCard.tsx b/packages/client/ui-tool/src/client/tool/toolviews/GenericToolCard.tsx
+index 6ce48b990fc..7baac9bc3f7 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/GenericToolCard.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/GenericToolCard.tsx
+@@ -34,7 +34,7 @@ export type GenericToolCardProps = ToolCallOwnerProps & {
+ 
+ /** @param props - current tool stage and locale. @returns its preparation or dispatched card. */
+ export function GenericToolCard({
+-  toolName, block, cwd, home, openFile, getFileTriggerProps, inspect, useDisclosure, t,
++  toolName, block, cwd, home, openFile, getFileTriggerProps, inspect, leadingHandle, useDisclosure, t,
+ }: GenericToolCardProps) {
+   const model = toolRowModel(toolName, block, cwd, home)
+   const autoReview = model.autoReviewDenial === null
+@@ -54,7 +54,7 @@ export function GenericToolCard({
+   return (
+     <ToolRow
+       fileContextMenuProps={model.filePath === undefined ? undefined : getFileTriggerProps(model.filePath)}
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant={model.variant}
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/ask-question-row.tsx b/packages/client/ui-tool/src/client/tool/toolviews/ask-question-row.tsx
+index 5bf38d3e25b..a5ce8e5e395 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/ask-question-row.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/ask-question-row.tsx
+@@ -212,7 +212,7 @@ type AskQuestionRowProps = ToolCallViewProps & PropsLocale<'conversation'> & Inj
+ 
+ /** Summarizes a pending, answered, cancelled, or interrupted question set. */
+ export function AskQuestionRow({
+-  callId, toolName, block, inspect, useDisclosure, useProjection, revealPanel, reviewPanel, t,
++  callId, toolName, block, inspect, leadingHandle, useDisclosure, useProjection, revealPanel, reviewPanel, t,
+ }: AskQuestionRowProps) {
+   const model = toolRowModel(toolName, block)
+   // The `userQuestions` projection lists exactly the timed calls that can still
+@@ -344,14 +344,14 @@ export function AskQuestionRow({
+     }
+   }
+   if (rowAction !== undefined) return (
+-    <QuestionToolRow useDisclosure={useDisclosure} t={t} summary={summary}
++    <QuestionToolRow useDisclosure={useDisclosure} leadingHandle={leadingHandle} t={t} summary={summary}
+       bodyRaw={transcript === null ? model.bodyRaw : null} output={transcript === null ? model.output : null}
+       askQuestion={transcript} state={state} inspect={inspect}
+       openPanel={rowAction} panelLabel={rowActionLabel} />
+   )
+   return (
+     <ToolRow
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant={model.variant}
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/bash-sample.tsx b/packages/client/ui-tool/src/client/tool/toolviews/bash-sample.tsx
+index 22f239a308e..6769d5cc496 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/bash-sample.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/bash-sample.tsx
+@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
+ import clsx from 'clsx'
+ import {
+   IconApiOutlineRegular, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular, IconInspectOutlineRegular,
+-  CommandText, TerminalBlock, TextShimmer,
++  CommandText, TerminalBlock, TextShimmer, LeadingHandle,
+ } from '@deepseek-ai/dsh-client-ui-primitives'
+ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+ import type { ToolCallViewProps } from '../../contract/slots.ts'
+@@ -43,7 +43,9 @@ function stateStatus(state: ToolRowState, t: BashRowProps['t']): string | null {
+  * @param props - tool call, Session sources, locale, and inspection callback.
+  * @returns the Bash output row.
+  */
+-export const BashRow = memo(function BashRow({ toolName, block, sessionId, useSessions, inspect, useDisclosure, t }: BashRowProps) {
++export const BashRow = memo(function BashRow({
++  toolName, block, sessionId, useSessions, inspect, leadingHandle, useDisclosure, t,
++}: BashRowProps) {
+   const model = useMemo(() => toolRowModel(toolName, block), [toolName, block])
+   // An omitted shell workdir is the session workspace; relative values resolve
+   // against it before reaching the terminal primitive.
+@@ -93,7 +95,9 @@ export const BashRow = memo(function BashRow({ toolName, block, sessionId, useSe
+       )
+       : BASH_ICON
+   return (
+-    <div className={css.card}>
++    <div className={css.card} style={leadingHandle?.style}
++      data-leading-handle-root={leadingHandle !== undefined ? '' : undefined}>
++      {leadingHandle !== undefined && <LeadingHandle icon={BASH_ICON} handle={leadingHandle} />}
+       <div
+         className={css.root}
+         data-sample="bash"
+@@ -106,7 +110,7 @@ export const BashRow = memo(function BashRow({ toolName, block, sessionId, useSe
+         onClick={expandable ? toggleExpand : undefined}
+         onKeyDown={expandable ? toggleFromKeyboard : undefined}
+       >
+-        <span className={css.leading}>{leading}</span>
++        {leadingHandle === undefined && <span className={css.leading}>{leading}</span>}
+         {status !== null && <span className={css.visuallyHidden}>{status}</span>}
+         <TextShimmer active={running}>
+           <TextShimmer className={css.title}>{t(model.titleKey)}</TextShimmer>
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/details-row.tsx b/packages/client/ui-tool/src/client/tool/toolviews/details-row.tsx
+index dbf66f79510..ed4640b2e09 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/details-row.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/details-row.tsx
+@@ -51,7 +51,7 @@ function subagentSummary(block: ToolCallViewProps['block']): string {
+  * @param props - Tool call, row actions, and locale supplied by the keyed slot.
+  * @returns A Tool row with structured details or generic input/output.
+  */
+-export function DetailsRow({ toolName, block, cwd, home, openFile, inspect, useDisclosure, t }: DetailsRowProps) {
++export function DetailsRow({ toolName, block, cwd, home, openFile, inspect, leadingHandle, useDisclosure, t }: DetailsRowProps) {
+   const model = toolRowModel(toolName, block, cwd, home)
+   const locale = document.documentElement.lang
+   const taskSummary = toolName === 'subagent' || toolName === 'subagent_fork' ? subagentSummary(block) : undefined
+@@ -68,7 +68,7 @@ export function DetailsRow({ toolName, block, cwd, home, openFile, inspect, useD
+   const isWait = toolName === 'wait_agent'
+   return (
+     <ToolRow
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant={model.variant}
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/file-mutation-row.tsx b/packages/client/ui-tool/src/client/tool/toolviews/file-mutation-row.tsx
+index 1cd6eaf6c08..aa7210de829 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/file-mutation-row.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/file-mutation-row.tsx
+@@ -32,7 +32,7 @@ function contentKilobytes(block: FileMutationRowProps['block']): number | null {
+  * settlement, with the applied diff available once the call settles.
+  */
+ export function FileMutationRow({
+-  toolName, block, cwd, home, openFile, useContextMenu, sessionId, resolveFilePath, inspect, useDisclosure, t,
++  toolName, block, cwd, home, openFile, useContextMenu, sessionId, resolveFilePath, inspect, leadingHandle, useDisclosure, t,
+ }: FileMutationRowProps) {
+   const { getTriggerProps } = useContextMenu()
+   const model = toolRowModel(toolName, block, cwd, home)
+@@ -45,7 +45,7 @@ export function FileMutationRow({
+       fileContextMenuProps={getTriggerProps(path === undefined ? undefined : () => ({
+         kind: 'file', value: { sessionId, path: resolveFilePath(path) },
+       }))}
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant={model.variant}
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/office-row.tsx b/packages/client/ui-tool/src/client/tool/toolviews/office-row.tsx
+index e52ff7d10fe..3dc08f7cf02 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/office-row.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/office-row.tsx
+@@ -19,7 +19,7 @@ export type OfficeRowProps = ReadFamilyRowProps
+  * @returns the Office result row.
+  */
+ export function OfficeRow({
+-  toolName, block, cwd, home, openFile, resolveFilePath, sessionId, inspect, useDisclosure, useContextMenu, t,
++  toolName, block, cwd, home, openFile, resolveFilePath, sessionId, inspect, leadingHandle, useDisclosure, useContextMenu, t,
+ }: OfficeRowProps) {
+   const { getTriggerProps } = useContextMenu()
+   const office = officeRowModel(toolName, block, cwd, home)
+@@ -34,7 +34,7 @@ export function OfficeRow({
+       fileContextMenuProps={getTriggerProps(path === undefined ? undefined : () => ({
+         kind: 'file', value: { sessionId, path: resolveFilePath(path) },
+       }))}
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant="read"
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/read-family-row.tsx b/packages/client/ui-tool/src/client/tool/toolviews/read-family-row.tsx
+index d9181716e2d..ddf970c4c7d 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/read-family-row.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/read-family-row.tsx
+@@ -38,7 +38,7 @@ export type ReadFamilyCard = Pick<ToolRowProps, 'read' | 'image' | 'renderSlot'
+  * @returns the assembled ToolRow.
+  */
+ export function readFamilyRow(
+-  { toolName, block, cwd, home, openFile, resolveFilePath, sessionId, inspect, useDisclosure, t }: ReadFamilyRowProps,
++  { toolName, block, cwd, home, openFile, resolveFilePath, sessionId, inspect, leadingHandle, useDisclosure, t }: ReadFamilyRowProps,
+   card: ReadFamilyCard,
+   getTriggerProps: ContextMenuBindings['getTriggerProps'],
+ ): ReactNode {
+@@ -50,7 +50,7 @@ export function readFamilyRow(
+         kind: 'file', value: { sessionId, path: resolveFilePath(path),
+           ...(card.filePathLine === undefined ? {} : { line: card.filePathLine }) },
+       }))}
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant={model.variant}
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/search-row.tsx b/packages/client/ui-tool/src/client/tool/toolviews/search-row.tsx
+index a500d170eee..e3b91c9da91 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/search-row.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/search-row.tsx
+@@ -15,12 +15,12 @@ const SEARCH_TITLE_KEYS = {
+ } as const
+ 
+ /** Lets users expand grep or glob results and recover capped searches. */
+-export function SearchRow({ toolName, block, inspect, useDisclosure, t }: SearchRowProps) {
++export function SearchRow({ toolName, block, inspect, leadingHandle, useDisclosure, t }: SearchRowProps) {
+   const model = toolRowModel(toolName, block)
+   const search = searchCardModel(block)
+   return (
+     <ToolRow
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant={model.variant}
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/todo-row.tsx b/packages/client/ui-tool/src/client/tool/toolviews/todo-row.tsx
+index 9aafae3fbcc..cd68258e00c 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/todo-row.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/todo-row.tsx
+@@ -50,7 +50,7 @@ function summarize(argsRaw: string | null, t: TodoRowProps['t']): RowSummary | n
+ }
+ 
+ /** Summarizes a plan update without presenting a cancelled call as completed. */
+-export function TodoRow({ toolName, block, inspect, useDisclosure, useTodoHistory, useSession, t }: TodoRowProps) {
++export function TodoRow({ toolName, block, inspect, leadingHandle, useDisclosure, useTodoHistory, useSession, t }: TodoRowProps) {
+   const baseline = useTodoHistory(snapshot => snapshot?.get(block.callId))
+   const hasMore = useSession(snapshot => snapshot.hasMore)
+   const diff = useMemo(() => todoDiffModel(block, baseline, hasMore, t), [block, baseline, hasMore, t])
+@@ -58,7 +58,7 @@ export function TodoRow({ toolName, block, inspect, useDisclosure, useTodoHistor
+   const summary = summarize(model.bodyRaw, t) ?? { text: model.summary, extra: 0 }
+   return (
+     <ToolRow
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant={model.variant}
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/src/client/tool/toolviews/web-row.tsx b/packages/client/ui-tool/src/client/tool/toolviews/web-row.tsx
+index 452eb0593b7..243d186e2fa 100644
+--- a/packages/client/ui-tool/src/client/tool/toolviews/web-row.tsx
++++ b/packages/client/ui-tool/src/client/tool/toolviews/web-row.tsx
+@@ -15,7 +15,7 @@ const WEB_TITLE_KEYS = {
+ } as const
+ 
+ /** Lets users expand a completed web search or fetch result. */
+-export function WebRow({ toolName, block, useContextMenu, sessionId, inspect, useDisclosure, t }: WebRowProps) {
++export function WebRow({ toolName, block, useContextMenu, sessionId, inspect, leadingHandle, useDisclosure, t }: WebRowProps) {
+   const { getTriggerProps } = useContextMenu()
+   const href = webFetchHref(block)
+   const model = toolRowModel(toolName, block)
+@@ -24,7 +24,7 @@ export function WebRow({ toolName, block, useContextMenu, sessionId, inspect, us
+   return (
+     <ToolRow
+       urlContextMenuProps={getTriggerProps(href === undefined ? undefined : { kind: 'url', value: { sessionId, url: href } })}
+-      useDisclosure={useDisclosure}
++      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
+       t={t}
+       variant={model.variant}
+       toolName={toolName}
+diff --git a/packages/client/ui-tool/tests/terminal-card.client.spec.tsx b/packages/client/ui-tool/tests/terminal-card.client.spec.tsx
+index 426170379fc..b0ea3de6c93 100644
+--- a/packages/client/ui-tool/tests/terminal-card.client.spec.tsx
++++ b/packages/client/ui-tool/tests/terminal-card.client.spec.tsx
+@@ -510,6 +510,20 @@ describe('BashRow terminal card', () => {
+     t,
+   } as BashRowProps)
+ 
++  it('keeps its Bash type icon in the external handle while the terminal expands', () => {
++    const click = vi.fn<(event: import('react').MouseEvent<HTMLButtonElement>) => void>()
++    const view = render(<BashRow {...rowProps(settled())}
++      leadingHandle={{ label: 'Bash handle', buttonProps: { onClick: click } }} />)
++    const handle = view.getByRole('button', { name: 'Bash handle' })
++    const icon = handle.querySelector('svg')?.outerHTML
++    fireEvent.click(handle, { shiftKey: true })
++    expect(click.mock.calls[0]?.[0].shiftKey).toBe(true)
++    expect(view.queryByText(/a\.ts/)).toBeNull()
++    fireEvent.click(view.container.querySelector('[data-expandable]')!)
++    expect(view.getByText('a.ts  b.ts', RAW)).toBeTruthy()
++    expect(handle.querySelector('svg')?.outerHTML).toBe(icon)
++  })
++
+   it('collapses to the summary row; the whole row toggles the command output', () => {
+     const view = render(<BashRow {...rowProps(settled())} />)
+     expect(view.getByText('List files')).toBeTruthy()
+diff --git a/packages/client/ui-tool/tests/tool-call-tree.client.spec.tsx b/packages/client/ui-tool/tests/tool-call-tree.client.spec.tsx
+index ab63e54639b..eba2a9f6a68 100644
+--- a/packages/client/ui-tool/tests/tool-call-tree.client.spec.tsx
++++ b/packages/client/ui-tool/tests/tool-call-tree.client.spec.tsx
+@@ -62,6 +62,18 @@ function props(
+   return fixture as ToolTreeProps
+ }
+ 
++it('forwards a block handle only to its root keyed view and generic fallback', () => {
++  const block = { ...root('parent', { name: 'custom', argsRaw: '{}' }),
++    subCalls: [root('child', { name: 'custom', argsRaw: '{}' })] }
++  const owners: ToolCallOwnerProps[] = []
++  const leadingHandle = { label: 'Root handle', pinned: true }
++  const view = render(<ToolCallTree {...props(block, undefined, owners)} leadingHandle={leadingHandle} />)
++  expect(owners[0]?.leadingHandle).toBe(leadingHandle)
++  expect(owners[1]?.leadingHandle).toBeUndefined()
++  expect(view.container.querySelectorAll('[data-leading-handle]')).toHaveLength(1)
++  expect(view.getByRole('button', { name: 'Root handle' }).querySelector('svg')).toBeTruthy()
++})
++
+ describe('ToolCallTree', () => {
+   it('binds root and nested fallback files without a Markdown provider', () => {
+     const block = { ...root('parent', { name: 'read', argsRaw: '{"file_path":"parent.ts"}' }),
+diff --git a/packages/client/ui-tool/tests/toolview-slot.client.spec.tsx b/packages/client/ui-tool/tests/toolview-slot.client.spec.tsx
+index 0d16e96f13e..5f31304aa61 100644
+--- a/packages/client/ui-tool/tests/toolview-slot.client.spec.tsx
++++ b/packages/client/ui-tool/tests/toolview-slot.client.spec.tsx
+@@ -141,7 +141,13 @@ describe('keyed toolview hole through the real machinery', () => {
+       expect(opened).toHaveBeenLastCalledWith({ kind: 'file', value: { sessionId: SID, path: '/w/src/a.ts', line: 42 } }, { x: 0, y: 0 })
+       expect(props.openFile).not.toHaveBeenCalled()
+       expect(view.container.querySelector('[aria-expanded="true"]')).toBeNull()
+-      view.rerender(<WebRow {...props} phase="result" toolName="web_fetch" block={toolResult(4, 'url', 'web_fetch', '{"url":"https://example.com/file"}')} />)
++      view.rerender(<WebRow {...props} phase="result" toolName="web_fetch"
++        leadingHandle={{ label: 'Web handle', pinned: true }}
++        block={toolResult(4, 'url', 'web_fetch', '{"url":"https://example.com/file"}')} />)
++      const handle = view.getByRole('button', { name: 'Web handle' })
++      expect(handle.querySelector('svg')).toBeTruthy()
++      fireEvent.click(handle, { shiftKey: true })
++      expect(view.container.querySelector('[aria-expanded="true"]')).toBeNull()
+       const url = view.getByRole('link')
+       fireEvent.contextMenu(url, { clientX: 56, clientY: 78 })
+       fireEvent.keyDown(url, { key: 'F10', shiftKey: true })

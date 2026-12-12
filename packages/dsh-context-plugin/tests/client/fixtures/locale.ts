@@ -217,7 +217,7 @@ export const zh = {
   'clock.ymd': '{y}年{m}月{d}日',
   'contextOs.editReasoningAndNotes': '编辑思考与说明',
   'contextOs.editToolNamed': '编辑 {name}',
-  'contextOs.fileSync.syncedLive': '已同步预览 · {bytes} 字节（当前为 live 模式，切换为 snapshot 可固定此快照）',
+  'contextOs.fileSync.syncedLive': '已同步预览 · {bytes} 字节（live 模式）',
   'contextOs.fileSync.syncedSnapshot': '已同步 · {bytes} 字节',
   'contextOs.expandGroupStale': '当前组结构已变更，请刷新后重试展开编辑',
   'contextOs.draft.modified': '已修改',

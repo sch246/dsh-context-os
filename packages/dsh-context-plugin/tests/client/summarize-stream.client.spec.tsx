@@ -1,0 +1,56 @@
+// @vitest-environment jsdom
+import { render } from './fixtures/render.tsx'
+import { afterEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
+import * as api from '../../src/client/context-os/api.ts'
+import { InlineCompressEditor } from '../../src/client/context-os/InlineCompressEditor.tsx'
+
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+it('decodes UTF-8 SSE across arbitrary byte boundaries and rejects a missing terminal frame', async () => {
+  const payload = 'event: model\ndata: {"provider":"p","model":"m","reasoningEffort":"high"}\n\n'
+    + 'event: update\ndata: {"suggestedTitle":"标题","summaryText":"正"}\n\n'
+    + 'event: done\ndata: {"ok":true,"suggestedTitle":"标题","summaryText":"正文","targetCount":1}\n\n'
+  const bytes = new TextEncoder().encode(payload)
+  const response = (data: Uint8Array) => new Response(new ReadableStream({ start(controller) {
+    for (const byte of data) controller.enqueue(new Uint8Array([byte]))
+    controller.close()
+  } }), { headers: { 'Content-Type': 'text/event-stream' } })
+  const fetchMock = vi.fn().mockResolvedValueOnce(response(bytes))
+    .mockResolvedValueOnce(response(new TextEncoder().encode('event: update\ndata: {"suggestedTitle":"标题","summaryText":"正"}\n\n')))
+  vi.stubGlobal('fetch', fetchMock)
+  const onModel = vi.fn()
+  const onUpdate = vi.fn()
+  const result = await api.requestContextualSummary('s', ['p'], undefined, { onModel, onUpdate })
+  expect(result.summaryText).toBe('正文')
+  expect(onModel).toHaveBeenCalledWith({ provider: 'p', model: 'm', reasoningEffort: 'high' })
+  expect(onUpdate).toHaveBeenCalledWith({ suggestedTitle: '标题', summaryText: '正' })
+  await expect(api.requestContextualSummary('s', ['p'], undefined, { onUpdate })).rejects.toMatchObject({ code: 'STREAM_INCOMPLETE' })
+})
+
+it('shows preview and actual models, streams a draft, then aborts before manual edits can be overwritten', async () => {
+  vi.spyOn(api, 'fetchSummaryModel').mockResolvedValue({ provider: 'preview', model: 'm', reasoningEffort: 'low' })
+  let options: Parameters<typeof api.requestContextualSummary>[3]
+  let finish: ((value: Awaited<ReturnType<typeof api.requestContextualSummary>>) => void) | undefined
+  vi.spyOn(api, 'requestContextualSummary').mockImplementation((_session, _ids, _instruction, opts) => {
+    options = opts
+    return new Promise((resolve) => { finish = resolve })
+  })
+  render(<InlineCompressEditor sessionId="s" placementIds={['p']} pinnedCount={0} pinnedNodes={[]} onCancel={() => {}} onConfirmFold={async () => {}} />)
+  await waitFor(() => expect(screen.getByText('将使用：preview/m · 推理 low')).toBeTruthy())
+  fireEvent.click(screen.getByRole('button', { name: '✨ AI 生成摘要' }))
+  act(() => {
+    options?.onModel?.({ provider: 'actual', model: 'm2', reasoningEffort: 'high' })
+    options?.onUpdate?.({ suggestedTitle: '流式标题', summaryText: '草稿' })
+  })
+  expect(screen.getByText('实际使用：actual/m2 · 推理 high')).toBeTruthy()
+  expect((screen.getByLabelText('摘要正文') as HTMLTextAreaElement).value).toBe('草稿')
+  fireEvent.change(screen.getByLabelText('摘要正文'), { target: { value: '我的草稿' } })
+  expect(options?.signal?.aborted).toBe(true)
+  await act(async () => {
+    options?.onUpdate?.({ suggestedTitle: '迟到标题', summaryText: '迟到输出' })
+    finish?.({ suggestedTitle: '迟到标题', summaryText: '迟到结果', targetCount: 1, skippedPinnedCount: 0 })
+  })
+  expect((screen.getByLabelText('摘要正文') as HTMLTextAreaElement).value).toBe('我的草稿')
+  expect(screen.getByText('已停止生成')).toBeTruthy()
+})

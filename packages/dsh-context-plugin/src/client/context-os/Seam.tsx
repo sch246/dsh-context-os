@@ -359,7 +359,7 @@ export function Seam({
 
   const aboveTitle = insideContainer
     ? '选择组内上方所有片段'
-    : '选择上方所有片段（自动跳过受保护的顶部系统提示）'
+    : '选择上方所有片段'
   const belowTitle = insideContainer ? '选择组内下方所有片段' : '选择下方所有片段'
 
   return (
@@ -449,7 +449,7 @@ export function Seam({
                     aria-label="插入用户消息（悬浮、右键或按方向下键展开更多类型）"
                     aria-haspopup="menu"
                     aria-expanded={menuOpen}
-                    title="点击直接插入用户消息；悬浮或右键展开全部插入类型与粘贴"
+                    title="插入用户消息"
                     onClick={(e) => {
                       e.stopPropagation()
                       closeMenuImmediate()

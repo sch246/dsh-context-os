@@ -245,10 +245,10 @@ export const TempSelectionStickyRail = memo(function TempSelectionStickyRail({
             menuOpen ? css.tempSelectionHandleBtnActive : '',
           ].filter(Boolean).join(' ')}
           draggable={canDragSelection}
-          aria-label={`临时多选（已选 ${count} 项${pinnedCount > 0 ? `，含 ${pinnedCount} 项已钉住` : ''}）：点击、悬浮或右键打开操作菜单${canDragSelection ? '，拖动整体重排' : ''}`}
+          aria-label={`已选 ${count} 项${pinnedCount > 0 ? `，含 ${pinnedCount} 项已钉住` : ''}`}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          title={`临时多选 · ${count} 项（点击或悬浮打开操作菜单${canDragSelection ? ' · 拖动整体移动' : ''}）`}
+          title={`已选 ${count} 项${canDragSelection ? ' · 拖动移动' : ''}`}
           onMouseEnter={scheduleOpenMenu}
           onMouseLeave={scheduleCloseMenu}
           onClick={(e) => {
@@ -278,13 +278,13 @@ export const TempSelectionStickyRail = memo(function TempSelectionStickyRail({
           anchorEl={handleBtnRef.current}
           placement="bottom-start"
           gap={4}
-          ariaLabel="临时多选操作菜单"
+          ariaLabel="多选操作菜单"
           onClose={closeMenuImmediate}
           onMouseEnter={cancelPendingClose}
           onMouseLeave={scheduleCloseMenu}
         >
           <div className={css.tempSelectionMenuHeader}>
-            <span>{insideContainer ? '组内多选' : '临时多选'} · {count} 项</span>
+            <span>{insideContainer ? `组内多选 · ${count} 项` : `已选 ${count} 项`}</span>
             {pinnedCount > 0 && (
               <span className={css.pinnedTag}>📌 {pinnedCount}</span>
             )}
@@ -319,7 +319,7 @@ export const TempSelectionStickyRail = memo(function TempSelectionStickyRail({
                 onSummarize()
               }}
             >
-              ✦ 总结
+              ✦ 压缩
             </button>
           )}
           <button
@@ -345,7 +345,7 @@ export const TempSelectionStickyRail = memo(function TempSelectionStickyRail({
                 onTogglePin()
               }}
             >
-              {allSelectedDirectlyPinned ? '📌 取消钉住' : '📌 钉住保护'}
+              {allSelectedDirectlyPinned ? '📌 取消钉住' : '📌 钉住'}
             </button>
           )}
           <button

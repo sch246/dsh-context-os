@@ -74,7 +74,7 @@ it('expands nested folds into ordered unique live sources and counts current rec
   await waitFor(() => expect(setState).toHaveBeenCalledOnce())
   expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({ placementIds: ['p1', 'p2', 'p3'], respectPinned: true })
   expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({ op: { type: 'placement.removeRange', placementIds: ['p1', 'p2', 'p3'], respectPinned: true, crossBranchStrategy: 'forceDelete' }, expectedRevision: 5 })
-  expect(screen.getByText('已删除 2 项，跳过 1 项已钉住保护片段')).toBeTruthy()
+  expect(screen.getByText('已删除 2 项，跳过 1 项已钉住片段')).toBeTruthy()
 })
 
 it('shows plan 400 validation errors and keeps selection without sending a delete mutation', async () => {

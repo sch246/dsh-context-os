@@ -222,7 +222,8 @@
   background: var(--dsw-alias-label-primary);
 }
 
-/* Semantic overrides: Selection (theme blue) & Fold/Draft coverage (warm gold) */
+/* Semantic overrides: Selection (theme blue). Fold/Draft coverage reuses the plain hover tone;
+ * gold is reserved for the zero-height seam that marks the fold boundary. */
 .barBtnSelection::before {
   transform: translate(-50%, -50%) scaleX(1);
   background: var(--dsw-alias-state-business-primary, #3b82f6);
@@ -230,7 +231,7 @@
 
 .barBtnGold::before {
   transform: translate(-50%, -50%) scaleX(1);
-  background: var(--dsw-alias-state-warn-primary, #d97706);
+  background: var(--dsw-alias-label-primary);
 }
 
 .barBtnBusy::before {
@@ -386,13 +387,9 @@
   animation: rail-dot-ignite 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Fold-hover or inline-draft gold coverage highlight */
+/* Fold-hover or inline-draft coverage: plain hover tone (gold only on the seam) */
 .forkRowGold .dotGlyph {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 85%, transparent);
-}
-
-.forkRowGold .dotGlyphActive {
-  background: var(--dsw-alias-state-warn-primary, #d97706);
+  border-color: var(--dsw-alias-label-primary);
 }
 
 /* ============================================================================

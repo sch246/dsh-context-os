@@ -34,16 +34,17 @@ packages/
   run-trace/            # 只读执行轨迹记录与查询
   dsh-context-plugin/   # DSH Cordis 插件（Host 后端 + HTTP API + Tools + Web Client UI）
 patches/
-  agent-loop-seam.md                # 上游双最小切口架构说明
-  dsh-0.2.2-rc.5-agent-loop.patch   # 后端切口：agent-loop ContextProvider + compaction-basic 避让/委派
-  dsh-0.2.2-rc.5-ui-chat.patch      # 前端切口：ui-chat 通用 uiChatExtensions 注册表与 HostKit
+  agent-loop-seam.md                        # 上游最小切口架构说明
+  dsh-0.2.2-rc.5-agent-loop.patch           # 后端切口：agent-loop ContextProvider + compaction-basic 避让/委派
+  dsh-0.2.2-rc.5-ui-chat.patch              # 前端切口：ui-chat 通用 uiChatExtensions 注册表、HostKit 与 leadingHandle 透传
+  dsh-0.2.2-rc.5-ui-leading-handle.patch    # 前端切口：ui-primitives LeadingHandle 与 ui-tool 根调用 leadingHandle
 DESIGN.md               # 核心数据模型与接口设计
 DESIGN-UI.md            # UI 交互设计说明
 ```
 
 ## 快速开始（接入 DSH `0.2.2-rc.5`）
 
-### 1. 为上游 DSH 应用两份最小补丁
+### 1. 为上游 DSH 应用三份最小补丁
 
 建议在独立 worktree 或隔离副本中操作（详见 [patches/agent-loop-seam.md](patches/agent-loop-seam.md)）：
 
@@ -52,16 +53,24 @@ cd /path/to/dsh-0.2.2-rc.5
 
 git apply /path/to/dsh-context-os/patches/dsh-0.2.2-rc.5-agent-loop.patch
 git apply /path/to/dsh-context-os/patches/dsh-0.2.2-rc.5-ui-chat.patch
+git apply /path/to/dsh-context-os/patches/dsh-0.2.2-rc.5-ui-leading-handle.patch
 
 ./node_modules/.bin/tsc -b \
   packages/core/agent-loop/tsconfig.json \
   packages/compaction/compaction-basic/tsconfig.json \
-  packages/client/ui-chat/tsconfig.client.json
+  packages/client/ui-primitives/tsconfig.json \
+  packages/client/ui-chat/tsconfig.client.json \
+  packages/client/ui-tool/tsconfig.client.json
 pnpm exec tsdown --config-loader native \
   --filter @deepseek-ai/dsh-agent-loop \
-  --filter @deepseek-ai/dsh-compaction-basic
+  --filter @deepseek-ai/dsh-compaction-basic \
+  --filter @deepseek-ai/dsh-client-ui-primitives
 pnpm --filter @deepseek-ai/dsh-client-ui-chat run bundle
+pnpm --filter @deepseek-ai/dsh-client-ui-tool run bundle
+pnpm --filter ./apps/web run build   # ui-primitives 是 Web shell 静态库，必须重建 shell
 ```
+
+> 三份补丁需一起应用：插件在支持 `leadingHandle` 的宿主上不再绘制自己的外轨，只装插件而宿主未打补丁会丢失部分把手。
 
 ### 2. 构建本插件仓库
 
@@ -92,6 +101,18 @@ pnpm build
 
 随后在该 profile 目录下执行 `pnpm install` 并重启 DSH Web 实例即可。未挂载该插件时，已打补丁的 DSH 引擎 100% 保持原厂行为。
 
+## 默认钉住规则
+
+插件配置 `defaultPinRules` 使用规则列表；缺省为 `[{ kind: 'system' }, { kind: 'user' }]`，设为 `[]` 可关闭默认钉住。每条规则目前只支持 `kind`，可选 `system`、`user`、`context`（上下文注入）、`reasoning`（思考）、`assistant`、`tool-pair`（同一节点中的工具调用与结果）。例如，`defaultPinRules: [{ kind: 'system' }, { kind: 'user' }, { kind: 'assistant' }]` 会额外钉住新助手回复。钉住助手或工具内容会增加压缩后保留的原文 token。
+
+规则只在消息节点创建时应用，包括首次将历史消息导入新工作区；更改配置不回溯已有节点，不区分自动或手动钉住来源。在宿主「插件管理 → ContextOS 配置」添加或删除规则，每条下拉选择消息类型，点击「保存规则」持久化到插件配置 `defaultPinRules`。保存后立即作用于后续新节点，无需重启实例；配置也可在插件 Cordis 条目的 `config` 中指定。
+
+## 把手显示偏好
+
+在宿主「设置 → 通用 → ContextOS 把手」选择 `hover`（悬浮才显示，默认）或 `always`（始终显示）。这是浏览器全局 UI 偏好，保存在本地，不写入会话图；仅作用于助手、用户与组的补充把手。隐藏只改变透明度，热区、sticky bridge、点击与菜单仍然可用；触屏设备始终显示。钉住不再让这类把手额外常显。
+
+System Prompt、runtime-context、file-ref 与 note 使用原类型图标作为常显外轨把手，以颜色表示钉住，标题内不重复图标。宿主支持 `leadingHandle` 接口时，思考、上下文/通知和工具根调用通过该接口复用宿主原图标，插件不再叠加外轨；点击折叠展开、Shift 选区、菜单、拖拽和焦点宽限继续由 ContextOS 管理。左外轨菜单优先向左，空间不足时向右回退并限制在视口内；其他菜单维持原方向。
+
 ## 本地开发与测试
 
 ```bash
@@ -109,7 +130,9 @@ pnpm test:client   # 前端交互与投影测试（Vitest + jsdom）
 - [x] **Phase ④**：跨分叉删除规划与弹窗、可逆 `fold` / `unfold` / 原文 peek、钉住项保全、流式三态无缝交接、`/compact` 接管与原厂压缩避让
 - [x] **架构插件化（Option B）**：全部 ContextOS 前端 UI 迁回 `@dsh-external/dsh-context-os`，引擎收敛为通用 `uiChatExtensions` Seam
 - [x] **Phase ⑤**：手风琴二维分支右轨、独立居中分支圆点与递归落位、原地内联压缩与两级折叠、零闪回切换动画及热路径 10–21× 加速
-- [ ] **Phase ⑤-R3 收口**：内联压缩 SSE 流式摘要、复用对话框模型/推理等级选择、钉住项整体单行切换
+- [x] **Phase ⑤-R3 收口**：内联压缩 SSE 流式摘要、显示摘要所用模型/推理等级、钉住项整体单行切换、退役死代码
+- [x] **Phase ⑤-R4 去噪**：文案统一「压缩 / 解压 / 钉住」、悬浮 toast、宿主 `leadingHandle` 复用原类型图标作把手、把手显示偏好、默认钉住规则可配置
+- [ ] **Phase ⑤-R5 压缩即组**：压缩改为写入物理链的「普通组 + 冻结原文」（不跨分支点时原地压缩、可查询可解压；跨分支点沿用删除判定），退役视图层压缩机制；把手统一常显、悬浮只出钉住/解散图标；组内编辑补齐五种操作
 - [ ] **Phase ⑥**：Agent 平权上下文压缩工具、Barrier 延迟发布与基于上下文压力的预算 nudge
 
 ## License

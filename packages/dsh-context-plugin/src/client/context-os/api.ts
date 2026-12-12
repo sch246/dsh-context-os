@@ -340,6 +340,60 @@ export function stripResidualTitleHeader(text: string): string {
   return text.replace(/^\s*TITLE\s*:[^\r\n]*(?:\r?\n|$)/i, '').trim()
 }
 
+export interface SummaryModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+export function fetchSummaryModel(sessionId: string, signal?: AbortSignal): Promise<SummaryModelSelection> {
+  return requestJson(`./api/context-os.summarize-model?${new URLSearchParams({ sessionId })}`, signal ? { signal } : undefined)
+}
+
+/** Fetch-based SSE so POST payloads, cancellation and HTTP failures retain their existing semantics. */
+async function readSummaryStream(
+  response: Response,
+  onModel?: (selection: SummaryModelSelection) => void,
+  onUpdate?: (draft: { suggestedTitle: string; summaryText: string }) => void,
+): Promise<Record<string, unknown>> {
+  if (!response.headers.get('content-type')?.includes('text/event-stream')) {
+    const data = await response.json()
+    if (!response.ok) throw new ContextOsApiError(data.error || `HTTP ${response.status}`, response.status, data.code, data.diagnostics)
+    return data
+  }
+  if (!response.body) throw new ContextOsApiError('摘要响应缺少流', 502, 'STREAM_INCOMPLETE')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let result: Record<string, unknown> | undefined
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
+      let boundary: number
+      while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        const lines = frame.split('\n')
+        const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim()
+        const raw = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n')
+        if (!raw) continue
+        const data = JSON.parse(raw)
+        if (event === 'model') onModel?.(data)
+        if (event === 'update') onUpdate?.(data)
+        if (event === 'error') throw new ContextOsApiError(data.error || '摘要生成失败', data.status || 502, data.code, data.diagnostics)
+        if (event === 'done') result = data
+      }
+      if (done) break
+    }
+    if (!result) throw new ContextOsApiError('摘要流提前结束', 502, 'STREAM_INCOMPLETE')
+    return result
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+}
+
 export async function requestContextualSummary(
   sessionId: string,
   placementIds: readonly string[],
@@ -347,8 +401,12 @@ export async function requestContextualSummary(
   options?: {
     readonly targetIds?: readonly string[]
     readonly foldIds?: readonly string[]
+    readonly signal?: AbortSignal
+    readonly onModel?: (selection: SummaryModelSelection) => void
+    readonly onUpdate?: (draft: { suggestedTitle: string; summaryText: string }) => void
   },
 ): Promise<{
+  modelSelection?: SummaryModelSelection
   suggestedTitle: string
   summaryText: string
   segmentSummaries?: Array<{ title: string; text: string }>
@@ -357,7 +415,10 @@ export async function requestContextualSummary(
   pinnedCount?: number
   targetCount: number
 }> {
-  const res = await requestJson<{
+  type SummaryResponse = {
+    provider?: string
+    model?: string
+    reasoningEffort?: string
     ok: boolean
     error?: string
     code?: string
@@ -369,8 +430,10 @@ export async function requestContextualSummary(
     skippedPinnedCount?: number
     pinnedCount?: number
     targetCount?: number
-  }>('./api/context-os.summarize', {
+  }
+  const init: RequestInit = {
     method: 'POST',
+    ...(options?.signal ? { signal: options.signal } : {}),
     body: JSON.stringify({
       sessionId,
       placementIds,
@@ -378,7 +441,13 @@ export async function requestContextualSummary(
       ...(options?.foldIds && options.foldIds.length > 0 ? { foldIds: options.foldIds } : {}),
       ...(instruction ? { instruction } : {}),
     }),
-  })
+  }
+  const streaming = Boolean(options?.onUpdate || options?.onModel)
+  const res = streaming
+    ? await readSummaryStream(await fetch('./api/context-os.summarize', {
+        ...init, credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      }), options?.onModel, options?.onUpdate) as unknown as SummaryResponse
+    : await requestJson<SummaryResponse>('./api/context-os.summarize', init)
 
   if (res.ok === false) {
     throw new ContextOsApiError(
@@ -402,7 +471,7 @@ export async function requestContextualSummary(
 
   if (summaryText.length === 0 || (segmentSummaries !== undefined && segmentSummaries.length > 0 && !hasNonEmptySegments)) {
     throw new ContextOsApiError(
-      'AI 返回了空的摘要正文，未覆盖当前草稿，请重试或补充额外指令',
+      'AI 返回空摘要，请重试或补充指令',
       422,
       'EMPTY_OUTPUT',
       res.diagnostics,
@@ -413,6 +482,7 @@ export async function requestContextualSummary(
     ?? (placementIds.length + (options?.foldIds?.length ?? 0))
 
   return {
+    ...(res.provider && res.model ? { modelSelection: { provider: res.provider, model: res.model, ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}) } } : {}),
     suggestedTitle: typeof res.suggestedTitle === 'string' && res.suggestedTitle.trim().length > 0
       ? res.suggestedTitle
       : '上下文摘要',

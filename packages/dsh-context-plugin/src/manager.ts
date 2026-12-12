@@ -3,6 +3,9 @@ import { existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   canonicalMessageHashPayload,
+  normalizeFoldTargetId,
+  orderedFoldPins,
+  walkFoldPins,
   ContextConflictError,
   ContextWorkspaceStore,
   SQLITE_DB_FILENAME,
@@ -45,6 +48,7 @@ import {
   type ToolResultEntry,
 } from '@dsh-context-os/context-store'
 import { RunTraceStore } from '@dsh-context-os/run-trace'
+import { normalizeDefaultPinRules, type DefaultPinRule } from './default-pin-rules.ts'
 import { collectLlmTextStream, isValidModelSelection, parseSummarizeProtocolOutput, type HostRuntimeBridge } from './http.ts'
 
 export type ContextCompactionTrigger = 'manual' | 'pressure' | 'context-overflow'
@@ -758,6 +762,7 @@ export class DshContextManager {
   private readonly activeTurnsByRunId = new Map<string, ActiveTurnTracker>()
   private runtimeBridge: HostRuntimeBridge | undefined
   private compactKeepRecentTurns = 2
+  private defaultPinRules: readonly DefaultPinRule[] | { get(): readonly DefaultPinRule[] | undefined } = normalizeDefaultPinRules(undefined)
   private hostInspector: HostSessionInspector | undefined
   private readonly logger: { warn(msg: string): void } | undefined
 
@@ -770,6 +775,21 @@ export class DshContextManager {
 
   setRuntimeBridge(bridge: HostRuntimeBridge): void {
     this.runtimeBridge = bridge
+  }
+
+  /** Change defaults for future message nodes without modifying existing pins; live sources are read on creation. */
+  setDefaultPinRules(rules: readonly DefaultPinRule[] | { get(): readonly DefaultPinRule[] | undefined } | undefined): void {
+    if (rules !== undefined && 'get' in rules) {
+      normalizeDefaultPinRules(rules.get())
+      this.defaultPinRules = rules
+    } else {
+      this.defaultPinRules = normalizeDefaultPinRules(rules)
+    }
+  }
+
+  private isPinnedByDefault(kind: ContextNodeKind): boolean {
+    const rules = 'get' in this.defaultPinRules ? normalizeDefaultPinRules(this.defaultPinRules.get()) : this.defaultPinRules
+    return rules.some((rule) => rule.kind === kind)
   }
 
   setCompactKeepRecentTurns(turns: number): void {
@@ -1069,7 +1089,7 @@ export class DshContextManager {
             kind: 'system',
             title: 'System Prompt',
             text: renderedSystemPrompt,
-            pinned: true,
+            pinned: this.isPinnedByDefault('system'),
           },
           {
             type: 'placement.append',
@@ -1247,6 +1267,7 @@ export class DshContextManager {
             type: 'node.create',
             id: nid,
             kind: classified.kind,
+            pinned: this.isPinnedByDefault(classified.kind),
             title: classified.title,
             text: classified.text,
             ...(classified.contentBlocks !== undefined ? { contentBlocks: classified.contentBlocks } : {}),
@@ -1342,6 +1363,7 @@ export class DshContextManager {
                 type: 'node.create',
                 id: nid,
                 ...atom,
+                pinned: this.isPinnedByDefault(atom.kind),
                 ...(atom.contentBlocks !== undefined
                   ? { contentBlocks: structuredClone(atom.contentBlocks) }
                   : {}),
@@ -1591,7 +1613,7 @@ export class DshContextManager {
         text: classified.text,
         origin,
         messageSource: classified.messageSource,
-        ...(classified.kind === 'user' ? { pinned: true } : {}),
+        pinned: this.isPinnedByDefault(classified.kind),
         ...(classified.messageRole !== undefined ? { messageRole: classified.messageRole } : {}),
         ...(classified.trigger ? { trigger: true } : {}),
         ...(classified.contentBlocks !== undefined ? { contentBlocks: classified.contentBlocks } : {}),
@@ -2140,6 +2162,7 @@ export class DshContextManager {
         type: 'node.create',
         id: nodeId,
         ...atom,
+        pinned: this.isPinnedByDefault(atom.kind),
         ...(atom.contentBlocks !== undefined ? { contentBlocks: structuredClone(atom.contentBlocks) } : {}),
       }))
       let movedActiveCursor = false
@@ -3254,7 +3277,8 @@ export class DshContextManager {
       throw new ContextConflictError(`Fold "${fid}" is not active on the current branch`)
     }
 
-    for (const tid of rawTargetIds) {
+    for (const rawTargetId of rawTargetIds) {
+      const tid = normalizeFoldTargetId(rawTargetId)
       const pIdx = placementEntryIdx.get(tid)
       if (pIdx !== undefined) {
         selectedEntryIndices.add(pIdx)
@@ -3400,11 +3424,13 @@ export class DshContextManager {
         `[summary (folded ${entry.slotId}, covers ${entry.state.aliveSourceCount}/${entry.state.totalSourceCount}): ${title}]`,
       ]
       if (summaryText.length > 0) lines.push(summaryText)
-      if (entry.state.pinnedSources.length > 0) {
+      const retained = [...walkFoldPins(entry.state)]
+      if (retained.length > 0) {
         lines.push('Retained pinned items inside this fold:')
-        for (const ps of entry.state.pinnedSources) {
+        for (const item of retained) {
           const prefix = annotatePinnedForTarget ? '[RETAIN-VERBATIM / PINNED] ' : '[PINNED] '
-          lines.push(`${prefix}${renderNodeRecursive(ps.nodeId, 1)}`)
+          const nodeId = item.kind === 'fold' ? item.state.summaryNodeId : item.source.nodeId
+          lines.push(`${prefix}${renderNodeRecursive(nodeId, 1)}`)
         }
       }
       return lines.join('\n')
@@ -3424,11 +3450,7 @@ export class DshContextManager {
         nestedSummaryCount += 1
         const summaryNode = graph.nodes[entry.summaryNodeId]
         const foldPinnedCount =
-          entry.state.pinnedSources.length > 0
-            ? entry.state.pinnedSources.length
-            : summaryNode?.pinned
-              ? 1
-              : 0
+          [...walkFoldPins(entry.state)].length + (summaryNode?.pinned ? 1 : 0)
         pinnedCount += foldPinnedCount
         const isFoldSummaryPinned = Boolean(summaryNode?.pinned)
         if (!isFoldSummaryPinned) replaceCount += 1
@@ -4413,43 +4435,19 @@ export class DshContextManager {
         const estimatedTokens = matItem?.estimatedTokens ?? estimateTokens(summaryText)
         const bodyFilePath = summaryNode.bodyFile ? join(store.dir, summaryNode.bodyFile) : undefined
 
-        const pinnedSourceByPlacementId = new Map(
-          foldState.pinnedSources.map((ps) => [ps.placementId, ps]),
-        )
-        const pinnedChildFoldById = new Map(
-          (foldState.pinnedChildFolds ?? []).map((cf) => [cf.foldId, cf]),
-        )
-
         const pinnedChildren: WorkspaceNodeView[] = []
-        if (foldState.pinnedOrder && foldState.pinnedOrder.length > 0) {
-          for (const item of foldState.pinnedOrder) {
-            if (item.kind === 'fold') {
-              const cfState = pinnedChildFoldById.get(item.foldId)
-              if (!cfState) continue
-              const nestedNode = buildFoldWorkspaceNode(cfState, graph.folds?.[item.foldId], false)
-              if (nestedNode) pinnedChildren.push(nestedNode)
-            } else {
-              const ps = pinnedSourceByPlacementId.get(item.placementId)
-              if (!ps || !graph.nodes[ps.nodeId]) continue
-              pinnedChildren.push(
-                buildNodeView(ps.nodeId, {
-                  placementId: ps.placementId,
-                  ...(ps.slotId !== undefined ? { slotId: ps.slotId } : {}),
-                  omitted: false,
-                }),
-              )
-            }
-          }
-        } else {
-          for (const ps of foldState.pinnedSources) {
+        for (const item of orderedFoldPins(foldState)) {
+          if (item.kind === 'fold') {
+            const nestedNode = buildFoldWorkspaceNode(item.state, graph.folds?.[item.state.foldId], false)
+            if (nestedNode) pinnedChildren.push(nestedNode)
+          } else {
+            const ps = item.source
             if (!graph.nodes[ps.nodeId]) continue
-            pinnedChildren.push(
-              buildNodeView(ps.nodeId, {
-                placementId: ps.placementId,
-                ...(ps.slotId !== undefined ? { slotId: ps.slotId } : {}),
-                omitted: false,
-              }),
-            )
+            pinnedChildren.push(buildNodeView(ps.nodeId, {
+              placementId: ps.placementId,
+              ...(ps.slotId !== undefined ? { slotId: ps.slotId } : {}),
+              omitted: false,
+            }))
           }
         }
 

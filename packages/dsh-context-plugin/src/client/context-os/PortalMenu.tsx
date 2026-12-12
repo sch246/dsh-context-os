@@ -15,7 +15,7 @@ import css from './ContextOS.module.css'
 export interface PortalMenuProps {
   readonly open: boolean
   readonly anchorEl: HTMLElement | null
-  readonly placement?: 'bottom-start' | 'bottom-end'
+  readonly placement?: 'bottom-start' | 'bottom-end' | 'left-start'
   readonly gap?: number
   readonly className?: string
   readonly ariaLabel?: string
@@ -64,17 +64,22 @@ export function PortalMenu({
       const vh = window.innerHeight
 
       let left = placement === 'bottom-end' ? rect.right - menuRect.width : rect.left
+      let top = placement === 'left-start' ? rect.top : rect.bottom + gap
+      if (placement === 'left-start') {
+        left = rect.left - menuRect.width - gap
+        if (left < VIEWPORT_PADDING) left = rect.right + gap
+      }
       left = Math.max(VIEWPORT_PADDING, Math.min(left, vw - menuRect.width - VIEWPORT_PADDING))
 
-      let top = rect.bottom + gap
       if (top + menuRect.height > vh - VIEWPORT_PADDING) {
         const above = rect.top - menuRect.height - gap
-        if (above >= VIEWPORT_PADDING) {
+        if (placement !== 'left-start' && above >= VIEWPORT_PADDING) {
           top = above
         } else {
           top = Math.max(VIEWPORT_PADDING, vh - menuRect.height - VIEWPORT_PADDING)
         }
       }
+      top = Math.max(VIEWPORT_PADDING, top)
 
       setPos({ top: Math.round(top), left: Math.round(left), ready: true })
     }
@@ -90,7 +95,11 @@ export function PortalMenu({
 
     window.addEventListener('scroll', handleScroll, true)
     window.addEventListener('resize', handleResize)
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updatePosition)
+    if (menuRef.current) observer?.observe(menuRef.current)
+    observer?.observe(anchorEl)
     return () => {
+      observer?.disconnect()
       window.removeEventListener('scroll', handleScroll, true)
       window.removeEventListener('resize', handleResize)
     }

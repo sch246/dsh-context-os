@@ -1,3 +1,6 @@
+import { DefaultPinSettings, type DefaultPinSettingsProps } from './DefaultPinSettings.tsx'
+import { zh as pinZh, en as pinEn } from './default-pin-settings-locales.ts'
+import { createHandleVisibilityPreference, HandleVisibilitySetting, type HandleVisibilitySettingProps } from './HandleVisibilitySetting.tsx'
 import { createContextOsChatExtension } from './context-os/ContextOsChatExtension.tsx'
 import type { ChatViewExtension } from './context-os/host-kit.tsx'
 import type { ComponentType } from 'react'
@@ -16,7 +19,7 @@ import type {
 } from './types.ts'
 
 export const name = '@dsh-external/dsh-context-os'
-export const inject = ['slots', 'sessions']
+export const inject = ['slots', 'sessions', 'locale']
 
 export const PANEL_ID = 'context-tree'
 const PANEL_ORDER = 20
@@ -378,6 +381,40 @@ function listWorkspaceSessionHints(
 }
 
 export function apply(ctx: ClientContextLike): void {
+  const locale = getService<{ register(namespace: string, dictionaries: Record<string, Record<string, string>>): () => void }>(ctx, 'locale')
+  if (locale) registerEffect(ctx, () => locale.register('contextOs.defaultPinRules', { zh: pinZh, en: pinEn }), 'dsh-context-os: pin-rule dictionaries')
+  ctx.slots.inject('plugins.row.config', () => ctx.slots.register<DefaultPinSettingsProps>({
+    name: 'plugins.row.config',
+    key: '@dsh-external/dsh-context-os#dsh-context-os',
+    locale: 'contextOs.defaultPinRules',
+  }, DefaultPinSettings))
+
+  const handleVisibility = createHandleVisibilityPreference()
+  registerEffect(ctx, () => {
+    if (typeof document === 'undefined') return
+    const root = document.documentElement
+    const previous = root.style.getPropertyValue('--dsh-context-supplemental-handle-opacity')
+    const sync = (): void => {
+      root.style.setProperty('--dsh-context-supplemental-handle-opacity', handleVisibility.getSnapshot() === 'always' ? '0.72' : '0')
+    }
+    sync()
+    const unsubscribe = handleVisibility.subscribe(sync)
+    return () => {
+      unsubscribe()
+      if (previous) root.style.setProperty('--dsh-context-supplemental-handle-opacity', previous)
+      else root.style.removeProperty('--dsh-context-supplemental-handle-opacity')
+    }
+  }, 'dsh-context-os: handle-visibility')
+  ctx.slots.inject('settings.general.item', () => ctx.slots.register<HandleVisibilitySettingProps>({
+    name: 'settings.general.item',
+    id: 'context-os-handle-visibility',
+    order: 30,
+    inject: () => ({
+      hooks: { visibility: handleVisibility },
+      setVisibility: (value: 'hover' | 'always') => handleVisibility.set(value),
+    }),
+  }, HandleVisibilitySetting))
+
   ctx.inject?.(['uiChatExtensions'], (scope) => {
     const registry = getService<{ register(extension: ChatViewExtension): () => void }>(scope, 'uiChatExtensions')
     if (!registry) throw new Error('uiChatExtensions service is unavailable in its injection scope')

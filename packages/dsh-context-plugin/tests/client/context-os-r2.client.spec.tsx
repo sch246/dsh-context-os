@@ -18,7 +18,6 @@ import { ContextInjectionRow } from './fixtures/host.tsx'
 import { MessageIconActions } from './fixtures/host.tsx'
 import { bindControlledDisclosure } from './fixtures/host.tsx'
 import { BlockEditor, GroupDraftEditor } from '../../src/client/context-os/BlockEditor.tsx'
-import { BranchDots } from '../../src/client/context-os/BranchDots.tsx'
 import { makeBlockCollapseKey } from '../../src/client/context-os/ContextBlock.tsx'
 import { EditActionCluster } from '../../src/client/context-os/EditActionCluster.tsx'
 import { filterRawChatView } from '../../src/client/context-os/raw-projection.ts'
@@ -354,31 +353,7 @@ describe('ContextOS R2 UI architecture', () => {
     })
   })
 
-  describe('R2-11: Minimal BranchDots & MessageIconActions slot ordering', () => {
-    it('renders only dots without arrows or 1/2 counter and supports keyboard navigation', () => {
-      const onSelectTip = vi.fn()
-      const { container } = render(
-        <BranchDots
-          siblings={{
-            parentId: 'p0',
-            activeIndex: 0,
-            total: 2,
-            items: [
-              { id: 's1', nodeId: 'n1', title: '一', tipPlacementId: 'tip-1' },
-              { id: 's2', nodeId: 'n2', title: '二', tipPlacementId: 'tip-2' },
-            ],
-          }}
-          onSelectTip={onSelectTip}
-        />,
-      )
-      expect(container.textContent).toBe('')
-      const tabs = screen.getAllByRole('tab')
-      expect(tabs).toHaveLength(2)
-      expect(tabs[0]!.getAttribute('aria-selected')).toBe('true')
-      fireEvent.keyDown(screen.getByRole('tablist'), { key: 'ArrowRight' })
-      expect(onSelectTip).toHaveBeenCalledWith('tip-2')
-    })
-
+  describe('R2-11: MessageIconActions slot ordering', () => {
     it('places leadingActions before clock/copy and trailingActions after endInfo', () => {
       const { container } = render(
         <MessageIconActions

@@ -3,6 +3,7 @@ import { render } from './fixtures/render.tsx'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
+import { NativeLeadingHandle } from './fixtures/leading-handle.tsx'
 import { makeTranslate } from './fixtures/locale.ts'
 import { zh as commonZh } from './fixtures/common-zh.ts'
 import { en as commonEn } from './fixtures/common-en.ts'
@@ -26,7 +27,6 @@ import {
 import { deriveFallbackRawProjection, filterRawChatView } from '../../src/client/context-os/raw-projection.ts'
 import { extractVisibleScrollOrder, reconcileContextFlowItems, type ReconciledFlowItem } from '../../src/client/context-os/reconcile-step.ts'
 import { Seam } from '../../src/client/context-os/Seam.tsx'
-import { SummarizeDialog } from '../../src/client/context-os/SummarizeDialog.tsx'
 import type { ChainNodeView, RawBranchProjection, WorkspaceViewState } from '../../src/client/context-os/types.ts'
 import { en, zh } from './fixtures/locale.ts'
 
@@ -236,136 +236,6 @@ function renderContextFlowHarness(
 }
 
 describe('ContextOS R3 Stage ① + ②', () => {
-  describe('P0: SummarizeDialog error diagnostics, empty-output guard & all-pinned notice', () => {
-    it('shows backend error code + diagnostics, preserves draft & instruction, and allows retry', async () => {
-      const fetchMock = vi.fn()
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              ok: false,
-              error: '模型因思考预算耗尽未输出正文',
-              code: 'LLM_TRUNCATED',
-              diagnostics: { provider: 'deepseek', model: 'deepseek-reasoner', finishReason: 'length', textChars: 0 },
-            }),
-            { status: 502, headers: { 'Content-Type': 'application/json' } },
-          ),
-        )
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              ok: true,
-              suggestedTitle: '重试后的摘要',
-              summaryText: '有效摘要正文内容',
-              skippedPinnedCount: 0,
-              targetCount: 2,
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          ),
-        )
-      vi.stubGlobal('fetch', fetchMock)
-
-      render(
-        <SummarizeDialog
-          sessionId="sess-1"
-          placementIds={['pl-1', 'pl-2']}
-          pinnedCount={0}
-          onCancel={vi.fn()}
-          onConfirmFold={vi.fn().mockResolvedValue(undefined)}
-        />,
-      )
-
-      const instructionInput = screen.getByPlaceholderText(/保留关键文件路径/) as HTMLInputElement
-      const titleInput = screen.getByPlaceholderText(/可手动填写或由 AI 自动填充/) as HTMLInputElement
-      const summaryTextarea = screen.getByPlaceholderText(/直接编写摘要/) as HTMLTextAreaElement
-
-      fireEvent.change(instructionInput, { target: { value: '保留所有接口签名' } })
-      fireEvent.change(titleInput, { target: { value: '手工草稿标题' } })
-      fireEvent.change(summaryTextarea, { target: { value: '手工草稿正文' } })
-
-      fireEvent.click(screen.getByRole('button', { name: /AI 上下文摘要/ }))
-
-      await waitFor(() => {
-        const alert = screen.getByRole('alert')
-        expect(alert.getAttribute('data-summarize-error-code')).toBe('LLM_TRUNCATED')
-        expect(alert.textContent).toContain('模型输出截断')
-        expect(alert.textContent).toContain('模型因思考预算耗尽未输出正文')
-        expect(alert.textContent).toContain('deepseek/deepseek-reasoner')
-      })
-
-      // Drafts and instruction are preserved untouched on error
-      expect(instructionInput.value).toBe('保留所有接口签名')
-      expect(titleInput.value).toBe('手工草稿标题')
-      expect(summaryTextarea.value).toBe('手工草稿正文')
-
-      // Retry button inside error banner recovers cleanly without locking the dialog
-      fireEvent.click(screen.getByRole('button', { name: '重试' }))
-
-      await waitFor(() => {
-        expect(titleInput.value).toBe('重试后的摘要')
-        expect(summaryTextarea.value).toBe('有效摘要正文内容')
-      })
-      expect(screen.queryByRole('alert')).toBeNull()
-    })
-
-    it('rejects unexpected empty summaryText and preserves user draft', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue(
-          new Response(
-            JSON.stringify({
-              ok: true,
-              suggestedTitle: '空摘要',
-              summaryText: '   ',
-              skippedPinnedCount: 0,
-              targetCount: 1,
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          ),
-        ),
-      )
-
-      render(
-        <SummarizeDialog
-          sessionId="sess-1"
-          placementIds={['pl-1']}
-          pinnedCount={0}
-          onCancel={vi.fn()}
-          onConfirmFold={vi.fn().mockResolvedValue(undefined)}
-        />,
-      )
-
-      const summaryTextarea = screen.getByPlaceholderText(/直接编写摘要/) as HTMLTextAreaElement
-      fireEvent.change(summaryTextarea, { target: { value: '我的已有笔记' } })
-      fireEvent.click(screen.getByRole('button', { name: /AI 上下文摘要/ }))
-
-      await waitFor(() => {
-        const alert = screen.getByRole('alert')
-        expect(alert.getAttribute('data-summarize-error-code')).toBe('EMPTY_OUTPUT')
-      })
-      expect(summaryTextarea.value).toBe('我的已有笔记')
-    })
-
-    it('keeps generate and confirm enabled when all selected items are pinned (pinned items preserved in fold header)', () => {
-      render(
-        <SummarizeDialog
-          sessionId="sess-1"
-          placementIds={['pl-1', 'pl-2']}
-          pinnedCount={2}
-          onCancel={vi.fn()}
-          onConfirmFold={vi.fn().mockResolvedValue(undefined)}
-        />,
-      )
-
-      const notice = screen.getByRole('status')
-      expect(notice.getAttribute('data-summarize-pinned-preserved')).toBe('true')
-      expect(notice.textContent).toContain('选区内包含 2 个已钉住项')
-      expect((screen.getByRole('button', { name: /AI 上下文摘要/ }) as HTMLButtonElement).disabled).toBe(false)
-      const summaryTextarea = screen.getByPlaceholderText(/直接编写摘要/) as HTMLTextAreaElement
-      fireEvent.change(summaryTextarea, { target: { value: '脉络摘要正文' } })
-      expect((screen.getByRole('button', { name: '确认折叠' }) as HTMLButtonElement).disabled).toBe(false)
-    })
-  })
-
   describe('U1: Group edit entry & nested sub-group GroupDraftEditor', () => {
     it('renders Save-only footer for nested GroupDraftEditor and 2x2 matrix for top-level', () => {
       const onCommit = vi.fn()
@@ -1238,49 +1108,6 @@ describe('ContextOS R3 Stage ① + ②', () => {
       expect(rail.textContent).toContain('1')
     })
 
-    it('P1 #7: SummarizeDialog rejects bare TITLE-only summaryText and disables confirm for header-only body', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue(
-          new Response(
-            JSON.stringify({
-              ok: true,
-              suggestedTitle: 'default',
-              summaryText: 'TITLE: Only title\n',
-              skippedPinnedCount: 0,
-              targetCount: 1,
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          ),
-        ),
-      )
-
-      render(
-        <SummarizeDialog
-          sessionId="sess-1"
-          placementIds={['pl-1']}
-          pinnedCount={0}
-          onCancel={vi.fn()}
-          onConfirmFold={vi.fn().mockResolvedValue(undefined)}
-        />,
-      )
-
-      const textarea = screen.getByPlaceholderText(/直接编写摘要/) as HTMLTextAreaElement
-      const confirmBtn = screen.getByRole('button', { name: '确认折叠' }) as HTMLButtonElement
-
-      fireEvent.change(textarea, { target: { value: 'TITLE: Only title' } })
-      expect(confirmBtn.disabled).toBe(true)
-
-      fireEvent.change(textarea, { target: { value: '保留原草稿' } })
-      expect(confirmBtn.disabled).toBe(false)
-
-      fireEvent.click(screen.getByRole('button', { name: /AI 上下文摘要/ }))
-      await waitFor(() => {
-        expect(screen.getByRole('alert').getAttribute('data-summarize-error-code')).toBe('EMPTY_OUTPUT')
-      })
-      expect(textarea.value).toBe('保留原草稿')
-    })
-
     it('P2 #12: batch pin submits deduplicated ops in one atomic request with expectedRevision', async () => {
       const a = makeChainNode({ placementId: 'pl-1', nodeId: 'shared-id', kind: 'note', title: 'A', body: { text: 'a' } })
       const b = makeChainNode({ placementId: 'pl-2', nodeId: 'shared-id', kind: 'note', title: 'A2', body: { text: 'a' } })
@@ -1301,7 +1128,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
 
       const rail = container.querySelector('[data-temp-selection-rail="true"]') as HTMLElement
       fireEvent.click(rail.querySelector('button')!)
-      fireEvent.click(screen.getByRole('menuitem', { name: /钉住保护/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: /钉住/ }))
 
       await waitFor(() => {
         expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -2064,7 +1891,14 @@ describe('ContextOS R3 Stage ① + ②', () => {
 
     it('renders [reasoning, assistant, tool-pair #1, tool-pair #2] with independent handles, hover outlines, edit and delete controls', () => {
       const chain = buildAtomicStepChain()
-      const { container } = renderContextFlowHarness(chain)
+      const flow = buildContextFlowHarnessElement(chain)
+      const renderNativeSlot: ChatFlowSlotProps['renderSlot'] = (slot, owner, options) => (
+        <>
+          {owner.leadingHandle && <NativeLeadingHandle options={owner.leadingHandle} name={options.entryKey} />}
+          {flow.props.renderSlot(slot, owner, options)}
+        </>
+      )
+      const { container } = render(<ContextFlow {...flow.props} renderSlot={renderNativeSlot} />)
 
       const reasoningBlock = container.querySelector('[data-context-node="n-r1"]') as HTMLElement
       const assistantBlock = container.querySelector('[data-context-node="n-a1"]') as HTMLElement
@@ -2076,10 +1910,13 @@ describe('ContextOS R3 Stage ① + ②', () => {
       expect(tp1Block.getAttribute('data-context-kind')).toBe('tool-pair')
       expect(tp2Block.getAttribute('data-context-kind')).toBe('tool-pair')
 
-      // Every atomic row has its own left sticky handle rail
-      for (const blk of [reasoningBlock, assistantBlock, tp1Block, tp2Block]) {
-        expect(blk.querySelector('[data-handle-rail="true"]')).not.toBeNull()
+      // Native type icons own their handles; the assistant keeps its supplemental plugin rail.
+      for (const blk of [reasoningBlock, tp1Block, tp2Block]) {
+        expect(blk.querySelector('[data-handle-rail="true"]')).toBeNull()
+        expect(blk.querySelectorAll('[data-leading-handle]')).toHaveLength(1)
       }
+      expect(assistantBlock.querySelector('[data-handle-rail="true"]')).not.toBeNull()
+      expect(assistantBlock.querySelector('[data-leading-handle]')).toBeNull()
 
       // Native slots: reasoning carries only reasoning block; assistant carries only text block; each tool-pair renders its own callId
       const reasoningBody = reasoningBlock.querySelector('[data-testid="assistant-body"]') as HTMLElement
@@ -4184,7 +4021,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       // 3. Pin itemA via its real handle menu while group edit stays open -> real node.setPinned, rev 3 -> 4
       const itemAHandle = container.querySelector('[data-context-node="n-live-a"] [aria-label*="上下文把手"]') as HTMLButtonElement
       fireEvent.contextMenu(itemAHandle)
-      fireEvent.click(screen.getByRole('menuitem', { name: /钉住保护/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: /钉住/ }))
 
       await waitFor(() => {
         expect(fetchMock).toHaveBeenCalledTimes(3)
@@ -4199,7 +4036,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       // 4. Open summarize dialog directly from the group's own left handle while editing (and close it to continue)
       const groupHandle = container.querySelector('[data-context-node="n-live-grp"] > div [aria-label*="上下文把手"]') as HTMLButtonElement
       fireEvent.contextMenu(groupHandle)
-      fireEvent.click(screen.getByRole('menuitem', { name: /总结/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
       expect(screen.getByRole('dialog')).toBeTruthy()
       fireEvent.keyDown(window, { key: 'Escape' })
       expect(container.querySelector('[data-group-edit-frame="true"]')).not.toBeNull()

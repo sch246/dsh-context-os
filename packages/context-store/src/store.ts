@@ -1,3 +1,4 @@
+import { normalizeFoldTargetId } from './fold-content.ts'
 import { randomUUID } from 'node:crypto'
 import {
   existsSync,
@@ -4655,7 +4656,8 @@ export class ContextWorkspaceStore {
         const matchedIndices: number[] = []
         const seenIdx = new Set<number>()
         const explicitOrderProvided = Boolean(op.targetIds?.length) || !(op.foldIds && op.foldIds.length > 0)
-        for (const tid of rawTargetIds) {
+        for (const rawTargetId of rawTargetIds) {
+          const tid = normalizeFoldTargetId(rawTargetId)
           const idx = entryIdxByPlacementId.get(tid) ?? entryIdxByFoldId.get(tid)
           if (idx === undefined) {
             if (!nextGraph.placements[tid] && !nextGraph.folds?.[tid]) {

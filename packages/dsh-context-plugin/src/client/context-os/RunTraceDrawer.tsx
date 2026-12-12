@@ -166,7 +166,7 @@ export function RunTraceDrawer({ sessionId, onClose }: RunTraceDrawerProps): Rea
 
           {!selectedId && !loading && traces.length === 0 && (
             <div className={css.drawerEmpty}>
-              暂无执行轨迹记录（模型调用后自动写入只读快照）
+              暂无执行轨迹
             </div>
           )}
 

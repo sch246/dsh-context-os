@@ -1,5 +1,6 @@
 /** Independent chat extension host contract and faithful fallback utilities. */
 import { createContext, useContext, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import type { LeadingHandleOptions } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ComponentType, ReactElement, ReactNode, RefObject } from 'react'
 import type { ChatNode, ToolArgs, ToolCallBlock, RunningToolCall, ProcessActivity, ProcessActivitySummary, RunningProcessActivity, KnownContextForm, ContextProducerView, ChatSnapshot, ChatNodeStore, ChatNodeProcessSource, ChatNodeSource, ChatTurnProcessPresentation, ChatConversationViewNode, TurnNavigationItem, TurnRailItem, ConversationGroupedView, ConversationGroupData, GroupKey, GroupSnapshot, RenderEntry, MessageImageLoader, PendingSubmission, PendingSteeringInput, ConversationLocationDataStore, ConversationTurnDataMap, UserContentData, CompactionSummaryNode, ObservableSnapshot } from './host-data.ts'
 import type { WorkspaceViewState } from './types.ts'
@@ -1094,6 +1095,7 @@ export interface ChatNodeOwnerProps {
   tailActionsReveal?: 'always' | 'hover'
   disclosureOpen?: boolean
   onDisclosureOpenChange?: (open: boolean) => void
+  leadingHandle?: LeadingHandleOptions | undefined
 }
 export interface ChatStoreState {
   turnProcesses: { readonly turn: number; readonly answerStep: number; readonly collapsed?: true }[]
