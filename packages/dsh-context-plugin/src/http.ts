@@ -1,3 +1,4 @@
+import { estimateEditBudget, isNestedTruncation, EditBudgetExceededError, type EditBudgetFacts } from './edit-budget.ts'
 import { randomUUID } from 'node:crypto'
 import {
   ContextConflictError,
@@ -16,6 +17,7 @@ import {
   ContextForbiddenError,
   ContextSummarizeError,
   type DshContextManager,
+  type SummarizeTargetInput,
   type HostSessionMetadata,
   type WorkspaceSessionHint,
 } from './manager.ts'
@@ -293,6 +295,7 @@ export interface HostToolSchemaEntry {
 }
 
 export interface HostRuntimeBridge {
+  getEditBudgetFacts?: (sessionId: string) => Promise<EditBudgetFacts | undefined>
   getAgent?: (sessionId: string) => {
     id: string
     status?: string
@@ -716,9 +719,27 @@ export function registerContextHttpRoutes(
     const store = manager.getStore(body.sessionId)
     const ops = body.ops ?? (body.op ? [body.op] : [])
     if (ops.length === 0) throw new Error('Missing op or ops')
-    const res = store.applyOps(ops, {
-      ...(typeof body.expectedRevision === 'number' ? { expectedRevision: body.expectedRevision } : {}),
-    })
+    if (ops.some(op => ['range.fold', 'range.unfold'].includes(op.type))) {
+      return jsonResponse({ ok: false, error: '旧压缩操作已停用，请刷新页面后重新选择。' }, 409)
+    }
+    const guardCut = ops.some(op => isNestedTruncation(op))
+    const facts = guardCut ? await runtime.getEditBudgetFacts?.(body.sessionId) : undefined
+    let editBudget: ReturnType<typeof estimateEditBudget> | undefined
+    let res: ReturnType<typeof store.applyOps>
+    try {
+      res = store.applyOps(ops, {
+        ...(typeof body.expectedRevision === 'number' ? { expectedRevision: body.expectedRevision } : {}),
+        ...(guardCut ? {
+          inspectCandidate: ({ materializeBefore, materializeAfter }) => {
+            editBudget = estimateEditBudget(materializeBefore(), materializeAfter(), facts)
+            if (editBudget.status === 'exceeded') throw new EditBudgetExceededError(editBudget)
+          },
+        } : {}),
+      })
+    } catch (error) {
+      if (!(error instanceof EditBudgetExceededError)) throw error
+      return jsonResponse({ ok: false, code: 'EDIT_BUDGET_EXCEEDED', error: error.message, budget: editBudget }, 409)
+    }
     if (opsTriggerUserNavigation(ops)) {
       manager.notifyUserNavigation(body.sessionId)
     }
@@ -726,17 +747,12 @@ export function registerContextHttpRoutes(
       ok: true,
       createdId: res.createdId,
       createdIds: res.createdIds,
+      ...(editBudget ? { editBudget } : {}),
       ...(res.meta !== undefined ? { meta: res.meta } : {}),
       ...(res.meta?.removedCount !== undefined ? { removedCount: res.meta.removedCount } : {}),
       ...(res.meta?.skippedPinnedCount !== undefined ? { skippedPinnedCount: res.meta.skippedPinnedCount } : {}),
       ...(res.meta?.dissolvedGroup !== undefined ? { dissolvedGroup: res.meta.dissolvedGroup } : {}),
-      ...(res.meta?.foldId !== undefined ? { foldId: res.meta.foldId } : {}),
-      ...(res.meta?.summaryNodeId !== undefined ? { summaryNodeId: res.meta.summaryNodeId } : {}),
-      ...(res.meta?.pinnedCount !== undefined ? { pinnedCount: res.meta.pinnedCount } : {}),
-      ...(res.meta?.coveredCount !== undefined ? { coveredCount: res.meta.coveredCount } : {}),
       ...(res.meta?.restoredCount !== undefined ? { restoredCount: res.meta.restoredCount } : {}),
-      ...(res.meta?.missingSourceCount !== undefined ? { missingSourceCount: res.meta.missingSourceCount } : {}),
-      ...(res.meta?.unfoldedFoldId !== undefined ? { unfoldedFoldId: res.meta.unfoldedFoldId } : {}),
       state: manager.getWorkspaceViewState(body.sessionId),
     })
   })
@@ -763,42 +779,6 @@ export function registerContextHttpRoutes(
       ...(body.respectPinned !== undefined ? { respectPinned: body.respectPinned } : {}),
     })
     return jsonResponse({ ok: true, plan })
-  })
-
-  // POST /api/context-os.fold-peek  body: { sessionId, foldId, offset?, limit? }
-  mount('/api/context-os.fold-peek', ['POST'], async (req) => {
-    const body = await readJsonBody<{
-      sessionId?: string
-      foldId?: string
-      offset?: number
-      limit?: number
-    }>(req)
-    if (!body.sessionId) throw new Error('Missing sessionId')
-    if (typeof body.foldId !== 'string' || body.foldId.trim().length === 0) {
-      throw new Error('Missing foldId')
-    }
-    if (!manager.hasWorkspace(body.sessionId)) {
-      return jsonResponse({ ok: false, error: 'Workspace not initialized' }, 404)
-    }
-    let offset: number | undefined
-    if (body.offset !== undefined) {
-      if (typeof body.offset !== 'number' || !Number.isFinite(body.offset) || body.offset < 0) {
-        throw new Error(`Invalid offset "${String(body.offset)}"`)
-      }
-      offset = Math.floor(body.offset)
-    }
-    let limit: number | undefined
-    if (body.limit !== undefined) {
-      if (typeof body.limit !== 'number' || !Number.isFinite(body.limit) || body.limit < 1) {
-        throw new Error(`Invalid limit "${String(body.limit)}"`)
-      }
-      limit = Math.floor(body.limit)
-    }
-    const peek = manager.peekFold(body.sessionId, body.foldId.trim(), {
-      ...(offset !== undefined ? { offset } : {}),
-      ...(limit !== undefined ? { limit } : {}),
-    })
-    return jsonResponse({ ok: true, peek })
   })
 
   // GET /api/context-os.tools(?sessionId=...)  read-only list of host-registered tool schemas
@@ -1171,12 +1151,24 @@ export function registerContextHttpRoutes(
       : jsonResponse({ ok: false, code: 'NO_MODEL_AVAILABLE', error: '未检测到可用模型，请先为会话选择模型' }, 400)
   })
 
+  mount('/api/context-os.compress-preview', ['POST'], async (req, url) => {
+    const body = await readJsonBody<WriteGuardPayload & SummarizeTargetInput & { sessionId?: string }>(req)
+    if (!body.sessionId) throw new Error('Missing sessionId')
+    const denied = await checkAcpExclusion(manager, runtime, body.sessionId, url, body, 'ACP 外部代理会话不支持压缩')
+    if (denied) return denied
+    return jsonResponse({ ok: true, ...manager.previewCompression(body.sessionId, body) })
+  })
+
   // POST /api/context-os.summarize  generate contextual summary using full effective context (prefix + target + suffix)
   mount('/api/context-os.summarize', ['POST'], async (req, url) => {
     const body = await readJsonBody<
       WriteGuardPayload & {
         sessionId?: string
         placementIds?: string[]
+        expectedRevision?: number
+        ownerPlacementId?: string
+        containerPath?: ChildStepRef[]
+        childSteps?: ChildStepRef[]
         foldIds?: string[]
         targetIds?: string[]
         instruction?: string
@@ -1184,9 +1176,10 @@ export function registerContextHttpRoutes(
     >(req)
     if (!body.sessionId) throw new Error('Missing sessionId')
     const hasPlacementIds = Array.isArray(body.placementIds) && body.placementIds.length > 0
-    const hasFoldIds = Array.isArray(body.foldIds) && body.foldIds.length > 0
-    const hasTargetIds = Array.isArray(body.targetIds) && body.targetIds.length > 0
-    if (!hasPlacementIds && !hasFoldIds && !hasTargetIds) {
+    if (body.foldIds?.length || body.targetIds?.length) {
+      return jsonResponse({ ok: false, error: '旧压缩选区已停用，请刷新页面后重新选择。' }, 409)
+    }
+    if (!body.ownerPlacementId && !hasPlacementIds) {
       throw new Error('Missing placementIds')
     }
     const denied = await checkAcpExclusion(
@@ -1206,9 +1199,9 @@ export function registerContextHttpRoutes(
     let built: ReturnType<DshContextManager['buildSummarizeMessages']>
     try {
       built = manager.buildSummarizeMessages(body.sessionId, {
+        ...(body.expectedRevision !== undefined ? { expectedRevision: body.expectedRevision } : {}),
+        ...(body.ownerPlacementId ? { ownerPlacementId: body.ownerPlacementId, containerPath: body.containerPath ?? [], childSteps: body.childSteps ?? [] } : {}),
         ...(hasPlacementIds ? { placementIds: body.placementIds! } : {}),
-        ...(hasFoldIds ? { foldIds: body.foldIds! } : {}),
-        ...(hasTargetIds ? { targetIds: body.targetIds! } : {}),
         ...(body.instruction !== undefined ? { instruction: body.instruction } : {}),
       })
     } catch (error) {

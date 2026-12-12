@@ -120,6 +120,28 @@ export function validateToolPairBody(nodeId: string, pair: ToolPairBody): string
   return issues
 }
 
+export const LEGACY_COMPRESSION_MESSAGE = 'Legacy fold/view data requires offline conversion before it can be opened'
+
+export function hasLegacyViewCursor(cursor: unknown): boolean {
+  return !!cursor && typeof cursor === 'object' && 'viewVersionId' in cursor && cursor.viewVersionId != null
+}
+
+function hasLegacyCompression(graph: ContextWorkspaceGraph): boolean {
+  const legacy = graph as ContextWorkspaceGraph & {
+    folds?: Record<string, unknown>
+    viewCommits?: Record<string, unknown>
+    branchHeads?: Record<string, { viewVersionId?: unknown }>
+  }
+  return Object.keys(legacy.folds ?? {}).length > 0
+    || Object.keys(legacy.viewCommits ?? {}).length > 0
+    || Object.values(legacy.branchHeads ?? {}).some(hasLegacyViewCursor)
+    || hasLegacyViewCursor(graph.activeCursor)
+    || Object.values(graph.placements).some((placement) => (
+      placement && 'foldedPlacementIds' in placement && Array.isArray(placement.foldedPlacementIds)
+      && placement.foldedPlacementIds.length > 0
+    ))
+}
+
 export function validateWorkspaceGraph(
   graph: ContextWorkspaceGraph,
   readBody?: (nodeId: string) => LoadedNodeContent | undefined,
@@ -156,6 +178,8 @@ export function validateWorkspaceGraph(
   if (issues.length > 0) {
     throw new ContextValidationError(issues)
   }
+
+  if (hasLegacyCompression(graph)) throw new ContextValidationError([LEGACY_COMPRESSION_MESSAGE])
 
   const seenSlotIds = new Map<string, string>()
   const checkSlotId = (slotId: unknown, owner: string): void => {
@@ -233,6 +257,39 @@ export function validateWorkspaceGraph(
         }
         for (let i = 0; i < node.childSlotIds.length; i += 1) {
           checkSlotId(node.childSlotIds[i], `container "${id}" child[${i}]`)
+        }
+      }
+    }
+    if (node.compression !== undefined) {
+      const compression = node.compression
+      const owner = `container "${id}" compression`
+      if (node.kind !== 'container') {
+        issues.push(`non-container node "${id}" cannot define compression`)
+      } else if (!compression || typeof compression !== 'object' || Array.isArray(compression)) {
+        issues.push(`${owner} must be an object`)
+      } else {
+        const slots = Array.isArray(node.childSlotIds) ? node.childSlotIds : []
+        const children = Array.isArray(node.children) ? node.children : []
+        if (!isValidSlotId(compression.summarySlotId) || compression.summarySlotId !== slots[0]) {
+          issues.push(`${owner} summarySlotId must reference its first child slot`)
+        } else if (graph.nodes[children[0]!]?.kind !== 'context') {
+          issues.push(`${owner} summarySlotId must reference a context node`)
+        }
+        if (!Array.isArray(compression.frozenSlotIds) || compression.frozenSlotIds.length === 0) {
+          issues.push(`${owner} frozenSlotIds must be a non-empty array`)
+        } else {
+          const directSlots = new Set(slots)
+          const seen = new Set<string>()
+          for (const frozenSlotId of compression.frozenSlotIds) {
+            if (!isValidSlotId(frozenSlotId) || !directSlots.has(frozenSlotId)) {
+              issues.push(`${owner} frozenSlotId "${String(frozenSlotId)}" must reference a direct child slot`)
+            } else if (frozenSlotId === compression.summarySlotId) {
+              issues.push(`${owner} cannot freeze its summary slot "${frozenSlotId}"`)
+            } else if (seen.has(frozenSlotId)) {
+              issues.push(`${owner} has duplicate frozenSlotId "${frozenSlotId}"`)
+            }
+            seen.add(frozenSlotId)
+          }
         }
       }
     }
@@ -364,138 +421,12 @@ export function validateWorkspaceGraph(
     }
   }
 
-  // Validate folds (if present)
-  if (graph.folds !== undefined) {
-    if (!graph.folds || typeof graph.folds !== 'object') {
-      issues.push('graph.folds must be an object')
-    } else {
-      for (const [id, fold] of Object.entries(graph.folds)) {
-        if (!fold || typeof fold !== 'object') {
-          issues.push(`fold "${id}" must be an object`)
-          continue
-        }
-        if (fold.id !== id) {
-          issues.push(`fold key "${id}" does not match fold.id "${fold.id}"`)
-        }
-        if (!graph.nodes[fold.summaryNodeId]) {
-          issues.push(`fold "${id}" references missing summary node "${fold.summaryNodeId}"`)
-        }
-        if (fold.slotId !== undefined) {
-          checkSlotId(fold.slotId, `fold "${id}"`)
-        }
-        if (!Array.isArray(fold.sources)) {
-          issues.push(`fold "${id}" sources must be an array`)
-        }
-        if (fold.childFoldIds !== undefined) {
-          if (!Array.isArray(fold.childFoldIds)) {
-            issues.push(`fold "${id}" childFoldIds must be an array`)
-          } else {
-            for (const childFoldId of fold.childFoldIds) {
-              if (typeof childFoldId !== 'string' || !graph.folds[childFoldId]) {
-                issues.push(`fold "${id}" references missing child fold "${String(childFoldId)}"`)
-              } else if (childFoldId === id) {
-                issues.push(`fold "${id}" cannot reference itself in childFoldIds`)
-              }
-            }
-          }
-        }
-      }
-
-      // Detect fold DAG cycles
-      const foldVisit = new Map<string, 'visiting' | 'done'>()
-      const visitFold = (fid: string): void => {
-        const state = foldVisit.get(fid)
-        if (state === 'done') return
-        if (state === 'visiting') {
-          issues.push(`fold childFoldIds cycle detected at "${fid}"`)
-          return
-        }
-        foldVisit.set(fid, 'visiting')
-        const f = graph.folds?.[fid]
-        if (Array.isArray(f?.childFoldIds)) {
-          for (const childId of f.childFoldIds) {
-            if (typeof childId === 'string' && graph.folds?.[childId]) {
-              visitFold(childId)
-            }
-          }
-        }
-        foldVisit.set(fid, 'done')
-      }
-      for (const fid of Object.keys(graph.folds)) {
-        visitFold(fid)
-      }
-    }
-  }
-
-  // Validate viewCommits (if present)
-  if (graph.viewCommits !== undefined) {
-    if (!graph.viewCommits || typeof graph.viewCommits !== 'object') {
-      issues.push('graph.viewCommits must be an object')
-    } else {
-      for (const [id, vc] of Object.entries(graph.viewCommits)) {
-        if (!vc || typeof vc !== 'object') {
-          issues.push(`viewCommit "${id}" must be an object`)
-          continue
-        }
-        if (vc.id !== id) {
-          issues.push(`viewCommit key "${id}" does not match viewCommit.id "${vc.id}"`)
-        }
-        if (vc.kind !== 'fold' && vc.kind !== 'unfold') {
-          issues.push(`viewCommit "${id}" has invalid kind "${String(vc.kind)}"`)
-        }
-        if (!graph.folds?.[vc.foldId]) {
-          issues.push(`viewCommit "${id}" references missing fold "${vc.foldId}"`)
-        }
-        if (vc.parentId !== null && !graph.viewCommits[vc.parentId]) {
-          issues.push(`viewCommit "${id}" references missing parent commit "${vc.parentId}"`)
-        }
-        const seen = new Set<string>([id])
-        let cur = vc.parentId
-        while (cur !== null) {
-          if (seen.has(cur)) {
-            issues.push(`viewCommit parent cycle detected involving "${id}"`)
-            break
-          }
-          seen.add(cur)
-          cur = graph.viewCommits[cur]?.parentId ?? null
-        }
-      }
-    }
-  }
-
-  // Validate branchHeads (if present)
-  if (graph.branchHeads !== undefined) {
-    if (!graph.branchHeads || typeof graph.branchHeads !== 'object') {
-      issues.push('graph.branchHeads must be an object')
-    } else {
-      for (const [tipId, head] of Object.entries(graph.branchHeads)) {
-        if (!head || typeof head !== 'object') {
-          issues.push(`branchHead "${tipId}" must be an object`)
-          continue
-        }
-        if (head.tipPlacementId !== tipId) {
-          issues.push(`branchHead key "${tipId}" does not match tipPlacementId "${head.tipPlacementId}"`)
-        }
-        if (head.viewVersionId !== null && !graph.viewCommits?.[head.viewVersionId]) {
-          issues.push(`branchHead "${tipId}" references missing viewCommit "${head.viewVersionId}"`)
-        }
-      }
-    }
-  }
-
   // Validate activeCursor
   if (!graph.activeCursor || typeof graph.activeCursor !== 'object') {
     issues.push('graph.activeCursor is required')
   } else if (graph.activeCursor.kind === 'placement') {
     if (!graph.placements[graph.activeCursor.placementId]) {
       issues.push(`activeCursor references missing placement "${graph.activeCursor.placementId}"`)
-    }
-    if (
-      graph.activeCursor.viewVersionId !== undefined
-      && graph.activeCursor.viewVersionId !== null
-      && !graph.viewCommits?.[graph.activeCursor.viewVersionId]
-    ) {
-      issues.push(`activeCursor references missing viewCommit "${graph.activeCursor.viewVersionId}"`)
     }
   } else if (graph.activeCursor.kind === 'slice') {
     if (!graph.slices[graph.activeCursor.sliceId]) {

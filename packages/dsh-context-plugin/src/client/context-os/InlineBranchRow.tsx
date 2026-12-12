@@ -33,7 +33,6 @@ export interface InlineBranchRowProps {
   readonly activeIndex: number
   readonly disabled?: boolean
   /** Optional fold ID when rendered inside/under a compression fold block. */
-  readonly foldId?: string
   /** Optional fork node title for accessible labels and tooltips. */
   readonly forkTitle?: string
   /** Visual density: compact when stacked under a collapsed fold header rule or inside fold slots. */
@@ -65,7 +64,6 @@ export function InlineBranchRow({
   items,
   activeIndex,
   disabled = false,
-  foldId,
   forkTitle,
   compact = false,
 }: InlineBranchRowProps): ReactElement | null {
@@ -112,11 +110,11 @@ export function InlineBranchRow({
       window.clearTimeout(timer)
       cleanup()
     }
-  }, [forkPlacementId, compact, foldId, flipRegistry, branchSwitch])
+  }, [forkPlacementId, compact, flipRegistry, branchSwitch])
 
   if (count <= 1) return null
 
-  const forkResolution = resolveForkHighlight(highlightState, forkPlacementId, foldId)
+  const forkResolution = resolveForkHighlight(highlightState, forkPlacementId)
 
   // Monotonic single-axis track coordinate:
   // - idle:     centered on `safeActiveIndex`, dot `safeActiveIndex` lit
@@ -131,7 +129,7 @@ export function InlineBranchRow({
     const target = items[targetIndex]
     if (!target) return
     const anchorTop = rowRef.current ? rowRef.current.getBoundingClientRect().top : null
-    const mode: 'top' | 'fold' = foldId !== undefined ? 'fold' : 'top'
+    const mode = 'top'
     requestBranchSwitch({
       source: 'flow',
       forkPlacementId,
@@ -159,12 +157,7 @@ export function InlineBranchRow({
   const handlePointerLeave = (e: PointerEvent<HTMLDivElement>): void => {
     // If leaving a fold-nested branch row back into its owning fold block, keep hover alive
     // so the owning fold's onPointerOver restores `kind: 'fold'` without flickering off.
-    if (foldId !== undefined && e.relatedTarget instanceof Node) {
-      const parentFold = rowRef.current?.closest('[data-fold-id]')
-      if (parentFold && parentFold.contains(e.relatedTarget)) {
-        return
-      }
-    }
+
     clearLinkedHoverIfSource('flow')
   }
 
@@ -191,7 +184,6 @@ export function InlineBranchRow({
       data-inline-branch-row="true"
       data-branch-dots="true"
       data-fork-placement-id={forkPlacementId}
-      data-fold-id={foldId}
       data-linked-hover={forkResolution.isLinkedHover ? 'true' : undefined}
       data-branch-switch-phase={switchPhase ?? undefined}
       data-branch-switch-mode={isMySwitch ? branchSwitch.mode : undefined}
@@ -203,7 +195,6 @@ export function InlineBranchRow({
           source: 'flow',
           kind: 'fork',
           forkPlacementId,
-          ...(foldId !== undefined ? { foldId } : {}),
         })
       }}
       onPointerLeave={handlePointerLeave}

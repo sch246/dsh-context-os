@@ -14,31 +14,21 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import YAML from 'yaml'
 import {
-  collectFoldSnapshotEntries,
   compileActiveView,
-  computeNodeSnapshotHash,
-  findBranchTipInGraph,
-  hasPinnedRecursiveGraph,
+  effectiveChildren,
   makeActiveViewCacheKey,
-  resolveActiveFoldIds,
   serializeNodeBodyContent,
   type CompiledActiveEntry,
   type CompiledActiveView,
-  type CompiledFoldState,
-  type CrossedBranchPoint,
-  type FoldPeekItem,
-  type FoldPeekResult,
 } from '../active-view.ts'
-import { walkFoldPins } from '../fold-content.ts'
 import { filterValidToolMeta, hashContent, materializeGraph } from '../materialize.ts'
 import { computeMinNextSlotSeq } from '../slot-ids.ts'
 import {
   CONTEXT_GRAPH_VERSION,
   type AutoGroupMeta,
-  type BranchHeadState,
   type ContextCursor,
   type ContextNodeKind,
   type ContextNodeMeta,
@@ -46,8 +36,6 @@ import {
   type ContextSlice,
   type ContextWorkspaceGraph,
   type FileRefConfig,
-  type FoldRecord,
-  type FoldSourceSnapshot,
   type LoadedNodeContent,
   type ManagedPolicy,
   type MaterializedContext,
@@ -57,10 +45,11 @@ import {
   type ToolCallDisplayMeta,
   type ToolExchangeBody,
   type ToolPairBody,
-  type ViewCommit,
 } from '../types.ts'
 import {
   ContextValidationError,
+  hasLegacyViewCursor,
+  LEGACY_COMPRESSION_MESSAGE,
   validateToolExchangeBody,
   validateToolPairBody,
   validateWorkspaceGraph,
@@ -70,6 +59,7 @@ import {
   initializeSqliteSchema,
   migrateSqliteSchemaV1ToV2,
   migrateSqliteSchemaV2ToV3,
+  migrateSqliteSchemaV3ToV4,
   SQLITE_DB_FILENAME,
   SQLITE_SCHEMA_VERSION,
 } from './schema.ts'
@@ -115,6 +105,43 @@ function asOptionalBoolean(v: unknown): boolean | undefined {
 function parseOptionalJson<T>(v: unknown): T | undefined {
   if (typeof v !== 'string' || v.length === 0) return undefined
   return JSON.parse(v) as T
+}
+
+function parseStoredCursor(value: unknown): ContextCursor {
+  const cursor = JSON.parse(asString(value)) as ContextCursor
+  if (hasLegacyViewCursor(cursor)) throw new ContextValidationError([LEGACY_COMPRESSION_MESSAGE])
+  return cursor?.kind === 'placement' ? { kind: 'placement', placementId: cursor.placementId } : cursor
+}
+
+function hasLegacyCompressionRows(db: DatabaseSync): boolean {
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()
+  const tableNames = new Set(tables.map((row) => row.name))
+  for (const table of ['folds', 'fold_sources', 'view_commits', 'placement_folded_ids']) {
+    if (tableNames.has(table) && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) return true
+  }
+  return tableNames.has('branch_heads')
+    && db.prepare('SELECT 1 FROM branch_heads WHERE view_version_id IS NOT NULL LIMIT 1').get() !== undefined
+}
+
+function collectFrozenBodyFiles(graph: ContextWorkspaceGraph | null): Map<string, string> {
+  const visited = new Set<string>()
+  const files = new Map<string, string>()
+  if (!graph) return files
+  const collect = (id: string): void => {
+    if (visited.has(id)) return
+    visited.add(id)
+    const node = graph.nodes[id]
+    if (node?.bodyFile) files.set(id, node.bodyFile)
+    node?.children?.forEach(collect)
+  }
+  for (const node of Object.values(graph.nodes)) {
+    if (!node.compression) continue
+    const frozenSlots = new Set(node.compression.frozenSlotIds)
+    node.children?.forEach((child, index) => {
+      if (frozenSlots.has(node.childSlotIds![index]!)) collect(child)
+    })
+  }
+  return files
 }
 
 function toSqlNullableBool(v: boolean | undefined): number | null {
@@ -355,6 +382,11 @@ export class SqliteContextBackend implements ContextStorageBackend {
   readonly kind = 'sqlite' as const
   readonly dbPath: string
   private readonly db: DatabaseSync
+  private readonly selectNode: StatementSync
+  private readonly selectNodeChildren: StatementSync
+  private readonly selectEffectiveChildren: StatementSync
+  private readonly selectNodeSources: StatementSync
+  private readonly selectBodyFile: StatementSync
   private closed = false
   private yamlBackupCache: { mtimeMs: number; size: number; files: ReadonlySet<string> } | null = null
 
@@ -364,6 +396,20 @@ export class SqliteContextBackend implements ContextStorageBackend {
     this.db = db
     this.db.function('unicode_lower', { deterministic: true }, (value: unknown) =>
       typeof value === 'string' ? normalizeUnicodeLower(value) : '',
+    )
+    this.selectNode = db.prepare('SELECT * FROM nodes WHERE id = ?')
+    this.selectNodeChildren = db.prepare(
+      'SELECT child_id, slot_id FROM container_children WHERE container_id = ? ORDER BY position',
+    )
+    // The independent subquery builds the frozen slot set once and only projected edges reach JS.
+    this.selectEffectiveChildren = db.prepare(
+      `SELECT child_id, slot_id FROM container_children
+        WHERE container_id = ? AND slot_id NOT IN (SELECT value FROM json_each(?, '$.frozenSlotIds'))
+        ORDER BY position`,
+    )
+    this.selectNodeSources = db.prepare('SELECT source_id FROM node_sources WHERE node_id = ? ORDER BY position')
+    this.selectBodyFile = db.prepare(
+      'SELECT node_id, rel_path, kind, content_hash, byte_size, mtime_ms, updated_at FROM node_body_files WHERE node_id = ?',
     )
     // Prime YAML backup body file protection set on open/create.
     this.getYamlBackupBodyFiles()
@@ -530,7 +576,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
         throw new ContextValidationError([`Corrupt SQLite workspace "${dbPath}": missing workspace_meta table`])
       }
       const meta = probe
-        .prepare('SELECT schema_version, import_status, workspace_id FROM workspace_meta WHERE singleton = 1')
+        .prepare('SELECT schema_version, import_status, active_cursor_json FROM workspace_meta WHERE singleton = 1')
         .get() as SqlRow | undefined
       if (!meta) {
         throw new ContextValidationError([`Corrupt SQLite workspace "${dbPath}": missing workspace_meta row`])
@@ -545,6 +591,9 @@ export class SqliteContextBackend implements ContextStorageBackend {
         throw new ContextValidationError([
           `Unsupported SQLite schema version ${schemaVersion} (supported: 1..${SQLITE_SCHEMA_VERSION})`,
         ])
+      }
+      if (hasLegacyCompressionRows(probe) || hasLegacyViewCursor(JSON.parse(asString(meta.active_cursor_json)))) {
+        throw new ContextValidationError([`${LEGACY_COMPRESSION_MESSAGE}: "${dbPath}"`])
       }
     } catch (error) {
       if (error instanceof ContextValidationError) {
@@ -570,6 +619,9 @@ export class SqliteContextBackend implements ContextStorageBackend {
       if (schemaVersion < 3) {
         migrateSqliteSchemaV2ToV3(db)
         schemaVersion = 3
+      }
+      if (schemaVersion < 4) {
+        migrateSqliteSchemaV3ToV4(db)
       }
       return new SqliteContextBackend(absDir, dbPath, db)
     } catch (error) {
@@ -652,71 +704,12 @@ export class SqliteContextBackend implements ContextStorageBackend {
     if (!row || typeof row.active_cursor_json !== 'string') {
       return { kind: 'empty' }
     }
-    return JSON.parse(row.active_cursor_json) as ContextCursor
-  }
-
-  getBranchHead(tipPlacementId: string): BranchHeadState | undefined {
-    this.assertOpen()
-    const row = this.db
-      .prepare('SELECT tip_placement_id, view_version_id, updated_at FROM branch_heads WHERE tip_placement_id = ?')
-      .get(tipPlacementId) as SqlRow | undefined
-    if (!row) return undefined
-    return this.hydrateBranchHead(row)
-  }
-
-  private hydrateFold(row: SqlRow): FoldRecord {
-    const childFoldIds = parseOptionalJson<string[]>(row.child_fold_ids_json)
-    return {
-      id: asString(row.id),
-      summaryNodeId: asString(row.summary_node_id),
-      slotId: asString(row.slot_id),
-      commitTipPlacementId: asString(row.commit_tip_placement_id),
-      sources: JSON.parse(asString(row.sources_json)) as FoldSourceSnapshot[],
-      ...(childFoldIds && childFoldIds.length > 0 ? { childFoldIds } : {}),
-      anchorBeforePlacementId:
-        row.anchor_before_placement_id === null || row.anchor_before_placement_id === undefined
-          ? null
-          : asString(row.anchor_before_placement_id),
-      anchorAfterPlacementId:
-        row.anchor_after_placement_id === null || row.anchor_after_placement_id === undefined
-          ? null
-          : asString(row.anchor_after_placement_id),
-      createdAt: asNumber(row.created_at),
-      updatedAt: asNumber(row.updated_at),
-    }
-  }
-
-  private hydrateViewCommit(row: SqlRow): ViewCommit {
-    return {
-      id: asString(row.id),
-      parentId: row.parent_id === null || row.parent_id === undefined ? null : asString(row.parent_id),
-      commitTipPlacementId: asString(row.commit_tip_placement_id),
-      kind: asString(row.kind) as 'fold' | 'unfold',
-      foldId: asString(row.fold_id),
-      createdAt: asNumber(row.created_at),
-    }
-  }
-
-  private hydrateBranchHead(row: SqlRow): BranchHeadState {
-    return {
-      tipPlacementId: asString(row.tip_placement_id),
-      viewVersionId:
-        row.view_version_id === null || row.view_version_id === undefined
-          ? null
-          : asString(row.view_version_id),
-      updatedAt: asNumber(row.updated_at),
-    }
+    return parseStoredCursor(row.active_cursor_json)
   }
 
   getBodyFileRecord(nodeId: string): BodyFileRecord | undefined {
     this.assertOpen()
-    const row = this.db
-      .prepare(
-        `SELECT node_id, rel_path, kind, content_hash, byte_size, mtime_ms, updated_at
-           FROM node_body_files
-          WHERE node_id = ?`,
-      )
-      .get(nodeId) as SqlRow | undefined
+    const row = this.selectBodyFile.get(nodeId) as SqlRow | undefined
     if (!row) return undefined
     return {
       nodeId: asString(row.node_id),
@@ -775,6 +768,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
     const messageRole = asOptionalString(row.message_role) as 'user' | 'developer' | undefined
     const trigger = asOptionalBoolean(row.trigger_flag)
     const autoGroup = parseOptionalJson<AutoGroupMeta>(row.auto_group_json)
+    const compression = parseOptionalJson<ContextNodeMeta['compression']>(row.compression_json)
     const stepId = asOptionalString(row.step_id)
     const hasChildrenArray = Number(row.has_children_array ?? 0) !== 0
     const hasSourcesArray = Number(row.has_sources_array ?? 0) !== 0
@@ -810,17 +804,16 @@ export class SqliteContextBackend implements ContextStorageBackend {
       ...(messageRole !== undefined ? { messageRole } : {}),
       ...(trigger !== undefined ? { trigger } : {}),
       ...(autoGroup !== undefined ? { autoGroup } : {}),
+      ...(compression !== undefined ? { compression } : {}),
       createdAt: asNumber(row.created_at),
       updatedAt: asNumber(row.updated_at),
     }
   }
 
-  private hydratePlacement(row: SqlRow, foldedIds: string[] | undefined): Placement {
+  private hydratePlacement(row: SqlRow): Placement {
     const slotId = asOptionalString(row.slot_id)
     const omitted = asOptionalBoolean(row.omitted)
     const label = asOptionalString(row.label)
-    const hasFoldedIds = Number(row.has_folded_ids ?? 0) !== 0
-    const resolvedFolded = foldedIds !== undefined ? foldedIds : hasFoldedIds ? [] : undefined
 
     return {
       id: asString(row.id),
@@ -829,7 +822,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
       ...(slotId !== undefined ? { slotId } : {}),
       ...(omitted !== undefined ? { omitted } : {}),
       ...(label !== undefined ? { label } : {}),
-      ...(resolvedFolded !== undefined ? { foldedPlacementIds: resolvedFolded } : {}),
       createdAt: asNumber(row.created_at),
     }
   }
@@ -895,22 +887,11 @@ export class SqliteContextBackend implements ContextStorageBackend {
         )
       }
 
-      const foldedByPlacement = new Map<string, string[]>()
-      const foldedRows = this.db
-        .prepare('SELECT placement_id, folded_placement_id FROM placement_folded_ids ORDER BY placement_id, position')
-        .all() as SqlRow[]
-      for (const r of foldedRows) {
-        const pid = asString(r.placement_id)
-        const list = foldedByPlacement.get(pid) ?? []
-        list.push(asString(r.folded_placement_id))
-        foldedByPlacement.set(pid, list)
-      }
-
       const placements: Record<string, Placement> = {}
       const placementRows = this.db.prepare('SELECT * FROM placements ORDER BY created_at, id').all() as SqlRow[]
       for (const r of placementRows) {
         const id = asString(r.id)
-        placements[id] = this.hydratePlacement(r, foldedByPlacement.get(id))
+        placements[id] = this.hydratePlacement(r)
       }
 
       const itemsBySlice = new Map<string, string[]>()
@@ -948,27 +929,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
         }
       }
 
-      const folds: Record<string, FoldRecord> = {}
-      const foldRows = this.db.prepare('SELECT * FROM folds ORDER BY created_at, id').all() as SqlRow[]
-      for (const r of foldRows) {
-        const fold = this.hydrateFold(r)
-        folds[fold.id] = fold
-      }
-
-      const viewCommits: Record<string, ViewCommit> = {}
-      const vcRows = this.db.prepare('SELECT * FROM view_commits ORDER BY created_at, id').all() as SqlRow[]
-      for (const r of vcRows) {
-        const vc = this.hydrateViewCommit(r)
-        viewCommits[vc.id] = vc
-      }
-
-      const branchHeads: Record<string, BranchHeadState> = {}
-      const bhRows = this.db.prepare('SELECT * FROM branch_heads ORDER BY tip_placement_id').all() as SqlRow[]
-      for (const r of bhRows) {
-        const bh = this.hydrateBranchHead(r)
-        branchHeads[bh.tipPlacementId] = bh
-      }
-
       const projectRoot = asOptionalString(metaRow.project_root)
       const lineage = parseOptionalJson<{ parentSessionId?: string; isSeeded?: boolean }>(metaRow.lineage_json)
       const nextSlotSeq = Math.max(1, asNumber(metaRow.next_slot_seq) || 1)
@@ -980,13 +940,10 @@ export class SqliteContextBackend implements ContextStorageBackend {
         nextSlotSeq,
         ...(projectRoot !== undefined ? { projectRoot } : {}),
         ...(lineage !== undefined ? { lineage } : {}),
-        activeCursor: JSON.parse(asString(metaRow.active_cursor_json)) as ContextCursor,
+        activeCursor: parseStoredCursor(metaRow.active_cursor_json),
         nodes,
         placements,
         slices,
-        ...(Object.keys(folds).length > 0 ? { folds } : {}),
-        ...(Object.keys(viewCommits).length > 0 ? { viewCommits } : {}),
-        ...(Object.keys(branchHeads).length > 0 ? { branchHeads } : {}),
       }
       this.db.exec('COMMIT')
       return graph
@@ -1002,14 +959,21 @@ export class SqliteContextBackend implements ContextStorageBackend {
 
   getNodeMeta(nodeId: string): ContextNodeMeta | undefined {
     this.assertOpen()
-    const row = this.db.prepare('SELECT * FROM nodes WHERE id = ?').get(nodeId) as SqlRow | undefined
+    return this.readNodeMeta(nodeId)
+  }
+
+  private readNodeMeta(nodeId: string, effectiveOnly = false): ContextNodeMeta | undefined {
+    const row = this.selectNode.get(nodeId) as SqlRow | undefined
     if (!row) return undefined
-    const childRows = this.db
-      .prepare('SELECT child_id, slot_id FROM container_children WHERE container_id = ? ORDER BY position')
-      .all(nodeId) as SqlRow[]
-    const sourceRows = this.db
-      .prepare('SELECT source_id FROM node_sources WHERE node_id = ? ORDER BY position')
-      .all(nodeId) as SqlRow[]
+    const compressionJson = effectiveOnly ? asOptionalString(row.compression_json) : undefined
+    let childRows: SqlRow[] = []
+    if (compressionJson !== undefined) {
+      childRows = this.selectEffectiveChildren.all(nodeId, compressionJson) as SqlRow[]
+      row.compression_json = null
+    } else if (row.kind === 'container' || !effectiveOnly) {
+      childRows = this.selectNodeChildren.all(nodeId) as SqlRow[]
+    }
+    const sourceRows = this.selectNodeSources.all(nodeId) as SqlRow[]
     const children = childRows.length > 0 ? childRows.map((r) => asString(r.child_id)) : undefined
     const rawChildSlots = childRows.length > 0 ? childRows.map((r) => asOptionalString(r.slot_id)) : undefined
     const childSlotIds =
@@ -1025,6 +989,25 @@ export class SqliteContextBackend implements ContextStorageBackend {
     const row = this.db.prepare('SELECT body_file FROM nodes WHERE id = ?').get(nodeId) as SqlRow | undefined
     const rel = asOptionalString(row?.body_file)
     return rel ? join(this.dir, rel) : undefined
+  }
+
+  private assertFrozenBodyHash(nodeId: string, relPath: string, actualHash: string, trackedHash: string | undefined): void {
+    if (actualHash === trackedHash) return
+    const frozenAncestor = this.db.prepare(
+      `WITH RECURSIVE ancestors(id) AS (
+         SELECT ?
+         UNION
+         SELECT c.container_id FROM container_children c JOIN ancestors a ON a.id = c.child_id
+       )
+       SELECT 1 FROM ancestors a
+         JOIN container_children c ON c.child_id = a.id
+         JOIN nodes parent ON parent.id = c.container_id
+         JOIN json_each(parent.compression_json, '$.frozenSlotIds') frozen ON frozen.value = c.slot_id
+       LIMIT 1`,
+    ).get(nodeId)
+    if (frozenAncestor) {
+      throw new ContextValidationError([`Frozen node "${nodeId}" bodyFile "${relPath}" does not match its committed snapshot`])
+    }
   }
 
   readNodeBody(
@@ -1070,10 +1053,11 @@ export class SqliteContextBackend implements ContextStorageBackend {
       }
       options.onBodyFileRead?.(nodeId, relPath)
       const raw = readFileSync(fullPath, 'utf8')
+      const actualHash = hashContent(raw)
+      this.assertFrozenBodyHash(nodeId, relPath, actualHash, tracked?.relPath === relPath ? tracked.contentHash : undefined)
       const parsed = parseRawBodyFile(nodeId, kind, relPath, raw)
 
       if (options.syncExternal) {
-        const actualHash = hashContent(raw)
         if (!tracked || tracked.relPath !== relPath || tracked.contentHash !== actualHash) {
           const st = statSync(fullPath)
           const applied = this.applyPendingBodySyncsInTx(
@@ -1174,9 +1158,10 @@ export class SqliteContextBackend implements ContextStorageBackend {
         const kind = asString(nodeRow.kind) as ContextNodeKind
         const raw = readFileSync(fullPath, 'utf8')
         const st = statSync(fullPath)
-        const parsed = parseRawBodyFile(nodeId, kind, relPath, raw)
         const actualHash = hashContent(raw)
         const tracked = trackedByNodeId.get(nodeId)
+        this.assertFrozenBodyHash(nodeId, relPath, actualHash, tracked?.relPath === relPath ? tracked.contentHash : undefined)
+        const parsed = parseRawBodyFile(nodeId, kind, relPath, raw)
 
         if (tracked && tracked.relPath === relPath && tracked.contentHash === actualHash) {
           if (tracked.mtimeMs !== st.mtimeMs || tracked.byteSize !== st.size) {
@@ -1283,6 +1268,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
           inTx = false
           return false
         }
+        this.assertFrozenBodyHash(item.nodeId, item.relPath, item.actualHash, currentTrackedHash ?? undefined)
       }
 
       const upsertBody = this.db.prepare(
@@ -1331,10 +1317,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
         deleteFts.run(item.nodeId)
         insertFts.run(item.nodeId, item.title, extractFtsBodyText(dummyForFts, item.parsed))
       }
-
-      // Invalidate derived active view cache so fold staleness reflects newly synced body hashes.
-      this.db.exec('DELETE FROM active_view_cache')
-      this.db.exec('DELETE FROM active_view_meta')
 
       this.db.exec('COMMIT')
       inTx = false
@@ -1456,8 +1438,12 @@ export class SqliteContextBackend implements ContextStorageBackend {
         }
         const raw = readFileSync(fullPath, 'utf8')
         const st = statSync(fullPath)
+        const actualHash = hashContent(raw)
+        const trackedPath = asOptionalString(r.tracked_path)
+        const trackedHash = asOptionalString(r.tracked_hash)
         let parsed: LoadedNodeContent
         try {
+          this.assertFrozenBodyHash(nodeId, relPath, actualHash, trackedPath === relPath ? trackedHash : undefined)
           parsed = parseRawBodyFile(nodeId, kind, relPath, raw)
         } catch (error) {
           const msg =
@@ -1478,9 +1464,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
           continue
         }
 
-        const actualHash = hashContent(raw)
-        const trackedPath = asOptionalString(r.tracked_path)
-        const trackedHash = asOptionalString(r.tracked_hash)
         const trackedMtime = r.tracked_mtime === null || r.tracked_mtime === undefined ? undefined : asNumber(r.tracked_mtime)
         const trackedSize = r.tracked_size === null || r.tracked_size === undefined ? undefined : asNumber(r.tracked_size)
 
@@ -1551,6 +1534,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
     beforeCommitTx?: () => void,
   ): void {
     this.assertOpen()
+    if (hasLegacyViewCursor(activeCursor)) throw new ContextValidationError([LEGACY_COMPRESSION_MESSAGE])
     if (!Number.isSafeInteger(nextRevision) || nextRevision <= expectedRevision) {
       throw new ContextValidationError([
         `Commit revision (${String(nextRevision)}) must be strictly greater than expectedRevision (${expectedRevision})`,
@@ -1578,7 +1562,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
             WHERE singleton = 1 AND revision = ?`,
         )
         .run(nextRevision, JSON.stringify(activeCursor), now, expectedRevision)
-      // Pure cursor navigation does not mutate topology or folds, so cached branch active views remain valid.
+      // Pure cursor navigation does not mutate topology, so cached branch active views remain valid.
       this.db
         .prepare('UPDATE active_view_meta SET workspace_revision = ?')
         .run(nextRevision)
@@ -1679,6 +1663,19 @@ export class SqliteContextBackend implements ContextStorageBackend {
           } catch {
             // ignore rollback error
           }
+        }
+      }
+    }
+
+    const priorFrozenFiles = collectFrozenBodyFiles(prevGraph)
+    if (priorFrozenFiles.size > 0 && baselineMatchedExpectedRevision) {
+      const nextFrozenFiles = collectFrozenBodyFiles(nextGraph)
+      for (const [id, relPath] of priorFrozenFiles) {
+        if (nextGraph.nodes[id]?.bodyFile !== relPath || nextFrozenFiles.has(id)) continue
+        const record = baselineBodyRecords.get(id)
+        const fullPath = join(this.dir, relPath)
+        if (record?.relPath !== relPath || !existsSync(fullPath) || hashContent(readFileSync(fullPath, 'utf8')) !== record.contentHash) {
+          throw new ContextValidationError([`Frozen node "${id}" bodyFile "${relPath}" does not match its committed snapshot`])
         }
       }
     }
@@ -1899,11 +1896,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
       // Clear relationship & derived tables cleanly within deferred FK checks (fast & guarantees zero orphan edges).
       this.db.exec('DELETE FROM active_view_cache')
       this.db.exec('DELETE FROM active_view_meta')
-      this.db.exec('DELETE FROM view_commits')
-      this.db.exec('DELETE FROM fold_sources')
-      this.db.exec('DELETE FROM folds')
-      this.db.exec('DELETE FROM branch_heads')
-      this.db.exec('DELETE FROM placement_folded_ids')
       this.db.exec('UPDATE placements SET parent_id = NULL')
       this.db.exec('DELETE FROM placements')
       this.db.exec('DELETE FROM slice_items')
@@ -1929,10 +1921,10 @@ export class SqliteContextBackend implements ContextStorageBackend {
            replay_state_json, replay_state_content_hash, pinned,
            file_ref_json, managed, model_json, origin_json,
            content_blocks_json, tool_meta_json, message_source_json,
-           message_role, trigger_flag, auto_group_json, step_id,
+           message_role, trigger_flag, auto_group_json, compression_json, step_id,
            has_children_array, has_sources_array, created_at, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            kind = excluded.kind,
            title = excluded.title,
@@ -1952,6 +1944,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
            message_role = excluded.message_role,
            trigger_flag = excluded.trigger_flag,
            auto_group_json = excluded.auto_group_json,
+           compression_json = excluded.compression_json,
            step_id = excluded.step_id,
            has_children_array = excluded.has_children_array,
            has_sources_array = excluded.has_sources_array,
@@ -2014,6 +2007,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
           node.messageRole ?? null,
           toSqlNullableBool(node.trigger),
           node.autoGroup !== undefined ? JSON.stringify(node.autoGroup) : null,
+          node.compression !== undefined ? JSON.stringify(node.compression) : null,
           node.stepId ?? null,
           node.children !== undefined ? 1 : 0,
           node.sources !== undefined ? 1 : 0,
@@ -2055,28 +2049,11 @@ export class SqliteContextBackend implements ContextStorageBackend {
       }
 
       const insertPlacementStmt = this.db.prepare(
-        `INSERT INTO placements (id, node_id, parent_id, slot_id, omitted, label, has_folded_ids, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      const insertFoldedStmt = this.db.prepare(
-        'INSERT INTO placement_folded_ids (placement_id, position, folded_placement_id) VALUES (?, ?, ?)',
+        `INSERT INTO placements (id, node_id, parent_id, slot_id, omitted, label, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       for (const p of Object.values(nextGraph.placements)) {
-        insertPlacementStmt.run(
-          p.id,
-          p.nodeId,
-          p.parentId,
-          p.slotId ?? null,
-          toSqlNullableBool(p.omitted),
-          p.label ?? null,
-          p.foldedPlacementIds !== undefined ? 1 : 0,
-          p.createdAt,
-        )
-        if (p.foldedPlacementIds) {
-          for (let i = 0; i < p.foldedPlacementIds.length; i += 1) {
-            insertFoldedStmt.run(p.id, i, p.foldedPlacementIds[i]!)
-          }
-        }
+        insertPlacementStmt.run(p.id, p.nodeId, p.parentId, p.slotId ?? null, toSqlNullableBool(p.omitted), p.label ?? null, p.createdAt)
       }
 
       const insertSliceStmt = this.db.prepare(
@@ -2092,66 +2069,8 @@ export class SqliteContextBackend implements ContextStorageBackend {
         }
       }
 
-      if (nextGraph.folds) {
-        const insertFoldStmt = this.db.prepare(
-          `INSERT INTO folds (
-             id, summary_node_id, slot_id, commit_tip_placement_id,
-             anchor_before_placement_id, anchor_after_placement_id,
-             sources_json, child_fold_ids_json, created_at, updated_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        const insertFoldSourceStmt = this.db.prepare(
-          'INSERT INTO fold_sources (fold_id, position, source_placement_id, source_node_id) VALUES (?, ?, ?, ?)',
-        )
-        for (const f of Object.values(nextGraph.folds)) {
-          insertFoldStmt.run(
-            f.id,
-            f.summaryNodeId,
-            f.slotId ?? null,
-            f.commitTipPlacementId,
-            f.anchorBeforePlacementId,
-            f.anchorAfterPlacementId,
-            JSON.stringify(f.sources),
-            f.childFoldIds && f.childFoldIds.length > 0 ? JSON.stringify(f.childFoldIds) : null,
-            f.createdAt,
-            f.updatedAt,
-          )
-          for (let i = 0; i < f.sources.length; i += 1) {
-            const src = f.sources[i]!
-            insertFoldSourceStmt.run(f.id, i, src.placementId, src.nodeId)
-          }
-        }
-      }
-
-      if (nextGraph.viewCommits) {
-        const insertViewCommitStmt = this.db.prepare(
-          `INSERT INTO view_commits (id, parent_id, commit_tip_placement_id, kind, fold_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        for (const vc of Object.values(nextGraph.viewCommits)) {
-          insertViewCommitStmt.run(vc.id, vc.parentId, vc.commitTipPlacementId, vc.kind, vc.foldId, vc.createdAt)
-        }
-      }
-
-      if (nextGraph.branchHeads) {
-        const insertBranchHeadStmt = this.db.prepare(
-          'INSERT INTO branch_heads (tip_placement_id, view_version_id, updated_at) VALUES (?, ?, ?)',
-        )
-        for (const bh of Object.values(nextGraph.branchHeads)) {
-          insertBranchHeadStmt.run(bh.tipPlacementId, bh.viewVersionId, bh.updatedAt)
-        }
-      }
-
-      // Immediately warm persistent active view index for nextGraph.activeCursor inside this commit tx (0 disk reads).
-      const compiledActive = compileActiveView(nextGraph, nextGraph.activeCursor, {
-        getBodyHash: (nid) =>
-          nextBodyRecords.get(nid)?.contentHash ?? existingBodyRecordsByNodeId.get(nid)?.contentHash,
-      })
-      const activeCacheKey = makeActiveViewCacheKey(
-        nextGraph.activeCursor,
-        compiledActive.effectiveViewVersionId,
-      )
+      const compiledActive = compileActiveView(nextGraph, nextGraph.activeCursor)
+      const activeCacheKey = makeActiveViewCacheKey(nextGraph.activeCursor)
       this.writeActiveViewCacheRows(activeCacheKey, nextRevision, compiledActive, now)
 
       this.db.exec('COMMIT')
@@ -2191,12 +2110,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
       if (rel) active.add(rel)
     }
     for (const r of this.db.prepare('SELECT body_file FROM nodes WHERE body_file IS NOT NULL').all() as SqlRow[]) {
-      const rel = asOptionalString(r.body_file)
-      if (rel) active.add(rel)
-    }
-    for (const r of this.db
-      .prepare('SELECT n.body_file FROM folds f JOIN nodes n ON n.id = f.summary_node_id WHERE n.body_file IS NOT NULL')
-      .all() as SqlRow[]) {
       const rel = asOptionalString(r.body_file)
       if (rel) active.add(rel)
     }
@@ -2281,16 +2194,16 @@ export class SqliteContextBackend implements ContextStorageBackend {
     this.assertOpen()
     const rows = this.db
       .prepare(
-        `WITH RECURSIVE chain(id, node_id, parent_id, slot_id, omitted, label, has_folded_ids, created_at, depth) AS (
-           SELECT id, node_id, parent_id, slot_id, omitted, label, has_folded_ids, created_at, 0
+        `WITH RECURSIVE chain(id, node_id, parent_id, slot_id, omitted, label, created_at, depth) AS (
+           SELECT id, node_id, parent_id, slot_id, omitted, label, created_at, 0
              FROM placements
             WHERE id = ?
            UNION ALL
-           SELECT p.id, p.node_id, p.parent_id, p.slot_id, p.omitted, p.label, p.has_folded_ids, p.created_at, c.depth + 1
+           SELECT p.id, p.node_id, p.parent_id, p.slot_id, p.omitted, p.label, p.created_at, c.depth + 1
              FROM placements p
              JOIN chain c ON p.id = c.parent_id
          )
-         SELECT id, node_id, parent_id, slot_id, omitted, label, has_folded_ids, created_at
+         SELECT id, node_id, parent_id, slot_id, omitted, label, created_at
            FROM chain
           ORDER BY depth DESC`,
       )
@@ -2298,16 +2211,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
 
     if (rows.length === 0) return []
 
-    const foldedStmt = this.db.prepare(
-      'SELECT folded_placement_id FROM placement_folded_ids WHERE placement_id = ? ORDER BY position',
-    )
-    return rows.map((r) => {
-      const hasFolded = Number(r.has_folded_ids ?? 0) !== 0
-      const foldedIds = hasFolded
-        ? (foldedStmt.all(asString(r.id)) as SqlRow[]).map((f) => asString(f.folded_placement_id))
-        : undefined
-      return this.hydratePlacement(r, foldedIds)
-    })
+    return rows.map((row) => this.hydratePlacement(row))
   }
 
   listSiblings(placementId: string): SiblingBranchInfo {
@@ -2330,23 +2234,9 @@ export class SqliteContextBackend implements ContextStorageBackend {
           .prepare('SELECT * FROM placements WHERE parent_id = ? ORDER BY created_at, id')
           .all(parentId)) as SqlRow[]
 
-    const foldedStmt = this.db.prepare(
-      'SELECT folded_placement_id FROM placement_folded_ids WHERE placement_id = ? ORDER BY position',
-    )
-    const siblings = siblingRows.map((r) => {
-      const hasFolded = Number(r.has_folded_ids ?? 0) !== 0
-      const foldedIds = hasFolded
-        ? (foldedStmt.all(asString(r.id)) as SqlRow[]).map((f) => asString(f.folded_placement_id))
-        : undefined
-      return this.hydratePlacement(r, foldedIds)
-    })
+    const siblings = siblingRows.map((row) => this.hydratePlacement(row))
     siblings.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-    const activeIndex = siblings.findIndex((p) => p.id === placementId)
-    return {
-      parentId,
-      siblings,
-      activeIndex,
-    }
+    return { parentId, siblings, activeIndex: siblings.findIndex((p) => p.id === placementId) }
   }
 
   findBranchTip(placementId: string): string {
@@ -2428,28 +2318,13 @@ export class SqliteContextBackend implements ContextStorageBackend {
     const sliceIds = (this.db
       .prepare('SELECT slice_id FROM slice_items WHERE node_id = ? ORDER BY slice_id, position')
       .all(nodeId) as SqlRow[]).map((r) => asString(r.slice_id))
-    const foldIds = (this.db
-      .prepare('SELECT id FROM folds WHERE summary_node_id = ? ORDER BY created_at, id')
-      .all(nodeId) as SqlRow[]).map((r) => asString(r.id))
-
     return {
       nodeId,
       placementIds,
       parentContainerIds,
       sliceIds,
-      foldIds,
-      totalRefs: placementIds.length + parentContainerIds.length + sliceIds.length + foldIds.length,
+      totalRefs: placementIds.length + parentContainerIds.length + sliceIds.length,
     }
-  }
-
-  private resolveEffectiveViewVersionIdSql(cursor: ContextCursor): string | null {
-    if (cursor.kind !== 'placement') return null
-    if (cursor.viewVersionId !== undefined) return cursor.viewVersionId
-    const row = this.db
-      .prepare('SELECT view_version_id FROM branch_heads WHERE tip_placement_id = ?')
-      .get(cursor.placementId) as SqlRow | undefined
-    if (!row || row.view_version_id === null || row.view_version_id === undefined) return null
-    return asString(row.view_version_id)
   }
 
   private writeActiveViewCacheRows(
@@ -2465,14 +2340,13 @@ export class SqliteContextBackend implements ContextStorageBackend {
       .prepare(
         `INSERT INTO active_view_meta (
            cache_key, workspace_revision, cursor_kind, tip_placement_id,
-           view_version_id, slice_id, visible_count, total_chain_length, updated_at
+           slice_id, visible_count, total_chain_length, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(cache_key) DO UPDATE SET
            workspace_revision = excluded.workspace_revision,
            cursor_kind = excluded.cursor_kind,
            tip_placement_id = excluded.tip_placement_id,
-           view_version_id = excluded.view_version_id,
            slice_id = excluded.slice_id,
            visible_count = excluded.visible_count,
            total_chain_length = excluded.total_chain_length,
@@ -2483,7 +2357,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
         revision,
         view.cursor.kind,
         tipPlacementId,
-        view.effectiveViewVersionId,
         sliceId,
         view.visibleCount,
         view.totalChainLength,
@@ -2491,29 +2364,14 @@ export class SqliteContextBackend implements ContextStorageBackend {
       )
 
     const insertCacheStmt = this.db.prepare(
-      `INSERT INTO active_view_cache (
-         cache_key, position, entry_kind, placement_id, fold_id, node_id, slot_id, fold_state_json
-       )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO active_view_cache (cache_key, position, entry_kind, placement_id, node_id, slot_id)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     )
-    for (let i = 0; i < view.entries.length; i += 1) {
-      const entry = view.entries[i]!
-      if (entry.kind === 'placement') {
-        insertCacheStmt.run(cacheKey, i, 'placement', entry.placementId, null, entry.nodeId, entry.slotId ?? null, null)
-      } else if (entry.kind === 'fold') {
-        insertCacheStmt.run(
-          cacheKey,
-          i,
-          'fold',
-          null,
-          entry.foldId,
-          entry.summaryNodeId,
-          entry.slotId,
-          JSON.stringify(entry.state),
-        )
-      } else {
-        insertCacheStmt.run(cacheKey, i, 'slice-item', null, null, entry.nodeId, entry.slotId ?? null, null)
-      }
+    for (const [index, entry] of view.entries.entries()) {
+      insertCacheStmt.run(
+        cacheKey, index, entry.kind, entry.kind === 'placement' ? entry.placementId : null,
+        entry.nodeId, entry.slotId ?? null,
+      )
     }
   }
 
@@ -2548,52 +2406,14 @@ export class SqliteContextBackend implements ContextStorageBackend {
     }
   }
 
-  private getFoldRecordById(foldId: string, includeSources = true): FoldRecord | undefined {
-    if (includeSources) {
-      const row = this.db.prepare('SELECT * FROM folds WHERE id = ?').get(foldId) as SqlRow | undefined
-      return row ? this.hydrateFold(row) : undefined
-    }
-    const row = this.db
-      .prepare(
-        `SELECT id, summary_node_id, slot_id, commit_tip_placement_id,
-                anchor_before_placement_id, anchor_after_placement_id,
-                child_fold_ids_json, created_at, updated_at
-           FROM folds
-          WHERE id = ?`,
-      )
-      .get(foldId) as SqlRow | undefined
-    if (!row) return undefined
-    const childFoldIds = parseOptionalJson<string[]>(row.child_fold_ids_json)
-    return {
-      id: asString(row.id),
-      summaryNodeId: asString(row.summary_node_id),
-      slotId: asString(row.slot_id),
-      commitTipPlacementId: asString(row.commit_tip_placement_id),
-      sources: [],
-      ...(childFoldIds && childFoldIds.length > 0 ? { childFoldIds } : {}),
-      anchorBeforePlacementId:
-        row.anchor_before_placement_id === null || row.anchor_before_placement_id === undefined
-          ? null
-          : asString(row.anchor_before_placement_id),
-      anchorAfterPlacementId:
-        row.anchor_after_placement_id === null || row.anchor_after_placement_id === undefined
-          ? null
-          : asString(row.anchor_after_placement_id),
-      createdAt: asNumber(row.created_at),
-      updatedAt: asNumber(row.updated_at),
-    }
-  }
-
   private readActiveViewCache(
     cacheKey: string,
     expectedRevision: number,
     cursor: ContextCursor,
-    options: { includeFoldSources?: boolean } = {},
   ): CompiledActiveView | undefined {
-    const includeFoldSources = options.includeFoldSources ?? true
     const meta = this.db
       .prepare(
-        `SELECT visible_count, total_chain_length, view_version_id
+        `SELECT visible_count, total_chain_length
            FROM active_view_meta
           WHERE cache_key = ? AND workspace_revision = ?`,
       )
@@ -2602,7 +2422,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
 
     const rows = this.db
       .prepare(
-        `SELECT position, entry_kind, placement_id, fold_id, node_id, slot_id, fold_state_json
+        `SELECT position, entry_kind, placement_id, node_id, slot_id
            FROM active_view_cache
           WHERE cache_key = ?
           ORDER BY position`,
@@ -2610,77 +2430,50 @@ export class SqliteContextBackend implements ContextStorageBackend {
       .all(cacheKey) as SqlRow[]
 
     const entries: CompiledActiveEntry[] = []
-    const activeFoldIds: string[] = []
     for (const r of rows) {
       const entryKind = asString(r.entry_kind)
       const nodeId = asString(r.node_id)
       const slotId = asOptionalString(r.slot_id)
-      if (entryKind === 'placement') {
+      if (entryKind === 'placement' && cursor.kind === 'placement') {
         entries.push({
           kind: 'placement',
           placementId: asString(r.placement_id),
           nodeId,
           ...(slotId !== undefined ? { slotId } : {}),
         })
-      } else if (entryKind === 'fold') {
-        const foldId = asString(r.fold_id)
-        const fold = this.getFoldRecordById(foldId, includeFoldSources)
-        const state = parseOptionalJson<CompiledFoldState>(r.fold_state_json)
-        if (!fold || !state || !Array.isArray(state.coveredPlacementIds)) return undefined
-        activeFoldIds.push(foldId)
-        entries.push({
-          kind: 'fold',
-          foldId,
-          summaryNodeId: nodeId,
-          nodeId,
-          slotId: slotId ?? fold.slotId,
-          fold,
-          state,
-        })
-      } else {
+      } else if (entryKind === 'slice-item' && cursor.kind === 'slice') {
         entries.push({
           kind: 'slice-item',
-          sliceId: cursor.kind === 'slice' ? cursor.sliceId : '',
+          sliceId: cursor.sliceId,
           index: asNumber(r.position),
           nodeId,
           ...(slotId !== undefined ? { slotId } : {}),
         })
+      } else {
+        return undefined
       }
     }
-
-    const effectiveViewVersionId =
-      meta.view_version_id === null || meta.view_version_id === undefined
-        ? null
-        : asString(meta.view_version_id)
+    if (entries.length !== asNumber(meta.visible_count)) return undefined
 
     return {
       cursor,
-      effectiveViewVersionId,
       totalChainLength: asNumber(meta.total_chain_length),
       visibleCount: entries.length,
       entries,
-      activeFoldIds,
     }
   }
 
-  private loadNodesWithDescendants(
-    rootNodeIds: Iterable<string>,
-    nodes: Record<string, ContextNodeMeta>,
-    activeNodeIds: Set<string>,
-  ): void {
-    const queue: string[] = [...rootNodeIds]
-    while (queue.length > 0) {
-      const nid = queue.shift()!
-      if (activeNodeIds.has(nid)) continue
-      const meta = this.getNodeMeta(nid)
-      if (!meta) continue
-      activeNodeIds.add(nid)
-      nodes[nid] = meta
-      if (meta.kind === 'container' && meta.children) {
-        for (const childId of meta.children) {
-          if (!activeNodeIds.has(childId)) queue.push(childId)
-        }
-      }
+  private loadEffectiveNodes(rootNodeIds: Iterable<string>, nodes: Record<string, ContextNodeMeta>): void {
+    const queue = [...rootNodeIds]
+    const visited = new Set<string>()
+    for (let i = 0; i < queue.length; i += 1) {
+      const id = queue[i]!
+      if (visited.has(id)) continue
+      visited.add(id)
+      const node = this.readNodeMeta(id, true)
+      if (!node) continue
+      nodes[id] = node
+      for (const childId of node.children ?? []) queue.push(childId)
     }
   }
 
@@ -2688,11 +2481,9 @@ export class SqliteContextBackend implements ContextStorageBackend {
     if (cursor.kind === 'empty') {
       return {
         cursor,
-        effectiveViewVersionId: null,
         totalChainLength: 0,
         visibleCount: 0,
         entries: [],
-        activeFoldIds: [],
       }
     }
 
@@ -2718,185 +2509,25 @@ export class SqliteContextBackend implements ContextStorageBackend {
       })
       return {
         cursor,
-        effectiveViewVersionId: null,
         totalChainLength: entries.length,
         visibleCount: entries.length,
         entries,
-        activeFoldIds: [],
       }
     }
 
-    // Placement cursor
     const chain = this.resolvePlacementChain(cursor.placementId)
-    const effectiveViewVersionId = this.resolveEffectiveViewVersionIdSql(cursor)
-
-    if (!effectiveViewVersionId) {
-      const visible = chain.filter((p) => !p.omitted)
-      const entries: CompiledActiveEntry[] = visible.map((p) => ({
-        kind: 'placement',
-        placementId: p.id,
-        nodeId: p.nodeId,
-        ...(p.slotId !== undefined ? { slotId: p.slotId } : {}),
-      }))
-      return {
-        cursor,
-        effectiveViewVersionId: null,
-        totalChainLength: chain.length,
-        visibleCount: entries.length,
-        entries,
-        activeFoldIds: [],
-      }
-    }
-
-    // Load only the relevant view_commits chain, folds (and child folds), nodes for fold sources,
-    // and direct external children of surviving fold placements (zero disk reads, no full-graph load).
-    const viewCommits: Record<string, ViewCommit> = {}
-    const vcStmt = this.db.prepare('SELECT * FROM view_commits WHERE id = ?')
-    const seenVc = new Set<string>()
-    let curVcId: string | null = effectiveViewVersionId
-    while (curVcId !== null && !seenVc.has(curVcId)) {
-      seenVc.add(curVcId)
-      const row = vcStmt.get(curVcId) as SqlRow | undefined
-      if (!row) break
-      const vc = this.hydrateViewCommit(row)
-      viewCommits[vc.id] = vc
-      curVcId = vc.parentId
-    }
-
-    const folds: Record<string, FoldRecord> = {}
-    const loadFoldRecursive = (fid: string): void => {
-      if (folds[fid]) return
-      const f = this.getFoldRecordById(fid)
-      if (!f) return
-      folds[fid] = f
-      for (const childId of f.childFoldIds ?? []) {
-        loadFoldRecursive(childId)
-      }
-    }
-    for (const vc of Object.values(viewCommits)) {
-      loadFoldRecursive(vc.foldId)
-    }
-
-    const placements: Record<string, Placement> = {}
-    for (const p of chain) {
-      placements[p.id] = p
-    }
-
-    const miniGraphForIds: ContextWorkspaceGraph = {
-      version: CONTEXT_GRAPH_VERSION,
-      id: '',
-      title: '',
-      revision: 0,
-      activeCursor: cursor,
-      nodes: {},
-      placements,
-      slices: {},
-      folds,
-      viewCommits,
-    }
-    const activeFoldIds = resolveActiveFoldIds(miniGraphForIds, effectiveViewVersionId)
-    if (activeFoldIds.size === 0) {
-      const visible = chain.filter((p) => !p.omitted)
-      const entries: CompiledActiveEntry[] = visible.map((p) => ({
-        kind: 'placement',
-        placementId: p.id,
-        nodeId: p.nodeId,
-        ...(p.slotId !== undefined ? { slotId: p.slotId } : {}),
-      }))
-      return {
-        cursor,
-        effectiveViewVersionId,
-        totalChainLength: chain.length,
-        visibleCount: entries.length,
-        entries,
-        activeFoldIds: [],
-      }
-    }
-
-    const nodes: Record<string, ContextNodeMeta> = {}
-    const loadedNodeIds = new Set<string>()
-    const rootIdsToLoad: string[] = []
-    const survivingFoldPlacementIds = new Set<string>()
-    const chainIdSet = new Set(chain.map((p) => p.id))
-
-    for (const fid of activeFoldIds) {
-      const fold = folds[fid]
-      if (!fold) continue
-      rootIdsToLoad.push(fold.summaryNodeId)
-      for (const { snapshot } of collectFoldSnapshotEntries(miniGraphForIds, fold)) {
-        const p = placements[snapshot.placementId]
-        if (p && !p.omitted && chainIdSet.has(p.id)) {
-          rootIdsToLoad.push(p.nodeId)
-          survivingFoldPlacementIds.add(p.id)
-        }
-      }
-    }
-    this.loadNodesWithDescendants(rootIdsToLoad, nodes, loadedNodeIds)
-
-    // Load direct external children (+ their tips) for surviving fold placements to populate crossedBranchPoints.
-    const childStmt = this.db.prepare(
-      'SELECT * FROM placements WHERE parent_id = ? AND COALESCE(omitted, 0) = 0',
-    )
-    const chainIndex = new Map(chain.map((p, idx) => [p.id, idx]))
-    for (const pid of survivingFoldPlacementIds) {
-      const idx = chainIndex.get(pid)
-      const nextOnChain = idx !== undefined && idx + 1 < chain.length ? chain[idx + 1]!.id : undefined
-      const childRows = childStmt.all(pid) as SqlRow[]
-      for (const r of childRows) {
-        const cid = asString(r.id)
-        if (cid === nextOnChain) continue
-        const ch = this.hydratePlacement(r, undefined)
-        placements[cid] = ch
-        // Also ensure tip placement is reachable for findBranchTipInGraph
-        const tipId = this.findBranchTip(cid)
-        if (tipId !== cid && !placements[tipId]) {
-          const tipChain = this.resolvePlacementChain(tipId)
-          for (const tp of tipChain) {
-            if (!placements[tp.id]) placements[tp.id] = tp
-          }
-        }
-      }
-    }
-
-    const bodyHashCache = new Map<string, string | undefined>()
-    const bodyHashStmt = this.db.prepare('SELECT content_hash FROM node_body_files WHERE node_id = ?')
-    const getBodyHash = (nid: string): string | undefined => {
-      if (bodyHashCache.has(nid)) return bodyHashCache.get(nid)
-      const r = bodyHashStmt.get(nid) as SqlRow | undefined
-      const h = asOptionalString(r?.content_hash)
-      bodyHashCache.set(nid, h)
-      return h
-    }
-
-    const miniGraph: ContextWorkspaceGraph = {
-      version: CONTEXT_GRAPH_VERSION,
-      id: '',
-      title: '',
-      revision: 0,
-      activeCursor: cursor,
-      nodes,
-      placements,
-      slices: {},
-      folds,
-      viewCommits,
-      ...(effectiveViewVersionId !== null
-        ? {
-            branchHeads: {
-              [cursor.placementId]: {
-                tipPlacementId: cursor.placementId,
-                viewVersionId: effectiveViewVersionId,
-                updatedAt: 0,
-              },
-            },
-          }
-        : {}),
-    }
-
-    return compileActiveView(miniGraph, cursor, { getBodyHash })
+    const entries: CompiledActiveEntry[] = chain.filter((p) => !p.omitted).map((p) => ({
+      kind: 'placement',
+      placementId: p.id,
+      nodeId: p.nodeId,
+      ...(p.slotId !== undefined ? { slotId: p.slotId } : {}),
+    }))
+    return { cursor, entries, totalChainLength: chain.length, visibleCount: entries.length }
   }
 
   getCompiledActiveView(cursor?: ContextCursor): CompiledActiveView {
     this.assertOpen()
+    if (hasLegacyViewCursor(cursor)) throw new ContextValidationError([LEGACY_COMPRESSION_MESSAGE])
     let revision = 0
     let targetCursor: ContextCursor = { kind: 'empty' }
     let cacheKey = ''
@@ -2912,10 +2543,9 @@ export class SqliteContextBackend implements ContextStorageBackend {
         throw new ContextValidationError([`Missing workspace_meta in "${this.dbPath}"`])
       }
       revision = asNumber(metaRow.revision)
-      const activeCursor = JSON.parse(asString(metaRow.active_cursor_json)) as ContextCursor
+      const activeCursor = parseStoredCursor(metaRow.active_cursor_json)
       targetCursor = cursor ?? activeCursor
-      const effectiveVv = this.resolveEffectiveViewVersionIdSql(targetCursor)
-      cacheKey = makeActiveViewCacheKey(targetCursor, effectiveVv)
+      cacheKey = makeActiveViewCacheKey(targetCursor)
 
       const cached = this.readActiveViewCache(cacheKey, revision, targetCursor)
       if (cached) {
@@ -2943,18 +2573,10 @@ export class SqliteContextBackend implements ContextStorageBackend {
   private hasPinnedRecursiveSql(nodeId: string, visited = new Set<string>()): boolean {
     if (visited.has(nodeId)) return false
     visited.add(nodeId)
-    const row = this.db.prepare('SELECT kind, pinned FROM nodes WHERE id = ?').get(nodeId) as SqlRow | undefined
-    if (!row) return false
-    if (Number(row.pinned ?? 0) !== 0) return true
-    if (asString(row.kind) === 'container') {
-      const childRows = this.db
-        .prepare('SELECT child_id FROM container_children WHERE container_id = ? ORDER BY position')
-        .all(nodeId) as SqlRow[]
-      for (const cr of childRows) {
-        if (this.hasPinnedRecursiveSql(asString(cr.child_id), visited)) return true
-      }
-    }
-    return false
+    const node = this.getNodeMeta(nodeId)
+    if (!node) return false
+    if (node.pinned) return true
+    return node.kind === 'container' && effectiveChildren(node).some((child) => this.hasPinnedRecursiveSql(child, visited))
   }
 
   private countExternalLeafTipsSql(rootPlacementId: string): number {
@@ -2994,7 +2616,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
         throw new ContextValidationError([`Missing workspace_meta in "${this.dbPath}"`])
       }
       const baseRevision = asNumber(metaRow.revision)
-      const activeCursor = JSON.parse(asString(metaRow.active_cursor_json)) as ContextCursor
+      const activeCursor = parseStoredCursor(metaRow.active_cursor_json)
       const activeChain =
         activeCursor.kind === 'placement' ? this.resolvePlacementChain(activeCursor.placementId) : []
       const activeIndexById = new Map<string, number>()
@@ -3049,22 +2671,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
         }
       }
 
-      const affectedFoldIdSet = new Set<string>()
-      for (let offset = 0; offset < removablePlacementIds.length; offset += 500) {
-        const chunk = removablePlacementIds.slice(offset, offset + 500)
-        if (chunk.length === 0) continue
-        const placeholders = chunk.map(() => '?').join(', ')
-        const foldRows = this.db
-          .prepare(
-            `SELECT DISTINCT fold_id FROM fold_sources WHERE source_placement_id IN (${placeholders})`,
-          )
-          .all(...chunk) as SqlRow[]
-        for (const r of foldRows) {
-          affectedFoldIdSet.add(asString(r.fold_id))
-        }
-      }
-      const affectedFoldIds = [...affectedFoldIdSet].sort()
-
       this.db.exec('COMMIT')
       return {
         baseRevision,
@@ -3074,7 +2680,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
         crossesBranchPoint: branchPointPlacementIds.length > 0,
         branchPointPlacementIds,
         affectedExternalBranches,
-        affectedFoldIds,
       }
     } catch (error) {
       try {
@@ -3086,291 +2691,16 @@ export class SqliteContextBackend implements ContextStorageBackend {
     }
   }
 
-  private renderNodeFullTextForPeek(
-    node: ContextNodeMeta,
-    body: LoadedNodeContent | undefined,
-    visited = new Set<string>(),
-  ): string {
-    if (visited.has(node.id)) return ''
-    visited.add(node.id)
-    if (node.kind === 'container') {
-      const parts: string[] = []
-      for (const cid of node.children ?? []) {
-        const child = this.getNodeMeta(cid)
-        if (!child) continue
-        const childBody = child.bodyFile ? this.readNodeBody(child.id, { syncExternal: false }) : undefined
-        const childText = this.renderNodeFullTextForPeek(child, childBody, visited)
-        if (childText.length > 0) parts.push(childText)
-      }
-      return parts.join('\n')
-    }
-    if (node.kind === 'tool-pair') {
-      const pair = body?.toolPair
-      if (!pair) return ''
-      return `${pair.call.name}(${pair.call.arguments})\n=> ${pair.result.content}`
-    }
-    if (node.kind === 'tool-exchange') {
-      const ex = body?.toolExchange
-      if (!ex) return ''
-      const parts: string[] = []
-      if (ex.assistantText) parts.push(ex.assistantText)
-      for (const call of ex.calls) {
-        const res = ex.results.find((r) => r.callId === call.callId)
-        parts.push(`${call.name}(${call.arguments})\n=> ${res?.content ?? ''}`)
-      }
-      return parts.join('\n')
-    }
-    return body?.text ?? node.inlineText ?? ''
-  }
-
-  peekFold(foldId: string, options: { offset?: number; limit?: number } = {}): FoldPeekResult {
-    this.assertOpen()
-    const offset = Math.max(0, Math.floor(options.offset ?? 0))
-    const limit = Math.max(1, Math.floor(options.limit ?? 50))
-
-    let fold: FoldRecord | undefined
-    let summaryNode: ContextNodeMeta | undefined
-    const childFolds: Record<string, FoldRecord> = {}
-    const placementById = new Map<string, Placement>()
-    const nodes: Record<string, ContextNodeMeta> = {}
-    const bodyHashes = new Map<string, string | undefined>()
-    const crossedBranchPoints: CrossedBranchPoint[] = []
-
-    this.db.exec('BEGIN DEFERRED')
-    try {
-      fold = this.getFoldRecordById(foldId)
-      if (!fold) {
-        throw new Error(`Fold "${foldId}" not found`)
-      }
-      summaryNode = this.getNodeMeta(fold.summaryNodeId)
-      if (!summaryNode) {
-        throw new Error(`Summary node "${fold.summaryNodeId}" for fold "${foldId}" not found`)
-      }
-
-      const loadFoldRec = (fid: string): void => {
-        if (childFolds[fid]) return
-        const f = fid === fold!.id ? fold! : this.getFoldRecordById(fid)
-        if (!f) return
-        childFolds[fid] = f
-        for (const cid of f.childFoldIds ?? []) loadFoldRec(cid)
-      }
-      loadFoldRec(fold.id)
-
-      const miniGraphForSnapshots: ContextWorkspaceGraph = {
-        version: CONTEXT_GRAPH_VERSION,
-        id: '',
-        title: '',
-        revision: 0,
-        activeCursor: { kind: 'empty' },
-        nodes: {},
-        placements: {},
-        slices: {},
-        folds: childFolds,
-      }
-      const snapshotEntries = collectFoldSnapshotEntries(miniGraphForSnapshots, fold)
-
-      const placementStmt = this.db.prepare('SELECT * FROM placements WHERE id = ?')
-      const bodyHashStmt = this.db.prepare('SELECT content_hash FROM node_body_files WHERE node_id = ?')
-      const loadedNodeIds = new Set<string>()
-      const survivingIds: string[] = []
-      const survivingSet = new Set<string>()
-
-      for (const { snapshot } of snapshotEntries) {
-        const pRow = placementStmt.get(snapshot.placementId) as SqlRow | undefined
-        if (!pRow) continue
-        const p = this.hydratePlacement(pRow, undefined)
-        if (p.omitted) continue
-        placementById.set(p.id, p)
-        survivingIds.push(p.id)
-        survivingSet.add(p.id)
-        this.loadNodesWithDescendants([p.nodeId], nodes, loadedNodeIds)
-      }
-
-      for (const nid of loadedNodeIds) {
-        const bRow = bodyHashStmt.get(nid) as SqlRow | undefined
-        bodyHashes.set(nid, asOptionalString(bRow?.content_hash))
-      }
-
-      // Compute crossed branch points along the surviving placements
-      const tipChain =
-        fold.commitTipPlacementId && placementStmt.get(fold.commitTipPlacementId)
-          ? this.resolvePlacementChain(fold.commitTipPlacementId)
-          : []
-      const tipChainIndex = new Map(tipChain.map((p, idx) => [p.id, idx]))
-      const childStmt = this.db.prepare(
-        'SELECT id FROM placements WHERE parent_id = ? AND COALESCE(omitted, 0) = 0',
-      )
-      const seenFork = new Set<string>()
-      for (const pid of survivingIds) {
-        const idx = tipChainIndex.get(pid)
-        const nextOnChain =
-          idx !== undefined && idx + 1 < tipChain.length
-            ? tipChain[idx + 1]!.id
-            : undefined
-        const childRows = childStmt.all(pid) as SqlRow[]
-        const childIds = childRows.map((r) => asString(r.id))
-        const externalIds = childIds.filter((cid) => cid !== nextOnChain && !survivingSet.has(cid))
-        if (externalIds.length > 0 && !seenFork.has(pid)) {
-          seenFork.add(pid)
-          crossedBranchPoints.push({
-            forkPlacementId: pid,
-            siblingsCount: childIds.length,
-            externalBranchTipIds: [...new Set(externalIds.map((cid) => this.findBranchTip(cid)))],
-          })
-        }
-      }
-
-      this.db.exec('COMMIT')
-    } catch (error) {
-      try {
-        this.db.exec('ROLLBACK')
-      } catch {
-        // ignore
-      }
-      throw error
-    }
-
-    const evalGraph: ContextWorkspaceGraph = {
-      version: CONTEXT_GRAPH_VERSION,
-      id: '',
-      title: '',
-      revision: 0,
-      activeCursor: { kind: 'empty' },
-      nodes,
-      placements: Object.fromEntries(placementById.entries()),
-      slices: {},
-      folds: childFolds,
-    }
-    const snapshotEntries = collectFoldSnapshotEntries(evalGraph, fold!)
-    const getBodyHash = (nid: string): string | undefined => bodyHashes.get(nid)
-
-    let changedSourceCount = 0
-    let missingSourceCount = 0
-    let aliveSourceCount = 0
-    const statusByIndex: Array<{ alive: boolean; changed: boolean; pinned: boolean }> = []
-
-    for (const { snapshot } of snapshotEntries) {
-      const p = placementById.get(snapshot.placementId)
-      if (!p) {
-        missingSourceCount += 1
-        statusByIndex.push({ alive: false, changed: false, pinned: false })
-        continue
-      }
-      aliveSourceCount += 1
-      const node = nodes[p.nodeId]
-      const pinned = node ? hasPinnedRecursiveGraph(evalGraph, node.id) : false
-      const currentHash = node ? computeNodeSnapshotHash(evalGraph, node.id, getBodyHash) : `missing:${p.nodeId}`
-      const changed =
-        p.nodeId !== snapshot.nodeId
-        || currentHash !== snapshot.contentHash
-        || pinned !== snapshot.pinnedAtFold
-      if (changed) changedSourceCount += 1
-      statusByIndex.push({ alive: true, changed, pinned })
-    }
-
-    const summaryBody = summaryNode!.bodyFile
-      ? this.readNodeBody(summaryNode!.id, { syncExternal: false })
-      : undefined
-    const summaryText = summaryBody?.text ?? summaryNode!.inlineText ?? ''
-
-    const items: FoldPeekItem[] = []
-    const end = Math.min(snapshotEntries.length, offset + limit)
-    for (let i = offset; i < end; i += 1) {
-      const { snapshot } = snapshotEntries[i]!
-      const st = statusByIndex[i]!
-      if (!st.alive) {
-        items.push({
-          status: 'missing',
-          index: i,
-          placementId: snapshot.placementId,
-          ...(snapshot.slotId !== undefined ? { slotId: snapshot.slotId } : {}),
-          nodeId: snapshot.nodeId,
-          kind: snapshot.kind,
-          title: snapshot.title,
-          pinnedAtFold: snapshot.pinnedAtFold,
-        })
-        continue
-      }
-      const p = placementById.get(snapshot.placementId)!
-      const node = nodes[p.nodeId]!
-      const body = node.bodyFile ? this.readNodeBody(node.id, { syncExternal: false }) : undefined
-      const fullText = this.renderNodeFullTextForPeek(node, body)
-      const compactPreview = fullText.replace(/\s+/g, ' ').trim()
-      const textPreview = compactPreview.length > 200 ? `${compactPreview.slice(0, 200)}…` : compactPreview
-      items.push({
-        status: 'alive',
-        index: i,
-        placementId: p.id,
-        ...(p.slotId !== undefined ? { slotId: p.slotId } : {}),
-        nodeId: node.id,
-        kind: node.kind,
-        title: node.title,
-        pinned: st.pinned,
-        changed: st.changed,
-        textPreview,
-        fullText,
-        ...(body?.toolPair !== undefined ? { toolPair: structuredClone(body.toolPair) } : {}),
-        ...(body?.toolExchange !== undefined ? { toolExchange: structuredClone(body.toolExchange) } : {}),
-      })
-    }
-
-    return {
-      foldId: fold!.id,
-      summaryNodeId: fold!.summaryNodeId,
-      slotId: fold!.slotId,
-      title: summaryNode!.title,
-      summaryText,
-      commitTipPlacementId: fold!.commitTipPlacementId,
-      stale: missingSourceCount > 0 || changedSourceCount > 0,
-      changedSourceCount,
-      missingSourceCount,
-      aliveSourceCount,
-      totalSourceCount: snapshotEntries.length,
-      offset,
-      limit,
-      hasMore: end < snapshotEntries.length,
-      items,
-      crossedBranchPoints,
-    }
-  }
-
-  /**
-   * Collect all active visible node IDs reachable from a cursor (including nested containers,
-   * active fold summary nodes, and surviving pinned sources inside active folds).
-   * Excludes omitted and non-pinned folded hidden nodes. Does not read any body files.
-   */
-  private collectActiveSubgraph(cursor: ContextCursor): {
-    placements: Record<string, Placement>
-    slices: Record<string, ContextSlice>
-    nodes: Record<string, ContextNodeMeta>
-    activeNodeIds: Set<string>
-  } {
+  private collectActiveNodeIds(cursor: ContextCursor): Set<string> {
     const view = this.compileActiveViewFromSql(cursor)
-    const placements: Record<string, Placement> = {}
-    const slices: Record<string, ContextSlice> = {}
-    const rootNodeIds: string[] = []
-
-    for (const entry of view.entries) {
-      if (entry.kind === 'placement') {
-        rootNodeIds.push(entry.nodeId)
-      } else if (entry.kind === 'fold') {
-        rootNodeIds.push(entry.summaryNodeId)
-        for (const item of walkFoldPins(entry.state)) {
-          rootNodeIds.push(item.kind === 'fold' ? item.state.summaryNodeId : item.source.nodeId)
-        }
-      } else {
-        rootNodeIds.push(entry.nodeId)
-      }
-    }
-
     const nodes: Record<string, ContextNodeMeta> = {}
-    const activeNodeIds = new Set<string>()
-    this.loadNodesWithDescendants(rootNodeIds, nodes, activeNodeIds)
-    return { placements, slices, nodes, activeNodeIds }
+    this.loadEffectiveNodes(view.entries.map((entry) => entry.nodeId), nodes)
+    return new Set(Object.keys(nodes))
   }
 
   materialize(options: MaterializeBackendOptions = {}): MaterializedContext {
     this.assertOpen()
+    if (hasLegacyViewCursor(options.cursor)) throw new ContextValidationError([LEGACY_COMPRESSION_MESSAGE])
 
     for (let attempt = 0; attempt < MAX_EXTERNAL_SYNC_RETRIES; attempt += 1) {
       let metaRow: SqlRow | undefined
@@ -3395,16 +2725,13 @@ export class SqliteContextBackend implements ContextStorageBackend {
           throw new ContextValidationError([`Missing workspace_meta in "${this.dbPath}"`])
         }
         snapshotRevision = asNumber(metaRow.revision)
-        activeCursor = JSON.parse(asString(metaRow.active_cursor_json)) as ContextCursor
+        activeCursor = parseStoredCursor(metaRow.active_cursor_json)
         cursor = options.cursor ?? activeCursor
         projectRoot = asOptionalString(metaRow.project_root)
 
-        const effectiveVv = this.resolveEffectiveViewVersionIdSql(cursor)
-        cacheKey = makeActiveViewCacheKey(cursor, effectiveVv)
+        cacheKey = makeActiveViewCacheKey(cursor)
 
-        const cached = this.readActiveViewCache(cacheKey, snapshotRevision, cursor, {
-          includeFoldSources: false,
-        })
+        const cached = this.readActiveViewCache(cacheKey, snapshotRevision, cursor)
         if (cached) {
           cacheHit = true
           compiledView = cached
@@ -3417,21 +2744,8 @@ export class SqliteContextBackend implements ContextStorageBackend {
           rowCount: compiledView.entries.length,
         })
 
-        // Load ONLY visible root nodes (placements, slice items, active fold summaries, surviving pinned sources)
-        // plus their container descendants. Hidden/folded non-pinned nodes are NEVER loaded or read.
-        const rootNodeIds: string[] = []
-        for (const entry of compiledView.entries) {
-          if (entry.kind === 'fold') {
-            rootNodeIds.push(entry.summaryNodeId)
-            for (const item of walkFoldPins(entry.state)) {
-              rootNodeIds.push(item.kind === 'fold' ? item.state.summaryNodeId : item.source.nodeId)
-            }
-          } else {
-            rootNodeIds.push(entry.nodeId)
-          }
-        }
-        const loadedNodeIds = new Set<string>()
-        this.loadNodesWithDescendants(rootNodeIds, nodes, loadedNodeIds)
+        // Load visible roots and their effective container descendants. Frozen members are loaded on demand.
+        this.loadEffectiveNodes(compiledView.entries.map((entry) => entry.nodeId), nodes)
 
         for (const node of Object.values(nodes)) {
           if (node.kind === 'container' || !node.bodyFile) continue
@@ -3484,8 +2798,11 @@ export class SqliteContextBackend implements ContextStorageBackend {
           }
           options.onBodyFileRead?.(node.id, node.bodyFile)
           const raw = readFileSync(fullPath, 'utf8')
+          const actualHash = hashContent(raw)
+          const tracked = trackedByNodeId.get(node.id)
           let parsed: LoadedNodeContent
           try {
+            this.assertFrozenBodyHash(node.id, node.bodyFile, actualHash, tracked?.relPath === node.bodyFile ? tracked.contentHash : undefined)
             parsed = parseRawBodyFile(node.id, node.kind, node.bodyFile, raw)
           } catch (error) {
             if (error instanceof ContextValidationError) {
@@ -3497,8 +2814,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
           }
           bodyCache.set(node.id, parsed)
 
-          const actualHash = hashContent(raw)
-          const tracked = trackedByNodeId.get(node.id)
           if (!tracked || tracked.relPath !== node.bodyFile || tracked.contentHash !== actualHash) {
             const st = statSync(fullPath)
             pendingSyncs.push({
@@ -3536,9 +2851,6 @@ export class SqliteContextBackend implements ContextStorageBackend {
                 if (refreshed) nodes[item.nodeId] = refreshed
               }
             }
-            if (compiledView.activeFoldIds.length > 0) {
-              compiledView = this.getCompiledActiveView(cursor)
-            }
           }
         }
       }
@@ -3574,24 +2886,28 @@ export class SqliteContextBackend implements ContextStorageBackend {
   private resolveNodeLocations(nodeId: string): {
     occurrences: ContextSearchOccurrence[]
     sliceIds: string[]
+    frozenSliceIds?: string[]
   } {
-    const ancestorNodeIds = (this.db
-      .prepare(
-        `WITH RECURSIVE anc(id) AS (
-           SELECT ?
-           UNION
-           SELECT cc.container_id
-             FROM container_children cc
-             JOIN anc a ON cc.child_id = a.id
+    const ancestorRows = this.db.prepare(
+      `WITH RECURSIVE anc(id, frozen) AS (
+         SELECT ?, 0
+         UNION
+         SELECT cc.container_id, a.frozen OR EXISTS (
+           SELECT 1 FROM json_each(parent.compression_json, '$.frozenSlotIds') f WHERE f.value = cc.slot_id
          )
-         SELECT id FROM anc`,
-      )
-      .all(nodeId) as SqlRow[]).map((r) => asString(r.id))
+         FROM container_children cc
+         JOIN anc a ON cc.child_id = a.id
+         JOIN nodes parent ON parent.id = cc.container_id
+       )
+       SELECT id, MAX(frozen) AS frozen FROM anc GROUP BY id`,
+    ).all(nodeId) as SqlRow[]
+    const ancestorNodeIds = ancestorRows.map((r) => asString(r.id))
+    const frozenAncestorIds = new Set(ancestorRows.filter((r) => r.frozen === 1).map((r) => asString(r.id)))
 
     const placeholders = ancestorNodeIds.map(() => '?').join(', ')
     const placementRows = this.db
       .prepare(
-        `SELECT id, omitted, label
+        `SELECT id, node_id, omitted, label
            FROM placements
           WHERE node_id IN (${placeholders})
           ORDER BY created_at, id`,
@@ -3603,34 +2919,44 @@ export class SqliteContextBackend implements ContextStorageBackend {
       return {
         placementId: asString(r.id),
         omitted: Number(r.omitted ?? 0) !== 0,
+        ...(frozenAncestorIds.has(asString(r.node_id)) ? { frozen: true } : {}),
         ...(label !== undefined ? { label } : {}),
       }
     })
 
     const sliceRows = this.db
       .prepare(
-        `SELECT DISTINCT slice_id
+        `SELECT DISTINCT slice_id, node_id
            FROM slice_items
           WHERE node_id IN (${placeholders})
           ORDER BY slice_id`,
       )
       .all(...ancestorNodeIds) as SqlRow[]
+    const sliceIds = new Set<string>()
+    const frozenSliceIds = new Set<string>()
+    for (const row of sliceRows) {
+      const id = asString(row.slice_id)
+      sliceIds.add(id)
+      if (frozenAncestorIds.has(asString(row.node_id))) frozenSliceIds.add(id)
+    }
 
     return {
       occurrences,
-      sliceIds: sliceRows.map((r) => asString(r.slice_id)),
+      sliceIds: [...sliceIds],
+      ...(frozenSliceIds.size > 0 ? { frozenSliceIds: [...frozenSliceIds] } : {}),
     }
   }
 
   search(query: string, options: ContextSearchOptions = {}): ContextSearchHit[] {
     this.assertOpen()
+    if (hasLegacyViewCursor(options.cursor)) throw new ContextValidationError([LEGACY_COMPRESSION_MESSAGE])
     const trimmed = query.trim()
     if (trimmed.length === 0) return []
 
     const limit = Math.max(1, options.limit ?? 50)
     const scope = options.scope ?? 'all'
     const cursor = options.cursor ?? this.getActiveCursor()
-    const { activeNodeIds } = this.collectActiveSubgraph(cursor)
+    const activeNodeIds = this.collectActiveNodeIds(cursor)
     if (scope === 'active' && activeNodeIds.size === 0) return []
 
     const kindList = options.kinds && options.kinds.length > 0 ? [...new Set(options.kinds)] : null
@@ -3693,7 +3019,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
       const title = asString(r.title)
       const bodyFile = asOptionalString(r.body_file)
       const bodyText = asString(r.body_text)
-      const { occurrences, sliceIds } = this.resolveNodeLocations(nodeId)
+      const locations = this.resolveNodeLocations(nodeId)
 
       hits.push({
         nodeId,
@@ -3701,8 +3027,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
         title,
         ...(bodyFile !== undefined ? { bodyFile } : {}),
         inActiveView: activeNodeIds.has(nodeId),
-        occurrences,
-        sliceIds,
+        ...locations,
         snippet: buildSnippet(title, bodyText, trimmed),
         matchMode: useFts ? 'fts5-trigram' : 'substring',
       })

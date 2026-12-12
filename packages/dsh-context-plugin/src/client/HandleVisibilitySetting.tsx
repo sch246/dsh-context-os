@@ -6,7 +6,7 @@ export type SupplementalHandleVisibility = 'hover' | 'always'
 
 /** Browser-wide viewing preference; session graph data is unaffected. */
 export function createHandleVisibilityPreference() {
-  return createSnapshotStore<SupplementalHandleVisibility>('hover', {
+  return createSnapshotStore<SupplementalHandleVisibility>('always', {
     persist: { name: 'dsh.context-os.supplementalHandleVisibility' },
   })
 }
@@ -23,7 +23,7 @@ export function HandleVisibilitySetting({ useVisibility, setVisibility }: Handle
     <label className={css.handleVisibilitySetting}>
       <span>ContextOS 把手</span>
       <select
-        aria-label="ContextOS 补充把手显示方式"
+        aria-label="ContextOS 把手显示方式"
         value={visibility === 'always' ? 'always' : 'hover'}
         onChange={(event) => setVisibility(event.currentTarget.value === 'always' ? 'always' : 'hover')}
       >

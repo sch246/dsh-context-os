@@ -21,11 +21,11 @@ it('decodes UTF-8 SSE across arbitrary byte boundaries and rejects a missing ter
   vi.stubGlobal('fetch', fetchMock)
   const onModel = vi.fn()
   const onUpdate = vi.fn()
-  const result = await api.requestContextualSummary('s', ['p'], undefined, { onModel, onUpdate })
+  const result = await api.requestContextualSummary('s', { placementIds: ['p'] }, undefined, { onModel, onUpdate })
   expect(result.summaryText).toBe('正文')
   expect(onModel).toHaveBeenCalledWith({ provider: 'p', model: 'm', reasoningEffort: 'high' })
   expect(onUpdate).toHaveBeenCalledWith({ suggestedTitle: '标题', summaryText: '正' })
-  await expect(api.requestContextualSummary('s', ['p'], undefined, { onUpdate })).rejects.toMatchObject({ code: 'STREAM_INCOMPLETE' })
+  await expect(api.requestContextualSummary('s', { placementIds: ['p'] }, undefined, { onUpdate })).rejects.toMatchObject({ code: 'STREAM_INCOMPLETE' })
 })
 
 it('shows preview and actual models, streams a draft, then aborts before manual edits can be overwritten', async () => {
@@ -36,7 +36,8 @@ it('shows preview and actual models, streams a draft, then aborts before manual 
     options = opts
     return new Promise((resolve) => { finish = resolve })
   })
-  render(<InlineCompressEditor sessionId="s" placementIds={['p']} pinnedCount={0} pinnedNodes={[]} onCancel={() => {}} onConfirmFold={async () => {}} />)
+  vi.spyOn(api, 'previewCompression').mockResolvedValue({ revision: 1, frozenCount: 1, retainedCount: 0, warnings: [], branchImpact: { kind: 'none', affectedBranchCount: 1 } })
+  render(<InlineCompressEditor sessionId="s" selection={{ placementIds: ['p'] }} revision={1} currentRevision={1} busy={false} onCancel={() => {}} onConfirm={async () => {}} />)
   await waitFor(() => expect(screen.getByText('将使用：preview/m · 推理 low')).toBeTruthy())
   fireEvent.click(screen.getByRole('button', { name: '✨ AI 生成摘要' }))
   act(() => {
@@ -54,3 +55,17 @@ it('shows preview and actual models, streams a draft, then aborts before manual 
   expect((screen.getByLabelText('摘要正文') as HTMLTextAreaElement).value).toBe('我的草稿')
   expect(screen.getByText('已停止生成')).toBeTruthy()
 })
+
+for (const kind of ['none','middle','end'] as const) {
+  it(`offers only safe compression actions for ${kind} forks`, async () => {
+    vi.spyOn(api, 'previewCompression').mockResolvedValue({ revision: 4, frozenCount: 2, retainedCount: 1, warnings: ['保留组'], branchImpact: { kind, affectedBranchCount: 3 } })
+    vi.spyOn(api, 'fetchSummaryModel').mockRejectedValue(new Error('manual'))
+    const onConfirm = vi.fn().mockResolvedValue(undefined)
+    render(<InlineCompressEditor sessionId="s" selection={{ placementIds: ['a','b','c'] }} revision={4} currentRevision={4} busy={false} onCancel={() => {}} onConfirm={onConfirm} />)
+    await screen.findByText('保留组')
+    fireEvent.change(screen.getByLabelText('摘要正文'), { target: { value: '自然摘要' } })
+    expect(Boolean(screen.queryByText('强制压缩'))).toBe(kind === 'end')
+    fireEvent.click(screen.getByText(kind === 'none' ? '确认压缩' : '分支后压缩'))
+    expect(onConfirm).toHaveBeenCalledWith('上下文摘要', '自然摘要', kind === 'none' ? 'requireConfirm' : 'branchAndCompress', 4)
+  })
+}

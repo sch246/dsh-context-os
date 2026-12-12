@@ -96,13 +96,13 @@ it('registers a General preference, updates global handle opacity, and disposes 
   const Setting = registration.component
   const props: HandleVisibilitySettingProps = { useVisibility: (selector) => selector(injected.hooks.visibility.getSnapshot()), setVisibility: injected.setVisibility }
   const view = render(<Setting {...props} />)
-  const select = screen.getByRole('combobox', { name: 'ContextOS 补充把手显示方式' }) as HTMLSelectElement
-  expect(select.value).toBe('hover')
-  expect(document.documentElement.style.getPropertyValue('--dsh-context-supplemental-handle-opacity')).toBe('0')
-  fireEvent.change(select, { target: { value: 'always' } })
-  view.rerender(<Setting {...props} />)
+  const select = screen.getByRole('combobox', { name: 'ContextOS 把手显示方式' }) as HTMLSelectElement
   expect(select.value).toBe('always')
   expect(document.documentElement.style.getPropertyValue('--dsh-context-supplemental-handle-opacity')).toBe('0.72')
+  fireEvent.change(select, { target: { value: 'hover' } })
+  view.rerender(<Setting {...props} />)
+  expect(select.value).toBe('hover')
+  expect(document.documentElement.style.getPropertyValue('--dsh-context-supplemental-handle-opacity')).toBe('0')
   for (const dispose of disposers.reverse()) dispose()
   expect(registrations.size).toBe(0)
   expect(document.documentElement.style.getPropertyValue('--dsh-context-supplemental-handle-opacity')).toBe('')

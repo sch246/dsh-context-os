@@ -1,3 +1,4 @@
+import { waitFor as waitForSeam } from '@testing-library/react'
 // @vitest-environment jsdom
 import { render } from './fixtures/render.tsx'
 
@@ -110,7 +111,7 @@ describe('ContextOS R2 UI architecture', () => {
   })
 
   describe('R2-3 / R3-U6+U7: Seam 3-point controls on root and container seams', () => {
-    it('renders [↑] [+] [↓] three-point slots on both top-level and inside-container seams', () => {
+    it('renders [↑] [+] [↓] three-point slots on both top-level and inside-container seams', async () => {
       const onSelectAbove = vi.fn()
       const onSelectBelow = vi.fn()
       const onInsert = vi.fn()
@@ -125,6 +126,7 @@ describe('ContextOS R2 UI architecture', () => {
           onInsert={onInsert}
         />,
       )
+      await revealControls(container.querySelector('[data-seam-index]')!)
       expect(container.querySelector('[data-seam-slot="above"]')).not.toBeNull()
       expect(container.querySelector('[data-seam-slot="insert"]')).not.toBeNull()
       expect(container.querySelector('[data-seam-slot="below"]')).not.toBeNull()
@@ -146,6 +148,7 @@ describe('ContextOS R2 UI architecture', () => {
       )
       expect(screen.getByRole('button', { name: '选择上方所有片段' })).toBeTruthy()
       expect(screen.getByRole('button', { name: '选择下方所有片段' })).toBeTruthy()
+      await revealControls(container.querySelector('[data-seam-index]')!)
       expect(screen.getByRole('button', { name: /插入用户消息/ })).toBeTruthy()
     })
   })
@@ -638,3 +641,8 @@ describe('ContextOS R2 UI architecture', () => {
     })
   })
 })
+
+async function revealControls(seam: Element) {
+  fireEvent.pointerEnter(seam)
+  await waitForSeam(() => expect(seam.querySelector('[data-seam-slot]')).not.toBeNull())
+}

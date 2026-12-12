@@ -17,25 +17,15 @@ function node(id: string): ChainNodeView {
   return { placementId: id, nodeId: `n-${id}`, kind: 'note', title: id, pinned: false, omitted: false, updatedAt: 1, estimatedTokens: 1, body: { text: id } }
 }
 
-function fixture(emptyFold = false) {
-  const fold: ChainNodeView = { ...node('outer'), placementId: undefined, kind: 'summary', foldId: 'outer' }
-  const chain = [fold, node('p3')]
+function fixture(allPinned = false) {
+  const group: ChainNodeView = { ...node('outer'), kind: 'container',
+    compression: { summarySlotId: 's', frozenSlotIds: ['a'] },
+    children: [ { ...node('summary'), slotId: 's', kind: 'context' }, { ...node('original'), slotId: 'a' }, { ...node('live'), slotId: 'b', pinned: true } ] }
+  const chain = [group, { ...node('p3'), pinned: allPinned }]
   const graph = {
-    id: 'g', title: 'test', revision: 5,
-    activeCursor: { kind: 'placement' as const, placementId: 'p3' },
-    placements: {
-      p1: { id: 'p1', nodeId: 'n-p1', parentId: null },
-      p2: { id: 'p2', nodeId: 'n-p2', parentId: 'p1' },
-      omitted: { id: 'omitted', nodeId: 'n-omitted', parentId: 'p2', omitted: true },
-      p3: { id: 'p3', nodeId: 'n-p3', parentId: 'omitted' },
-      external: { id: 'external', nodeId: 'n-external', parentId: 'p1' },
-    },
-    nodes: { 'n-p1': { pinned: false }, 'n-p2': { children: ['pinned-child'] }, 'pinned-child': { pinned: true }, 'n-p3': {} },
-    folds: {
-      outer: { sources: emptyFold ? [] : [{ placementId: 'p2' }, { placementId: 'omitted' }, { placementId: 'external' }, { placementId: 'missing' }], childFoldIds: emptyFold ? [] : ['inner'] },
-      inner: { sources: [{ placementId: 'p1' }, { placementId: 'p2' }], childFoldIds: ['deep'] },
-      deep: { sources: [{ placementId: 'p1' }] },
-    },
+    id: 'g', title: 'test', revision: 5, activeCursor: { kind: 'placement' as const, placementId: 'p3' },
+    placements: { outer: { id: 'outer', nodeId: 'n-outer', parentId: null }, p3: { id: 'p3', nodeId: 'n-p3', parentId: 'outer' } },
+    nodes: { 'n-outer': { children: ['n-summary', 'n-original', 'n-live'] }, 'n-live': { pinned: true }, 'n-p3': { pinned: allPinned } },
   }
   const state: WorkspaceViewState = { sessionId: 'delete', exists: true, revision: 5, workspaceDir: '/tmp', graph, chain, slices: [], allNodes: [], undoRedo: { canUndo: false, canRedo: false }, traceCount: 0 }
   const snapshot = { nodes: { get: () => undefined, values: () => [] }, navigation: { items: () => [] }, timeline: { turnOrder: [], turns: new Map() } } as never as ChatSnapshot
@@ -55,7 +45,7 @@ function fixture(emptyFold = false) {
 }
 
 async function selectDelete(container: HTMLElement): Promise<void> {
-  fireEvent.click(container.querySelector('[data-fold-id="outer"]')!)
+  fireEvent.click(container.querySelector('[data-placement-id="outer"]')!)
   fireEvent.click(container.querySelector('[data-placement-id="p3"]')!, { shiftKey: true })
   fireEvent.click(container.querySelector('[data-temp-selection-rail="true"] button')!)
   fireEvent.click(await screen.findByRole('menuitem', { name: /删除/ }))
@@ -63,18 +53,18 @@ async function selectDelete(container: HTMLElement): Promise<void> {
 
 function json(body: unknown, status = 200): Response { return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }) }
 
-it('expands nested folds into ordered unique live sources and counts current recursive pins', async () => {
+it('plans deletion against group placements without expanding frozen originals', async () => {
   const { props, state, setState } = fixture()
   const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => String(input).includes('plan-remove')
-    ? json({ ok: true, plan: { baseRevision: 5, placementIds: ['p1', 'p2', 'p3'], removablePlacementIds: ['p1', 'p3'], skippedPinnedPlacementIds: ['p2'], crossesBranchPoint: false, branchPointPlacementIds: [], affectedExternalBranches: 0, affectedFoldIds: ['outer'] } })
+    ? json({ ok: true, plan: { baseRevision: 5, placementIds: ['outer', 'p3'], removablePlacementIds: ['p3'], skippedPinnedPlacementIds: ['outer'], crossesBranchPoint: false, branchPointPlacementIds: [], affectedExternalBranches: 0 } })
     : json({ ok: true, state }))
   vi.stubGlobal('fetch', fetchMock)
   const { container } = render(<ContextFlow {...props} />)
   await selectDelete(container)
   await waitFor(() => expect(setState).toHaveBeenCalledOnce())
-  expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({ placementIds: ['p1', 'p2', 'p3'], respectPinned: true })
-  expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({ op: { type: 'placement.removeRange', placementIds: ['p1', 'p2', 'p3'], respectPinned: true, crossBranchStrategy: 'forceDelete' }, expectedRevision: 5 })
-  expect(screen.getByText('已删除 2 项，跳过 1 项已钉住片段')).toBeTruthy()
+  expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({ placementIds: ['outer', 'p3'], respectPinned: true })
+  expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({ op: { type: 'placement.removeRange', placementIds: ['outer', 'p3'], respectPinned: true, crossBranchStrategy: 'forceDelete' }, expectedRevision: 5 })
+  expect(screen.getByText('已删除 1 项，跳过 1 项已钉住片段')).toBeTruthy()
 })
 
 it('shows plan 400 validation errors and keeps selection without sending a delete mutation', async () => {
@@ -89,13 +79,13 @@ it('shows plan 400 validation errors and keeps selection without sending a delet
   expect(container.querySelector('[data-temp-selection-rail="true"]')).toBeTruthy()
 })
 
-it('reports a fold without live sources and does not delete the other selected placement', async () => {
+it('skips an entirely pinned selection without a request', async () => {
   const { props } = fixture(true)
   const fetchMock = vi.fn()
   vi.stubGlobal('fetch', fetchMock)
   const { container } = render(<ContextFlow {...props} />)
   await selectDelete(container)
-  expect(await screen.findByText(/没有当前分支中可删除的存活原文/)).toBeTruthy()
+  expect(await screen.findByText(/均已钉住/)).toBeTruthy()
   expect(fetchMock).not.toHaveBeenCalled()
 })
 
@@ -106,5 +96,5 @@ it('uses requireConfirm fallback only when the planning route returns 404', asyn
   const { container } = render(<ContextFlow {...props} />)
   await selectDelete(container)
   await waitFor(() => expect(setState).toHaveBeenCalledOnce())
-  expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({ op: { crossBranchStrategy: 'requireConfirm', placementIds: ['p1', 'p2', 'p3'] } })
+  expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({ op: { crossBranchStrategy: 'requireConfirm', placementIds: ['outer', 'p3'] } })
 })

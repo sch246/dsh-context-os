@@ -109,6 +109,17 @@ test('default pin rules apply to newly created messages without changing existin
     assert.equal(node.pinned, true, `imported ${kind}`)
   }
 
+  const importedStore = manager.getStore('imported-pins')
+  const importedUser = imported.find(n => n.kind === 'user')!
+  const importedContext = imported.find(n => n.kind === 'context')!
+  importedStore.applyOp({ type: 'node.setPinned', nodeId: importedUser.id, pinned: false })
+  manager.setDefaultPinRules([{ kind: 'user' }])
+  manager.prepareStep({
+    sessionId: 'imported-pins', turn: 2, step: 1, renderedSystemPrompt: 'System', newUserMessages: [],
+  })
+  assert.equal(importedStore.getNodeMeta(importedUser.id)?.pinned, false)
+  assert.equal(importedStore.getNodeMeta(importedContext.id)?.pinned, true)
+
   const defaultSid = 'default-pins'
   const defaults = new DshContextManager(join(rootDir, 'defaults'))
   t.after(() => defaults.close())

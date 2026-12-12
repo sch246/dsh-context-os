@@ -13,7 +13,6 @@ import {
   type BranchSwitchState,
   type ContextHighlightController,
   type ContextHighlightState,
-  type DraftFoldHighlight,
   type FlowRangeSelectTarget,
   type HighlightSource,
   type LinkedHoverTarget,
@@ -30,7 +29,7 @@ import {
 import { deriveFallbackRawProjection, filterRawChatView } from './raw-projection.ts'
 import { extractVisibleScrollOrder, reconcileContextFlowItems } from './reconcile-step.ts'
 import { useContextState } from './useContextState.ts'
-import type { ChainNodeView, FoldBlockView, SessionCapabilityHint, WorkspaceViewState } from './types.ts'
+import type { ChainNodeView, SessionCapabilityHint, WorkspaceViewState } from './types.ts'
 import css from './ContextOS.module.css'
 
 const CLOSE_LATCH_MS = 75
@@ -71,23 +70,12 @@ function escapeAttrValue(value: string): string {
 function deriveBranchSignatureFromState(state: WorkspaceViewState | null): string {
   if (!state) return ''
   const parts: string[] = []
-  const walkFold = (fold: FoldBlockView): void => {
-    for (const branch of fold.crossedBranches) {
-      if (branch.siblings.length <= 1) continue
-      const activeId = branch.activeSiblingId ?? branch.siblings[0]?.id ?? '0'
-      parts.push(`${branch.forkPlacementId}:${activeId}`)
-    }
-    for (const child of fold.pinnedChildren) {
-      if (child.fold) walkFold(child.fold)
-    }
-  }
   for (const node of state.chain) {
     if (node.siblings && node.siblings.total > 1) {
       const fid = node.siblings.parentId ?? '__root__'
       const activeSib = node.siblings.items[node.siblings.activeIndex]
       parts.push(`${fid}:${activeSib?.id ?? node.siblings.activeIndex}`)
     }
-    if (node.fold) walkFold(node.fold)
   }
   if (parts.length > 0) return parts.join('|')
   const cursor = state.graph?.activeCursor
@@ -267,40 +255,17 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children }: Chat
   const setSelection = useCallback((next: SelectionHighlight | null) => {
     setHighlightState((prev) => (prev.selection === next ? prev : { ...prev, selection: next }))
   }, [])
-  const setDraftFold = useCallback((next: DraftFoldHighlight | null) => {
-    setHighlightState((prev) => (prev.draftFold === next ? prev : { ...prev, draftFold: next }))
-  }, [])
   const setActionPreview = useCallback((next: ActionPreviewHighlight | null) => {
     setHighlightState((prev) => (prev.actionPreview === next ? prev : { ...prev, actionPreview: next }))
   }, [])
-  const setFoldExpanded = useCallback((foldId: string, expanded: boolean) => {
+  const setVisibleUser = useCallback((occurrenceKey: string, expanded: boolean) => {
     setHighlightState((prev) => {
-      const has = prev.expandedFoldIds.has(foldId)
+      const has = prev.visibleUsers.has(occurrenceKey)
       if (has === expanded) return prev
-      const next = new Set(prev.expandedFoldIds)
-      if (expanded) next.add(foldId)
-      else next.delete(foldId)
-      return { ...prev, expandedFoldIds: next }
-    })
-  }, [])
-  const setPinnedItemExpanded = useCallback((placementId: string, expanded: boolean) => {
-    setHighlightState((prev) => {
-      const has = prev.expandedPinnedPlacementIds.has(placementId)
-      if (has === expanded) return prev
-      const next = new Set(prev.expandedPinnedPlacementIds)
-      if (expanded) next.add(placementId)
-      else next.delete(placementId)
-      return { ...prev, expandedPinnedPlacementIds: next }
-    })
-  }, [])
-  const setFoldPinnedGroupExpanded = useCallback((foldId: string, expanded: boolean) => {
-    setHighlightState((prev) => {
-      const has = prev.expandedPinnedGroupFoldIds.has(foldId)
-      if (has === expanded) return prev
-      const next = new Set(prev.expandedPinnedGroupFoldIds)
-      if (expanded) next.add(foldId)
-      else next.delete(foldId)
-      return { ...prev, expandedPinnedGroupFoldIds: next }
+      const next = new Set(prev.visibleUsers)
+      if (expanded) next.add(occurrenceKey)
+      else next.delete(occurrenceKey)
+      return { ...prev, visibleUsers: next }
     })
   }, [])
 
@@ -525,11 +490,8 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children }: Chat
     clearLinkedHoverIfSource,
     setViewportRange,
     setSelection,
-    setDraftFold,
     setActionPreview,
-    setFoldExpanded,
-    setPinnedItemExpanded,
-    setFoldPinnedGroupExpanded,
+    setVisibleUser,
     flipRegistry: flipRegistryRef.current,
   }), [
     highlightState,
@@ -541,11 +503,8 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children }: Chat
     clearLinkedHoverIfSource,
     setViewportRange,
     setSelection,
-    setDraftFold,
     setActionPreview,
-    setFoldExpanded,
-    setPinnedItemExpanded,
-    setFoldPinnedGroupExpanded,
+    setVisibleUser,
   ])
 
   const bootingContextMode =

@@ -106,6 +106,8 @@ export interface ContextNodeMeta {
   children?: string[]
   /** Permanent workspace-unique slot IDs for container children (aligned 1:1 with `children`). */
   childSlotIds?: string[]
+  /** Direct slots in this container. Frozen members retain their physical order. */
+  compression?: { summarySlotId: string; frozenSlotIds: string[] }
   /** A1 reserved field: groups adjacent atomic fragments produced in the same model step. */
   stepId?: string
   /** External file reference specification for file-ref nodes. */
@@ -143,8 +145,6 @@ export interface Placement {
   slotId?: string
   omitted?: boolean
   label?: string
-  /** Records original placement IDs replaced when this placement is a folded summary. */
-  foldedPlacementIds?: string[]
   createdAt: number
 }
 
@@ -158,55 +158,6 @@ export interface ContextSlice {
   updatedAt: number
 }
 
-export interface FoldSourceSnapshot {
-  /** Covered top-level placement ID at fold time (ancestor -> descendant). */
-  placementId: string
-  /** Permanent slot ID captured at fold time (if any). */
-  slotId?: string
-  nodeId: string
-  kind: ContextNodeKind
-  title: string
-  /** Fingerprint of the node (+ recursive children) at fold time for staleness detection. */
-  contentHash: string
-  /** Whether this node (or any descendant) was pinned at fold time. */
-  pinnedAtFold: boolean
-}
-
-export interface FoldRecord {
-  id: string
-  /** Editable summary node (kind: 'summary', body stored in nodes/*.md). */
-  summaryNodeId: string
-  /** Permanent workspace-unique short slot ID for this folded replacement block (e.g. "c12"). */
-  slotId: string
-  /** Branch tip placement when this fold was committed (for commit-point marker & view inheritance). */
-  commitTipPlacementId: string
-  /** Ordered covered source snapshots (ancestor -> descendant), including pinned items swallowed into attributes. */
-  sources: FoldSourceSnapshot[]
-  /** Optional direct child fold IDs when folding over an existing fold block (DAG, no cycles). */
-  childFoldIds?: string[]
-  /** Placement immediately before the covered range at fold time (null = head of chain). */
-  anchorBeforePlacementId: string | null
-  /** Placement immediately after the covered range at fold time (null = tail). */
-  anchorAfterPlacementId: string | null
-  createdAt: number
-  updatedAt: number
-}
-
-export interface ViewCommit {
-  id: string
-  parentId: string | null
-  commitTipPlacementId: string
-  kind: 'fold' | 'unfold'
-  foldId: string
-  createdAt: number
-}
-
-export interface BranchHeadState {
-  tipPlacementId: string
-  viewVersionId: string | null
-  updatedAt: number
-}
-
 export type CrossBranchDeleteStrategy = 'requireConfirm' | 'forceDelete' | 'branchAndDelete'
 
 export interface RemoveRangePlan {
@@ -217,11 +168,10 @@ export interface RemoveRangePlan {
   crossesBranchPoint: boolean
   branchPointPlacementIds: string[]
   affectedExternalBranches: number
-  affectedFoldIds: string[]
 }
 
 export type ContextCursor =
-  | { kind: 'placement'; placementId: string; viewVersionId?: string | null }
+  | { kind: 'placement'; placementId: string }
   | { kind: 'slice'; sliceId: string }
   | { kind: 'empty' }
 
@@ -244,9 +194,6 @@ export interface ContextWorkspaceGraph {
   nodes: Record<string, ContextNodeMeta>
   placements: Record<string, Placement>
   slices: Record<string, ContextSlice>
-  folds?: Record<string, FoldRecord>
-  viewCommits?: Record<string, ViewCommit>
-  branchHeads?: Record<string, BranchHeadState>
 }
 
 export interface LoadedNodeContent {
@@ -307,12 +254,6 @@ export interface MaterializedItem {
   signatureStripped?: boolean
   /** True when an orphan reasoning atom without valid replayState was safely omitted from LLM messages. */
   omittedAsOrphanReasoning?: boolean
-  /** Present when this materialized item came from a branch-tail FoldRecord. */
-  foldId?: string
-  /** Number of surviving pinned sources included in this fold's structured attributes. */
-  pinnedSourceCount?: number
-  /** True when any source in this fold has been edited, re-pinned, or deleted since fold time. */
-  stale?: boolean
 }
 
 export interface MaterializedContext {
@@ -355,6 +296,7 @@ export interface SerializedBlock {
   messageSource?: Record<string, unknown>
   messageRole?: 'user' | 'developer'
   trigger?: boolean
+  compression?: { frozenChildIndices: number[] }
   children?: SerializedBlock[]
 }
 
@@ -389,6 +331,29 @@ export interface ChildStepRef {
 }
 
 export type ContextOp =
+  | {
+      type: 'group.compress'
+      placementIds: string[]
+      summaryTitle: string
+      summaryText: string
+      crossBranchStrategy?: 'requireConfirm' | 'forceCompress' | 'branchAndCompress'
+    }
+  | {
+      type: 'group.compress'
+      ownerPlacementId: string
+      containerPath: readonly ChildStepRef[]
+      childSteps: readonly ChildStepRef[]
+      summaryTitle: string
+      summaryText: string
+      crossBranchStrategy?: 'requireConfirm' | 'forceCompress' | 'branchAndCompress'
+    }
+  | {
+      type: 'group.decompress'
+      placementId: string
+      childSlotPath?: string[]
+      dissolve?: boolean
+      crossBranchStrategy?: 'requireConfirm' | 'forceDecompress' | 'branchAndDecompress'
+    }
   | {
       type: 'node.create'
       id?: string
@@ -444,6 +409,7 @@ export type ContextOp =
     }
   | {
       type: 'placement.editAction'
+      path?: readonly ChildStepRef[]
       placementId: string
       mode: EditCommitMode
       title?: string
@@ -578,6 +544,7 @@ export type ContextOp =
     }
   | {
       type: 'group.removeChild'
+      crossBranchStrategy?: 'requireConfirm' | 'branchAndDelete' | 'forceDelete'
       /** Top-level container placement owning the nested child to remove. */
       ownerPlacementId: string
       /** Exact nested occurrence path from ownerPlacement root container down to the target child. */
@@ -587,6 +554,7 @@ export type ContextOp =
     }
   | {
       type: 'group.removeChildren'
+      crossBranchStrategy?: 'requireConfirm' | 'branchAndDelete' | 'forceDelete'
       /** Top-level container placement owning the nested children to remove. */
       ownerPlacementId: string
       /** Path from ownerPlacement root container down to the target parent container ([] means directly inside root). */
@@ -598,10 +566,12 @@ export type ContextOp =
     }
   | {
       type: 'group.ungroup'
+      crossBranchStrategy?: 'requireConfirm' | 'branchAndDelete' | 'forceDelete'
       placementId: string
     }
   | {
       type: 'group.ungroup'
+      crossBranchStrategy?: 'requireConfirm' | 'branchAndDelete' | 'forceDelete'
       ownerPlacementId: string
       /** Non-empty exact path from ownerPlacement root container down to the sub-group to ungroup. */
       path: readonly ChildStepRef[]
@@ -618,7 +588,8 @@ export type ContextOp =
       ownerPlacementId: string
       /** Non-empty exact path from ownerPlacement root container down to the edited nested sub-group. */
       path: readonly ChildStepRef[]
-      mode: 'save'
+      mode: EditCommitMode
+      branchLabel?: string
       draft: GroupDraftNode
     }
   | {
@@ -644,32 +615,6 @@ export type ContextOp =
       childPath?: string[]
       /** Explicitly allow mutating a shared tool-exchange/tool-pair node in place. */
       global?: boolean
-    }
-  | {
-      type: 'range.fold'
-      /** Ordered contiguous placement IDs along one branch (ancestor -> descendant). */
-      placementIds?: string[]
-      /** Optional active fold IDs to include in a nested fold. */
-      foldIds?: string[]
-      /** Optional ordered active view target IDs (placementId or foldId) to fold together. */
-      targetIds?: string[]
-      summaryTitle: string
-      summaryText: string
-      /** Optional per-segment summaries (legacy compat). */
-      segmentSummaries?: readonly { title?: string; text: string }[]
-      summaryNodeId?: string
-      summaryPlacementId?: string
-      /** Optional custom fold ID for branch-tail FoldRecord. */
-      foldId?: string
-      /** Keep pinned items inside the fold's structured pinned attribute section (default true). */
-      respectPinned?: boolean
-    }
-  | {
-      type: 'range.unfold'
-      /** Branch-tail fold ID to unfold on the current branch. */
-      foldId?: string
-      /** Legacy summary placement ID (or fold ID) to unfold. */
-      summaryPlacementId?: string
     }
   | {
       type: 'slice.create'

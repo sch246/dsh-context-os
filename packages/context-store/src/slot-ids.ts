@@ -67,11 +67,6 @@ export function collectUsedSlotIds(graph: ContextWorkspaceGraph): Set<string> {
       }
     }
   }
-  for (const fold of Object.values(graph.folds ?? {})) {
-    if (typeof fold.slotId === 'string' && fold.slotId.length > 0) {
-      used.add(fold.slotId)
-    }
-  }
   return used
 }
 
@@ -220,17 +215,6 @@ export function ensureGraphSlotIds(graph: ContextWorkspaceGraph): boolean {
     }
     if (needsUpdate) {
       slice.itemSlotIds = nextSlots
-      changed = true
-    }
-  }
-
-  // 4. Folds ordered by (createdAt, id)
-  const sortedFolds = Object.values(graph.folds ?? {}).sort(
-    (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
-  )
-  for (const fold of sortedFolds) {
-    if (!fold.slotId) {
-      fold.slotId = allocateSlotId(graph, used)
       changed = true
     }
   }

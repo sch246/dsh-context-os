@@ -176,7 +176,7 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
     })
   })
 
-  it('supports reversible range fold/unfold, undo/redo, live file-ref, and KV prefix diff', () => {
+  it('supports reversible group compression, undo/redo, live file-ref, and KV prefix diff', () => {
     withTempDir((dir) => {
       const externalFile = join(dir, 'spec.md')
       writeFileSync(externalFile, 'Spec v1', 'utf8')
@@ -201,9 +201,9 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
       assert.equal(baseline.messages.length, 4)
       assert.ok(baseline.messages[0]?.content.includes('Spec v1'))
 
-      // Fold p1..p2 into a reversible summary
+      // Compress p1..p2 while keeping the preceding file reference.
       const pSum = store.applyOp({
-        type: 'range.fold',
+        type: 'group.compress',
         placementIds: [p1, p2],
         summaryTitle: 'Debug conclusion',
         summaryText: 'Root cause confirmed.',
@@ -219,7 +219,7 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
       assert.equal(diff.invalidatedFromIndex, 1)
 
       // Unfold restores exact original 4 messages
-      store.applyOp({ type: 'range.unfold', summaryPlacementId: pSum })
+      store.applyOp({ type: 'group.decompress', placementId: pSum, dissolve: true })
       const unfolded = store.materialize()
       assert.equal(unfolded.messages.length, 4)
       assert.deepEqual(unfolded.prefixHashes, baseline.prefixHashes)
@@ -259,7 +259,7 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
     })
   })
 
-  it('auto-linearizes across fork points on group.create, range.fold, and placement.removeRange while preserving old branches', () => {
+  it('auto-linearizes group.create across fork points while preserving old branches', () => {
     withTempDir((dir) => {
       const store = ContextWorkspaceStore.create(dir)
       const nSys = store.applyOp({ type: 'node.create', kind: 'system', title: 'Sys', text: 'S', pinned: true }).createdId!
@@ -311,7 +311,7 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
     })
   })
 
-  it('protects pinned nodes during removeRange and range.fold', () => {
+  it('protects pinned nodes during removal and compression', () => {
     withTempDir((dir) => {
       const store = ContextWorkspaceStore.create(dir)
       const n1 = store.applyOp({ type: 'node.create', kind: 'user', title: 'U1', text: 'drop me' }).createdId!
@@ -330,25 +330,14 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
         ['pinned truth'],
       )
 
-      // Undo and test range.fold retaining pinned node inside structured pinned attributes
       assert.equal(store.undo(), true)
       store.applyOp({
-        type: 'range.fold',
+        type: 'group.compress',
         placementIds: [p1, p2, p3],
         summaryTitle: 'Condensed',
         summaryText: 'Summary of non-pinned',
       })
-      const matFolded = store.materialize()
-      assert.equal(matFolded.messages.length, 1)
-      const payload = JSON.parse(matFolded.messages[0]!.content) as {
-        type: string
-        title: string
-        summary: string
-        pinned: Array<{ role: string; title: string; text: string }>
-      }
-      assert.equal(payload.type, 'historical_compression')
-      assert.equal(payload.summary, 'Summary of non-pinned')
-      assert.ok(payload.pinned.some((p) => p.text === 'pinned truth'))
+      assert.deepEqual(store.materialize().messages.map((m) => m.content), ['Summary of non-pinned', 'pinned truth'])
     })
   })
 
@@ -847,7 +836,7 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
     })
   })
 
-  it('enforces recursive pinned protection and retains nested pinned descendants in branch-tail range.fold', () => {
+  it('enforces recursive pinned protection during removal and compression', () => {
     withTempDir((dir) => {
       const store = ContextWorkspaceStore.create(dir)
       const nA = store.applyOp({ type: 'node.create', kind: 'user', title: 'A', text: 'msg A' }).createdId!
@@ -890,87 +879,23 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
         ['nested pinned fact'],
       )
 
-      // 2. Undo and test branch-tail single-block range.fold: [A, PINNED_GROUP, B, C] -> single FoldRecord with pinned attribute
       assert.equal(store.undo(), true)
-      const foldRes = store.applyOp({
-        type: 'range.fold',
+      const before = store.getGraph()
+      const groupPlacementId = store.applyOp({
+        type: 'group.compress',
         placementIds: [pA, pPinnedGroup, pB, pC],
         summaryTitle: 'Unified Summary',
-        summaryText: 'Folded segment',
-      })
-      const foldId = foldRes.createdId!
-      assert.equal(foldRes.meta?.foldId, foldId)
-      assert.equal(foldRes.meta?.pinnedCount, 1)
-      assert.equal(foldRes.meta?.coveredCount, 4)
+        summaryText: 'Compressed segment',
+      }).createdId!
+      const graph = store.getGraph()
+      const group = graph.nodes[graph.placements[groupPlacementId]!.nodeId]!
+      assert.deepEqual(group.children?.slice(1).map(id => graph.nodes[id]?.title), ['A', 'Outer', 'B', 'C'])
+      assert.deepEqual(group.childSlotIds?.slice(1), [pA, pPinnedGroup, pB, pC].map(id => before.placements[id]!.slotId))
+      assert.deepEqual(group.compression?.frozenSlotIds, [pA, pB, pC].map(id => before.placements[id]!.slotId))
+      assert.deepEqual(store.materialize().messages.map((m) => m.content), ['Compressed segment', 'nested pinned fact'])
 
-      const foldedMat = store.materialize()
-      assert.equal(foldedMat.messages.length, 1)
-      assert.equal(foldedMat.items[0]?.foldId, foldId)
-      assert.equal(foldedMat.items[0]?.pinnedSourceCount, 1)
-      const payload = JSON.parse(foldedMat.messages[0]!.content) as {
-        type: string
-        title: string
-        summary: string
-        pinned: Array<{ role: string; title: string; text: string }>
-      }
-      assert.equal(payload.type, 'historical_compression')
-      assert.equal(payload.title, 'Unified Summary')
-      assert.equal(payload.summary, 'Folded segment')
-      assert.deepEqual(
-        payload.pinned.map((p) => p.text),
-        ['nested pinned fact'],
-      )
-
-      // Physical placements remain intact (no omitted mutation, no tail cloning)
-      const g = store.getGraph()
-      assert.equal(g.placements[pA]?.omitted, undefined)
-      assert.equal(g.placements[pB]?.omitted, undefined)
-      assert.equal(g.placements[pC]?.omitted, undefined)
-      assert.deepEqual(
-        g.folds?.[foldId]?.sources.map((s) => s.placementId),
-        [pA, pPinnedGroup, pB, pC],
-      )
-
-      // Unfolding restores the exact original 4-message sequence
-      store.applyOp({ type: 'range.unfold', foldId })
-      assert.deepEqual(
-        store.materialize().messages.map((m) => m.content),
-        ['msg A', 'nested pinned fact', 'msg B', 'msg C'],
-      )
-    })
-  })
-
-  it('rejects colliding summaryNodeId/summaryPlacementId in range.fold without mutating existing nodes (P0-3)', () => {
-    withTempDir((dir) => {
-      const store = ContextWorkspaceStore.create(dir)
-      const nKeep = store.applyOp({ type: 'node.create', kind: 'user', title: 'Keep', text: 'important' }).createdId!
-      const pKeep = store.applyOp({ type: 'placement.append', nodeId: nKeep }).createdId!
-      const nFold = store.applyOp({ type: 'node.create', kind: 'assistant', title: 'Fold', text: 'fold me' }).createdId!
-      const pFold = store.applyOp({ type: 'placement.append', nodeId: nFold }).createdId!
-
-      assert.throws(
-        () =>
-          store.applyOp({
-            type: 'range.fold',
-            placementIds: [pFold],
-            summaryTitle: 'Collision',
-            summaryText: 'Evil overwrite',
-            summaryNodeId: nKeep,
-          }),
-        /already exists/,
-      )
-      assert.throws(
-        () =>
-          store.applyOp({
-            type: 'range.fold',
-            placementIds: [pFold],
-            summaryTitle: 'Collision',
-            summaryText: 'Evil overwrite',
-            summaryPlacementId: pKeep,
-          }),
-        /already exists/,
-      )
-      assert.equal(store.getNodeBody(nKeep)?.text, 'important')
+      store.applyOp({ type: 'group.decompress', placementId: groupPlacementId, dissolve: true })
+      assert.deepEqual(store.materialize().messages.map((m) => m.content), ['msg A', 'nested pinned fact', 'msg B', 'msg C'])
     })
   })
 
@@ -995,7 +920,7 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
     })
   })
 
-  it('counts slice refs in CoW, rejects stale owners, validates move/index/sibling-branch isolation, and unfolds branched segments in place', () => {
+  it('counts slice refs in CoW, rejects stale owners, validates move/index/sibling-branch isolation, and decompresses branched segments in place', () => {
     withTempDir((dir) => {
       const store = ContextWorkspaceStore.create(dir, { projectRoot: dir })
       const n1 = store.applyOp({ type: 'node.create', kind: 'user', title: 'Shared', text: 'orig' }).createdId!
@@ -1013,7 +938,7 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
         ContextConflictError,
       )
 
-      // Branch-tail fold across a fork point must NOT create fake forks or affect side branches
+      // Compression forks the selected continuation and preserves the original side branch.
       const nA = store.applyOp({ type: 'node.create', kind: 'user', title: 'A', text: 'A' }).createdId!
       const pA = store.applyOp({ type: 'placement.append', nodeId: nA }).createdId!
       const nPin = store.applyOp({ type: 'node.create', kind: 'user', title: 'Pin', text: 'PIN', pinned: true }).createdId!
@@ -1023,33 +948,22 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
       const nSide = store.applyOp({ type: 'node.create', kind: 'assistant', title: 'Side', text: 'SIDE' }).createdId!
       const pSide = store.applyOp({ type: 'placement.branch', fromPlacementId: pA, nodeId: nSide, moveCursor: false }).createdId!
 
-      const placementCountBeforeFold = Object.keys(store.getGraph().placements).length
-      const foldId = store.applyOp({
-        type: 'range.fold',
+      const groupPlacementId = store.applyOp({
+        type: 'group.compress',
         placementIds: [pA, pPin, pB],
         summaryTitle: 'Seg',
         summaryText: 'Unified branch summary',
+        crossBranchStrategy: 'branchAndCompress',
       }).createdId!
-      assert.equal(
-        Object.keys(store.getGraph().placements).length,
-        placementCountBeforeFold,
-        'branch-tail fold must not create any new placements or fake forks',
-      )
-      const foldedCur = store.getGraph().activeCursor
-      assert.equal(foldedCur.kind, 'placement')
-      assert.equal(foldedCur.kind === 'placement' ? foldedCur.placementId : '', pB)
-      const foldedTexts = store.materialize().messages.map((m) => m.content)
-      assert.ok(foldedTexts.some((t) => t.includes('Unified branch summary') && t.includes('PIN')))
+      assert.deepEqual(store.materialize().messages.map(m => m.content), ['branch-only', 'Unified branch summary', 'PIN'])
       // Side branch pSide remains completely unaffected
       assert.deepEqual(
         store.materialize({ cursor: { kind: 'placement', placementId: pSide } }).messages.map((m) => m.content),
         ['branch-only', 'A', 'SIDE'],
       )
 
-      // Unfold restores [branch-only, A, PIN, B] without touching side branch
-      store.applyOp({ type: 'range.unfold', foldId })
-      const afterUnfold = store.materialize().messages.map((m) => m.content)
-      assert.deepEqual(afterUnfold, ['branch-only', 'A', 'PIN', 'B'])
+      store.applyOp({ type: 'group.decompress', placementId: groupPlacementId, dissolve: true })
+      assert.deepEqual(store.materialize().messages.map((m) => m.content), ['branch-only', 'A', 'PIN', 'B'])
 
       // Inner container dissolution adjusts targetIndex when moving to outer container
       const nX = store.applyOp({ type: 'node.create', kind: 'user', title: 'X', text: 'X' }).createdId!

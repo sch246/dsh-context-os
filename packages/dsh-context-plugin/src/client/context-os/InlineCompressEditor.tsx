@@ -1,12 +1,3 @@
-/**
- * Phase 5 (P5-5) In-place inline "Context Compression" editor rendered directly at the
- * selected range's original position in the conversation flow.
- *
- * - Selected blocks converge/hide in place while this inline card is open.
- * - Pinned items within the selection appear immediately inside a collapsible header property block.
- * - Publishes coverage & hollow commit diamond to the unified highlight layer for right-rail sync.
- * - Supports frozen full-context AI generation, manual editing, lossless Esc cancel, and Ctrl/Cmd+Enter commit.
- */
 import {
   useCallback,
   useEffect,
@@ -16,22 +7,19 @@ import {
   type ReactElement,
 } from 'react'
 import {
-  IconChevronDownOutlineRegular,
   IconDataOutlineRegular,
-  IconPinFillRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import { normalizeFoldTargetId, walkRetainedItems } from '@dsh-context-os/context-store/fold-content'
 import { ContextOsApiError, fetchSummaryModel, requestContextualSummary, stripResidualTitleHeader, type SummaryModelSelection } from './api.ts'
 import css from './ContextOS.module.css'
-import { InlineBranchRow } from './InlineBranchRow.tsx'
-import type { ChainNodeView, ContextOsErrorDiagnostics, SiblingOption } from './types.ts'
+import type { ContextOsErrorDiagnostics, ChildStepRef } from './types.ts'
+import { previewCompression } from './api.ts'
 
-export interface InlineCompressForkItem {
-  readonly forkPlacementId: string
-  readonly items: readonly SiblingOption[]
-  readonly activeIndex: number
-  readonly forkTitle?: string
+export type CompressionSelection = { placementIds: readonly string[] } | {
+  ownerPlacementId: string
+  containerPath: readonly ChildStepRef[]
+  childSteps: readonly ChildStepRef[]
 }
+export type CompressionStrategy = 'requireConfirm' | 'forceCompress' | 'branchAndCompress'
 
 interface CompressErrorInfo {
   readonly message: string
@@ -92,45 +80,22 @@ function toCompressErrorInfo(err: unknown, defaultRetryable: boolean): CompressE
   }
 }
 
-function nodePreviewLine(node: ChainNodeView): string {
-  const raw = node.title || node.effectiveText || node.body.text || node.kind
-  const first = raw.split('\n').map((s) => s.trim()).find((s) => s.length > 0) ?? node.kind
-  return first.length > 88 ? `${first.slice(0, 87)}…` : first
+interface InlineCompressEditorProps {
+  sessionId: string
+  selection: CompressionSelection
+  revision: number
+  currentRevision: number
+  busy: boolean
+  onCancel: () => void
+  onConfirm: (title: string, text: string, strategy: CompressionStrategy, revision: number) => Promise<void>
 }
 
-export interface InlineCompressEditorProps {
-  readonly sessionId: string
-  readonly placementIds: readonly string[]
-  readonly targetIds?: readonly string[]
-  readonly foldIds?: readonly string[]
-  readonly pinnedCount: number
-  readonly pinnedNodes: readonly ChainNodeView[]
-  readonly crossedForks?: readonly InlineCompressForkItem[]
-  readonly onSelectBranchTip?: (tipPlacementId: string) => void
-  readonly onCancel: () => void
-  readonly onConfirmFold: (
-    title: string,
-    summaryText: string,
-    segmentSummaries?: ReadonlyArray<{ title: string; text: string }>,
-  ) => Promise<void>
-}
-
-export function InlineCompressEditor({
-  sessionId,
-  placementIds,
-  targetIds,
-  foldIds,
-  pinnedCount,
-  pinnedNodes,
-  crossedForks,
-  onSelectBranchTip,
-  onCancel,
-  onConfirmFold,
-}: InlineCompressEditorProps): ReactElement {
+export function InlineCompressEditor({ sessionId, selection, revision, currentRevision, busy: externalBusy, onCancel, onConfirm }: InlineCompressEditorProps): ReactElement {
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof previewCompression>> | null>(null)
+  const [request, setRequest] = useState({ revision })
   const [instruction, setInstruction] = useState('')
   const [title, setTitle] = useState('')
   const [summaryText, setSummaryText] = useState('')
-  const [pinnedAttrOpen, setPinnedAttrOpen] = useState(true)
   const [generating, setGenerating] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<CompressErrorInfo | null>(null)
@@ -169,11 +134,20 @@ export function InlineCompressEditor({
     }
   }, [])
 
-  const foldCount = foldIds?.length ?? 0
-  const selectedCount = targetIds && targetIds.length > 0
-    ? targetIds.length
-    : placementIds.length + foldCount
-  const busy = generating || submitting
+  useEffect(() => {
+    const controller = new AbortController()
+    setPreview(null)
+    setError(null)
+    void previewCompression(sessionId, selection, request.revision, controller.signal).then(result => {
+      if (!controller.signal.aborted) setPreview(result)
+    }).catch(err => { if (!controller.signal.aborted) setError(toCompressErrorInfo(err, false)) })
+    return () => controller.abort()
+  }, [sessionId, selection, request])
+  const selectedCount = 'placementIds' in selection ? selection.placementIds.length : selection.childSteps.length
+  const stale = (preview?.revision ?? request.revision) !== currentRevision
+  const busy = generating || submitting || externalBusy || stale || !preview?.frozenCount
+  const impact = preview?.branchImpact
+  useEffect(() => { if (stale && generationRef.current) stopGeneration() }, [stale, stopGeneration])
 
   const handleGenerate = useCallback(async (): Promise<void> => {
     if (busy || generationRef.current || selectedCount === 0) return
@@ -185,15 +159,8 @@ export function InlineCompressEditor({
     setAiStatus(null)
     try {
       const trimmedInstruction = instruction.trim()
-      const summaryOptions =
-        (targetIds && targetIds.length > 0) || (foldIds && foldIds.length > 0)
-          ? {
-              ...(targetIds && targetIds.length > 0 ? { targetIds: targetIds.map(normalizeFoldTargetId) } : {}),
-              ...(foldIds && foldIds.length > 0 ? { foldIds } : {}),
-            }
-          : undefined
-      const res = await requestContextualSummary(sessionId, placementIds, trimmedInstruction || undefined, {
-        ...summaryOptions,
+      const res = await requestContextualSummary(sessionId, selection, trimmedInstruction || undefined, {
+        expectedRevision: request.revision,
         signal: controller.signal,
         onModel: (selection) => {
           if (controller.signal.aborted || !mountedRef.current) return
@@ -229,17 +196,17 @@ export function InlineCompressEditor({
         setGenerating(false)
       }
     }
-  }, [busy, foldIds, instruction, pinnedCount, placementIds, selectedCount, sessionId, targetIds])
+  }, [busy, instruction, selection, selectedCount, sessionId, request])
 
   const effectiveSummaryText = stripResidualTitleHeader(summaryText)
 
-  const handleConfirm = useCallback(async (): Promise<void> => {
+  const handleConfirm = useCallback(async (strategy: CompressionStrategy): Promise<void> => {
     if (busy || !effectiveSummaryText || selectedCount === 0) return
     setSubmitting(true)
     setError(null)
     try {
       const finalTitle = title.trim() || '上下文摘要'
-      await onConfirmFold(finalTitle, effectiveSummaryText)
+      await onConfirm(finalTitle, effectiveSummaryText, strategy, request.revision)
     } catch (err: unknown) {
       if (!mountedRef.current) return
       setError(toCompressErrorInfo(err, false))
@@ -248,7 +215,7 @@ export function InlineCompressEditor({
         setSubmitting(false)
       }
     }
-  }, [busy, effectiveSummaryText, onConfirmFold, selectedCount, title])
+  }, [busy, effectiveSummaryText, onConfirm, selectedCount, title, request])
 
   const handleRootKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
     if (e.key === 'Escape' && !submitting) {
@@ -259,7 +226,7 @@ export function InlineCompressEditor({
     } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault()
       e.stopPropagation()
-      void handleConfirm()
+      if (impact?.kind === 'none') void handleConfirm('requireConfirm')
     }
   }
 
@@ -278,14 +245,8 @@ export function InlineCompressEditor({
           <IconDataOutlineRegular size={15} className={css.inlineCompressIcon} aria-hidden="true" />
           <span className={css.inlineCompressHeading}>上下文压缩</span>
           <span className={css.pill}>
-            覆盖 {selectedCount} 项
-            {pinnedCount > 0 ? ` · 含 ${pinnedCount} 项钉住` : ''}
+            {preview ? `冻结 ${preview.frozenCount} 项 · 保留 ${preview.retainedCount} 项` : '等待预览'}
           </span>
-          {foldCount > 0 && (
-            <span className={css.inlineCompressNestedPill} data-summarize-nested-fold="true">
-              嵌套 {foldCount} 个压缩块
-            </span>
-          )}
         </div>
         <div className={css.inlineCompressHeadActions}>
           <button
@@ -300,46 +261,24 @@ export function InlineCompressEditor({
             type="button"
             className={`${css.btn} ${css.btnSm} ${css.btnPrimary}`}
             disabled={busy || selectedCount === 0 || !effectiveSummaryText}
-            onClick={() => void handleConfirm()}
+            onClick={() => void handleConfirm(impact?.kind === 'none' ? 'requireConfirm' : 'branchAndCompress')}
           >
-            {submitting ? '压缩中...' : '确认压缩'}
+            {impact && impact.kind !== 'none' ? '分支后压缩' : '确认压缩'}
           </button>
+          {impact?.kind === 'end' && <button type="button" className={`${css.btn} ${css.btnDanger}`}
+            disabled={busy || !effectiveSummaryText} onClick={() => void handleConfirm('forceCompress')}>强制压缩</button>}
         </div>
       </div>
 
-      {/* Pinned items converged from the selected range into the compression header attribute */}
-      {(pinnedCount > 0 || pinnedNodes.length > 0) && (
-        <div className={css.inlineCompressPinnedBox} data-summarize-pinned-preserved="true">
-          <button
-            type="button"
-            className={css.inlineCompressPinnedToggle}
-            aria-expanded={pinnedAttrOpen}
-            onClick={() => setPinnedAttrOpen((v) => !v)}
-          >
-            <IconPinFillRegular size={12} className={css.inlineCompressPinIcon} aria-hidden="true" />
-            <span>{Math.max(pinnedCount, pinnedNodes.length)} 项钉住内容</span>
-            <IconChevronDownOutlineRegular
-              size={12}
-              className={[css.foldSummaryInjectionChevron, pinnedAttrOpen ? css.foldSummaryInjectionChevronOpen : ''].filter(Boolean).join(' ')}
-              aria-hidden="true"
-            />
-          </button>
-          {pinnedAttrOpen && pinnedNodes.length > 0 && (
-            <ul className={css.inlineCompressPinnedList}>
-              {[...walkRetainedItems(pinnedNodes,
-                (node) => node.fold ? `fold:${node.fold.foldId}` : node.placementId ?? node.nodeId,
-                (node) => node.fold?.pinnedChildren ?? [],
-              )].map((pn) => (
-                <li key={pn.placementId ?? pn.foldId ?? pn.nodeId} className={css.inlineCompressPinnedItem}>
-                  <span className={css.inlineCompressPinnedKind}>{pn.kind}</span>
-                  <span className={css.inlineCompressPinnedTitle}>{nodePreviewLine(pn)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-
+      {impact && impact.kind !== 'none' && <div role="status">
+        分支后压缩会保留原路径并切换到新分支。{impact.kind === 'middle' ? '选区中间有分叉，不能强制压缩。' : `强制压缩会影响 ${impact.affectedBranchCount} 条分支。`}
+      </div>}
+      {preview?.warnings.map((warning, i) => <div key={i}>{warning}</div>)}
+      {preview?.frozenCount === 0 && <div>没有可以冻结的成员</div>}
+      {(stale || error) && <div>
+        {stale && '上下文已变化，草稿已保留。'}
+        <button type="button" disabled={generating || submitting} onClick={() => setRequest({ revision: currentRevision })}>重新预览</button>
+      </div>}
       <div className={css.inlineCompressAiBar}>
         <input
           type="text"
@@ -433,25 +372,9 @@ export function InlineCompressEditor({
       </div>
 
       <div className={css.inlineCompressFoot}>
-        <span className={css.editHint}>Esc 取消 · Ctrl/⌘ + Enter 确认压缩</span>
+        <span className={css.editHint}>Esc 取消{impact?.kind === 'none' && ' · Ctrl/⌘ + Enter 确认压缩'}</span>
       </div>
 
-      {crossedForks && crossedForks.length > 0 && (
-        <div className={css.foldStackedBranches} data-inline-compress-branches="true">
-          {crossedForks.map((fork) => (
-            <InlineBranchRow
-              key={fork.forkPlacementId}
-              forkPlacementId={fork.forkPlacementId}
-              items={fork.items}
-              activeIndex={fork.activeIndex}
-              {...(fork.forkTitle !== undefined ? { forkTitle: fork.forkTitle } : {})}
-              compact
-              disabled={busy || !onSelectBranchTip}
-              onSelectTip={onSelectBranchTip ?? (() => {})}
-            />
-          ))}
-        </div>
-      )}
     </div>
   )
 }

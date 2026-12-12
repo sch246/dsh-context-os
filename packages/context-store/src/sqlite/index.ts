@@ -4,6 +4,7 @@ export {
   initializeSqliteSchema,
   migrateSqliteSchemaV1ToV2,
   migrateSqliteSchemaV2ToV3,
+  migrateSqliteSchemaV3ToV4,
   SQLITE_DB_FILENAME,
   SQLITE_SCHEMA_DDL,
   SQLITE_SCHEMA_V3_DDL,

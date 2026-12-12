@@ -1,6 +1,5 @@
-import type { CompiledActiveView, FoldPeekResult } from '../active-view.ts'
+import type { CompiledActiveView } from '../active-view.ts'
 import type {
-  BranchHeadState,
   ContextCursor,
   ContextNodeKind,
   ContextNodeMeta,
@@ -27,7 +26,6 @@ export interface NodeReferenceSummary {
   placementIds: string[]
   parentContainerIds: string[]
   sliceIds: string[]
-  foldIds: string[]
   totalRefs: number
 }
 
@@ -45,6 +43,7 @@ export interface ContextSearchOptions {
 export interface ContextSearchOccurrence {
   placementId: string
   omitted: boolean
+  frozen?: boolean
   label?: string
 }
 
@@ -59,6 +58,8 @@ export interface ContextSearchHit {
   occurrences: ContextSearchOccurrence[]
   /** Slices referencing this node (direct or via ancestor container). */
   sliceIds: string[]
+  /** Slices with a path crossing a frozen slot to this node. */
+  frozenSliceIds?: string[]
   /** Contextual text snippet around the match. */
   snippet: string
   /** Whether the match came from FTS5 trigram index or scoped substring fallback. */
@@ -176,20 +177,14 @@ export interface ContextStorageBackend {
   /** Current persisted active cursor without loading full graph. */
   getActiveCursor(): ContextCursor
 
-  /** Load a single branch head's view version state without loading full graph. */
-  getBranchHead(tipPlacementId: string): BranchHeadState | undefined
-
   /** Compile or fetch the active view for `cursor` (defaults to activeCursor) via persistent cache without loadGraph(). */
   getCompiledActiveView(cursor?: ContextCursor): CompiledActiveView
 
-  /** Plan a range removal directly against SQLite topology & fold_sources indexes without loadGraph(). */
+  /** Plan a range removal directly against SQLite placement topology without loadGraph(). */
   planRemoveRange(
     placementIds: readonly string[],
     options?: { respectPinned?: boolean },
   ): RemoveRangePlan
-
-  /** Inspect a fold block and its ordered source snapshots (paginated) without loadGraph(). */
-  peekFold(foldId: string, options?: { offset?: number; limit?: number }): FoldPeekResult
 
   /** Reconstruct full ContextWorkspaceGraph snapshot (for compatibility, export, and equivalence verification). */
   loadGraph(): ContextWorkspaceGraph

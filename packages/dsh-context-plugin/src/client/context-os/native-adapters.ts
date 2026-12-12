@@ -608,7 +608,7 @@ export function buildNativeToolNodes(
 export function buildNativeCompactionNode(node: ChainNodeView): CompactionSummaryNode {
   const rawSummary = node.effectiveText ?? node.body.text ?? ''
   const summary = rawSummary.trim().length > 0 ? rawSummary : null
-  const sourceCount = node.sources?.length ?? node.foldedPlacementIds?.length ?? 0
+  const sourceCount = node.sources?.length ?? node.sources?.length ?? 0
   const shadowedItemCount = sourceCount > 0 ? sourceCount : null
   const shadowedTokenCount = shadowedItemCount !== null && Number.isFinite(node.estimatedTokens)
     ? node.estimatedTokens

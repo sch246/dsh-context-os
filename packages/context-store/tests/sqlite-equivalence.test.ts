@@ -120,9 +120,7 @@ function createComplexSyntheticWorkspace(dir: string): {
     pBranchA: string
     pBranchB: string
     pRootAlt: string
-    pFoldSummary: string
-    pFolded1: string
-    pFolded2: string
+    pCompressionGroup: string
     sliceId: string
     emptySliceId: string
     liveFilePath: string
@@ -283,9 +281,9 @@ function createComplexSyntheticWorkspace(dir: string): {
   }).createdId!
   const pBranchA = store.applyOp({ type: 'placement.append', nodeId: asstId, label: 'main' }).createdId!
 
-  // Fold [pFolded1, pFolded2] in place on branch A
-  const pFoldSummary = store.applyOp({
-    type: 'range.fold',
+  // Compress the middle placements on branch A
+  const pCompressionGroup = store.applyOp({
+    type: 'group.compress',
     placementIds: [pFolded1, pFolded2],
     summaryTitle: 'Folded Middle Steps',
     summaryText: 'Summary covering inline note and snapshot ref.',
@@ -333,7 +331,7 @@ function createComplexSyntheticWorkspace(dir: string): {
     nodeIds: [],
   }).createdId!
 
-  // Stamp lineage & exact replayStateContentHash on disk via YAML so we also test lineage + empty sources/folded arrays
+  // Stamp lineage & exact replayStateContentHash on disk via YAML so we also test lineage + empty sources
   const g = store.getGraph()
   g.lineage = { parentSessionId: 'parent_sess_42', isSeeded: true }
   g.nodes[toolId]!.replayStateContentHash = toolHash
@@ -343,7 +341,6 @@ function createComplexSyntheticWorkspace(dir: string): {
   // Add an explicit empty sources array on a summary node and explicit omitted: false on pRt
   g.nodes[altAsstId]!.sources = []
   g.placements[pRt]!.omitted = false
-  g.placements[pRootAlt]!.foldedPlacementIds = []
 
   // Persist patched graph.yaml via a fresh backend round-trip or direct YAML rewrite through store's graph.yaml
   // Keep everything valid via validateWorkspaceGraph before rewriting graph.yaml
@@ -388,9 +385,7 @@ function createComplexSyntheticWorkspace(dir: string): {
       pBranchA,
       pBranchB,
       pRootAlt,
-      pFoldSummary,
-      pFolded1,
-      pFolded2,
+      pCompressionGroup,
       sliceId,
       emptySliceId,
       liveFilePath,
@@ -532,7 +527,6 @@ describe('Suite 2: Complex synthetic topology, persistence, and adversarial sche
         assert.deepEqual(loaded.lineage, { parentSessionId: 'parent_sess_42', isSeeded: true })
         assert.deepEqual(loaded.nodes[ids.emptyContainerId]?.children, [])
         assert.deepEqual(loaded.nodes[ids.leafInNestedId]?.pinned, false)
-        assert.deepEqual(loaded.placements[ids.pRootAlt]?.foldedPlacementIds, [])
         assert.equal(loaded.nodes[ids.inlineNoteId]?.bodyFile, undefined)
         assert.ok(loaded.nodes[ids.inlineNoteId]?.inlineText?.includes('内联便签'))
         assert.deepEqual(loaded.slices[ids.emptySliceId]?.nodeIds, [])
@@ -815,12 +809,17 @@ describe('Suite 3: FTS5 trigram search, short-word substring search, special cha
         assert.equal(sideScoped.length, 1)
         assert.equal(sideScoped[0]?.inActiveView, true)
 
-        // 6. Folded node: inActiveView=false, placement remains non-omitted (branch-tail fold), excluded from scope='active'
-        const foldedAll = backend.search('内联便签', { scope: 'all' })
-        assert.equal(foldedAll.length, 1)
-        assert.equal(foldedAll[0]?.nodeId, ids.inlineNoteId)
-        assert.equal(foldedAll[0]?.inActiveView, false)
-        assert.ok(foldedAll[0]?.occurrences.some((o) => o.placementId === ids.pFolded1 && o.omitted === false))
+        // 6. Frozen source is indexed under its compression group but excluded from the active scope
+        const frozenHits = backend.search('内联便签', { scope: 'all' })
+        const original = frozenHits.find((hit) => hit.nodeId === ids.inlineNoteId)
+        const snapshot = frozenHits.find((hit) => hit.occurrences.some((occurrence) => (
+          occurrence.placementId === ids.pCompressionGroup && !occurrence.omitted && occurrence.frozen
+        )))
+        assert.ok(original)
+        assert.ok(snapshot)
+        assert.notEqual(snapshot.nodeId, original.nodeId)
+        assert.equal(snapshot.inActiveView, false)
+        assert.equal(original.inActiveView, false)
         assert.equal(backend.search('内联便签', { scope: 'active' }).length, 0)
 
         // 7. Nested container leaf occurrence attribution -> traces back through inner & outer containers to placement AND slice

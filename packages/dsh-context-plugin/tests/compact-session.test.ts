@@ -42,37 +42,47 @@ function fixture(t: { after(fn: () => void): void }, turns = 4, pinned = false) 
 }
 
 function visibleIds(store: ReturnType<DshContextManager['getStore']>) {
-  return store.getCompiledActiveView().entries.map((entry) => entry.kind === 'fold' ? entry.foldId : entry.nodeId)
+  return store.getCompiledActiveView().entries.map((entry) => entry.nodeId)
 }
 
-test('manual retains system/runtime and last two turns; unfolding restores content and placements', async (t) => {
+function compressedGroup(store: ReturnType<DshContextManager['getStore']>) {
+  const graph = store.getGraph()
+  const placement = Object.values(graph.placements).find((placement) => graph.nodes[placement.nodeId]?.compression)
+  assert.ok(placement)
+  const group = graph.nodes[placement.nodeId]!
+  assert.ok(group.compression)
+  return { placement, group, compression: group.compression }
+}
+
+test('manual retains system/runtime and last two turns; dissolving restores content and slots', async (t) => {
   const { store, compact, calls } = fixture(t)
   const original = store.getGraph()
-  const originalMessages = store.materialize().messages
+  const originalMessages = store.materialize().messages.map(({ role, content }) => ({ role, content }))
   const result = await compact()
   assert.equal(result?.foldedCount, 4)
   assert.equal(result?.summary, summary)
   assert.ok(result!.freedTokens! > 0)
-  const fold = store.getCompiledActiveView().entries.find((entry) => entry.kind === 'fold')!
-  assert.equal(fold.kind, 'fold')
-  if (fold.kind !== 'fold') return
-  assert.deepEqual(visibleIds(store), ['n_system', 'n_runtime', fold.foldId, 'n_u3', 'n_a3', 'n_u4', 'n_a4'])
-  assert.deepEqual(fold.fold.sources.map((source) => source.placementId), ['p_u1', 'p_a1', 'p_u2', 'p_a2'])
+  const { placement, group, compression } = compressedGroup(store)
+  assert.deepEqual(visibleIds(store), ['n_system', 'n_runtime', group.id, 'n_u3', 'n_a3', 'n_u4', 'n_a4'])
+  assert.deepEqual(compression.frozenSlotIds, ['p_u1', 'p_a1', 'p_u2', 'p_a2'].map((id) => original.placements[id]!.slotId))
   assert.equal(calls[0]?.model, 'default')
   assert.equal(calls[0]?.signal.aborted, false)
-  store.applyOp({ type: 'range.unfold', foldId: fold.foldId })
-  assert.deepEqual(store.getGraph().placements, original.placements)
-  for (const [id, node] of Object.entries(original.nodes)) assert.deepEqual(store.getGraph().nodes[id], node)
-  assert.deepEqual(store.materialize().messages, originalMessages)
+  store.applyOp({ type: 'group.decompress', placementId: placement.id, dissolve: true })
+  const restored = store.getGraph()
+  for (const id of ['p_system', 'p_runtime', 'p_u3', 'p_a3', 'p_u4', 'p_a4']) {
+    assert.equal(restored.placements[id]?.nodeId, original.placements[id]?.nodeId)
+  }
+  assert.deepEqual(store.getCompiledActiveView().entries.map((entry) => entry.slotId), Object.values(original.placements).map((entry) => entry.slotId))
+  assert.deepEqual(store.materialize().messages.map(({ role, content }) => ({ role, content })), originalMessages)
 })
 
-test('pinned user remains in fold pinnedSources and materialized context', async (t) => {
+test('pinned user remains an effective group child and in materialized context', async (t) => {
   const { store, compact } = fixture(t, 4, true)
-  await compact()
-  const fold = store.getCompiledActiveView().entries.find((entry) => entry.kind === 'fold')!
-  assert.equal(fold.kind, 'fold')
-  if (fold.kind !== 'fold') return
-  assert.deepEqual(fold.state.pinnedSources.map((source) => source.nodeId), ['n_u1'])
+  const originalSlot = store.getGraph().placements.p_u1!.slotId
+  assert.equal((await compact())?.foldedCount, 3)
+  const { group, compression } = compressedGroup(store)
+  assert.equal(group.children?.[group.childSlotIds!.indexOf(originalSlot!)], 'n_u1')
+  assert.ok(!compression.frozenSlotIds.includes(originalSlot!))
   assert.ok(store.materialize().messages.some((message) => message.content.includes('u1 detail')))
 })
 
@@ -165,7 +175,7 @@ test('concurrent revision change rejects stale compaction', async (t) => {
     yield { type: 'finish', reason: { kind: 'stop' } }
   } })
   await assert.rejects(compact(), /Revision conflict/)
-  assert.equal(store.getCompiledActiveView().activeFoldIds.length, 0)
+  assert.ok(Object.values(store.getGraph().nodes).every((node) => !node.compression))
   assert.ok(Object.values(store.getGraph().nodes).some((node) => node.title === 'Concurrent edit'))
 })
 
@@ -178,20 +188,27 @@ test('missing runtime/model report actionable errors; invalid configuration is r
   for (const turns of [-1, 0.5, NaN, Infinity]) assert.throws(() => manager.setCompactKeepRecentTurns(turns), /non-negative integer/)
 })
 
-test('merges an existing fold with newly aged conversation and unfolds both layers', async (t) => {
-  const { compact, store, append } = fixture(t)
+test('merges an existing compressed group with newly aged conversation and restores both layers', async (t) => {
+  const { compact, store, append, calls } = fixture(t)
   await compact()
-  const firstFold = store.getCompiledActiveView().activeFoldIds[0]!
+  const { placement: firstPlacement } = compressedGroup(store)
   append('u5', 'user')
   append('a5', 'assistant')
   assert.equal((await compact())?.foldedCount, 3)
-  const outerId = store.getCompiledActiveView().activeFoldIds[0]!
-  assert.deepEqual(store.getGraph().folds?.[outerId]?.childFoldIds, [firstFold])
+  const { placement: outerPlacement, group: outer, compression } = compressedGroup(store)
+  const graph = store.getGraph()
+  const innerSlot = firstPlacement.slotId!
+  const inner = graph.nodes[outer.children![outer.childSlotIds!.indexOf(innerSlot)]!]!
+  assert.ok(compression.frozenSlotIds.includes(innerSlot))
+  assert.equal(inner.compression?.frozenSlotIds.length, 4)
+  assert.match(JSON.stringify(calls[1]?.messages), /The earlier conversation established the task and decisions/)
+  assert.doesNotMatch(JSON.stringify(calls[1]?.messages), /u1 detail|a2 detail/)
   assert.deepEqual(visibleIds(store).slice(-4), ['n_u4', 'n_a4', 'n_u5', 'n_a5'])
-  store.applyOp({ type: 'range.unfold', foldId: outerId })
-  assert.ok(store.getCompiledActiveView().activeFoldIds.includes(firstFold))
-  store.applyOp({ type: 'range.unfold', foldId: firstFold })
-  assert.deepEqual(visibleIds(store), ['n_system', 'n_runtime', ...[1, 2, 3, 4, 5].flatMap((i) => [`n_u${i}`, `n_a${i}`])])
+  store.applyOp({ type: 'group.decompress', placementId: outerPlacement.id })
+  const innerTarget = { placementId: outerPlacement.id, childSlotPath: [innerSlot] }
+  assert.equal(store.applyOp({ type: 'group.decompress', ...innerTarget, dissolve: true }).meta?.restoredCount, 4)
+  const texts = store.materialize().messages.map((message) => message.content.split(' detail')[0])
+  assert.deepEqual(texts, ['system', 'runtime', ...[1, 2, 3, 4, 5].flatMap((i) => [`u${i}`, `a${i}`])])
 })
 
 test('single pinned placement is not folded', async (t) => {

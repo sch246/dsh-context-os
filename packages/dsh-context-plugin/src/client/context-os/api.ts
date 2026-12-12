@@ -1,3 +1,4 @@
+import type { CompressionSelection } from './InlineCompressEditor.tsx'
 /** Browser HTTP & clipboard bridge for ContextOS routes inside ui-chat. */
 import type {
   AvailableToolInfo,
@@ -5,7 +6,6 @@ import type {
   ContextNodeKind,
   ContextOsErrorDiagnostics,
   FileRefConfig,
-  FoldPeekResult,
   PendingContextJump,
   ReadWorkspaceFileResult,
   RemoveRangePlan,
@@ -167,7 +167,6 @@ export async function applyContextOp(
   skippedPinnedCount?: number
   restoredCount?: number
   missingSourceCount?: number
-  foldId?: string
   state: WorkspaceViewState
 }> {
   const res = await requestJson<{
@@ -177,7 +176,6 @@ export async function applyContextOp(
     skippedPinnedCount?: number
     restoredCount?: number
     missingSourceCount?: number
-    foldId?: string
     state: WorkspaceViewState
   }>('./api/context-os.op', {
     method: 'POST',
@@ -194,7 +192,6 @@ export async function applyContextOp(
     ...(res.skippedPinnedCount !== undefined ? { skippedPinnedCount: res.skippedPinnedCount } : {}),
     ...(res.restoredCount !== undefined ? { restoredCount: res.restoredCount } : {}),
     ...(res.missingSourceCount !== undefined ? { missingSourceCount: res.missingSourceCount } : {}),
-    ...(res.foldId !== undefined ? { foldId: res.foldId } : {}),
     state: res.state,
   }
 }
@@ -209,7 +206,6 @@ export async function applyContextOps(
   skippedPinnedCount?: number
   restoredCount?: number
   missingSourceCount?: number
-  foldId?: string
   state: WorkspaceViewState
 }> {
   const res = await requestJson<{
@@ -219,7 +215,6 @@ export async function applyContextOps(
     skippedPinnedCount?: number
     restoredCount?: number
     missingSourceCount?: number
-    foldId?: string
     state: WorkspaceViewState
   }>('./api/context-os.op', {
     method: 'POST',
@@ -236,7 +231,6 @@ export async function applyContextOps(
     ...(res.skippedPinnedCount !== undefined ? { skippedPinnedCount: res.skippedPinnedCount } : {}),
     ...(res.restoredCount !== undefined ? { restoredCount: res.restoredCount } : {}),
     ...(res.missingSourceCount !== undefined ? { missingSourceCount: res.missingSourceCount } : {}),
-    ...(res.foldId !== undefined ? { foldId: res.foldId } : {}),
     state: res.state,
   }
 }
@@ -260,27 +254,19 @@ export async function planContextRemove(
   return 'plan' in res && res.plan ? res.plan : (res as RemoveRangePlan)
 }
 
-export async function peekContextFold(
-  sessionId: string,
-  foldId: string,
-  options?: { readonly offset?: number; readonly limit?: number },
-): Promise<FoldPeekResult> {
-  const res = await requestJson<
-    | FoldPeekResult
-    | { readonly ok?: boolean; readonly result?: FoldPeekResult; readonly peek?: FoldPeekResult }
-  >('./api/context-os.fold-peek', {
-    method: 'POST',
-    body: JSON.stringify({
-      sessionId,
-      foldId,
-      ...(options?.offset !== undefined ? { offset: options.offset } : {}),
-      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
-    }),
+export function previewCompression(sessionId: string, selection: CompressionSelection, expectedRevision: number, signal: AbortSignal) {
+  return requestJson<{
+    revision: number
+    branchImpact: { kind: 'none' | 'end' | 'middle'; affectedBranchCount: number }
+    frozenCount: number
+    retainedCount: number
+    warnings: string[]
+  }>('./api/context-os.compress-preview', {
+    method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, expectedRevision, ...selection }),
   })
-  if ('result' in res && res.result) return res.result
-  if ('peek' in res && res.peek) return res.peek
-  return res as FoldPeekResult
 }
+
 
 export async function insertBlockAtSeam(
   sessionId: string,
@@ -396,11 +382,10 @@ async function readSummaryStream(
 
 export async function requestContextualSummary(
   sessionId: string,
-  placementIds: readonly string[],
+  selection: CompressionSelection,
   instruction?: string,
   options?: {
-    readonly targetIds?: readonly string[]
-    readonly foldIds?: readonly string[]
+    readonly expectedRevision?: number
     readonly signal?: AbortSignal
     readonly onModel?: (selection: SummaryModelSelection) => void
     readonly onUpdate?: (draft: { suggestedTitle: string; summaryText: string }) => void
@@ -436,10 +421,10 @@ export async function requestContextualSummary(
     ...(options?.signal ? { signal: options.signal } : {}),
     body: JSON.stringify({
       sessionId,
-      placementIds,
-      ...(options?.targetIds && options.targetIds.length > 0 ? { targetIds: options.targetIds } : {}),
-      ...(options?.foldIds && options.foldIds.length > 0 ? { foldIds: options.foldIds } : {}),
+      ...selection,
+      ...(options?.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
       ...(instruction ? { instruction } : {}),
+      ...(options?.onUpdate ? { stream: true } : {}),
     }),
   }
   const streaming = Boolean(options?.onUpdate || options?.onModel)
@@ -465,21 +450,7 @@ export async function requestContextualSummary(
         text: typeof seg?.text === 'string' ? stripResidualTitleHeader(seg.text) : '',
       }))
     : undefined
-  const hasNonEmptySegments = segmentSummaries !== undefined
-    && segmentSummaries.length > 0
-    && segmentSummaries.every((seg) => seg.text.length > 0)
-
-  if (summaryText.length === 0 || (segmentSummaries !== undefined && segmentSummaries.length > 0 && !hasNonEmptySegments)) {
-    throw new ContextOsApiError(
-      'AI 返回空摘要，请重试或补充指令',
-      422,
-      'EMPTY_OUTPUT',
-      res.diagnostics,
-    )
-  }
-
-  const fallbackTargetCount = options?.targetIds?.length
-    ?? (placementIds.length + (options?.foldIds?.length ?? 0))
+  const hasNonEmptySegments = ('placementIds' in selection ? selection.placementIds.length : selection.childSteps.length)
 
   return {
     ...(res.provider && res.model ? { modelSelection: { provider: res.provider, model: res.model, ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}) } } : {}),
@@ -491,7 +462,7 @@ export async function requestContextualSummary(
     ...(res.segmentCount !== undefined ? { segmentCount: res.segmentCount } : {}),
     skippedPinnedCount: typeof res.skippedPinnedCount === 'number' ? res.skippedPinnedCount : 0,
     ...(typeof res.pinnedCount === 'number' ? { pinnedCount: res.pinnedCount } : {}),
-    targetCount: typeof res.targetCount === 'number' ? res.targetCount : fallbackTargetCount,
+    targetCount: typeof res.targetCount === 'number' ? res.targetCount : ('placementIds' in selection ? selection.placementIds.length : selection.childSteps.length),
   }
 }
 

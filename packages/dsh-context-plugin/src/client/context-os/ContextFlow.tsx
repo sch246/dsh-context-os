@@ -10,7 +10,6 @@ import {
   type MouseEvent,
   type ReactElement,
 } from 'react'
-import { normalizeFoldTargetId } from '@dsh-context-os/context-store/fold-content'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ChatFlowContextOsProps, ChatFlowSlotProps } from './host-kit.tsx'
@@ -53,7 +52,7 @@ import {
 import css from './ContextOS.module.css'
 import { useContextHighlight, type FlowRangeSelectTarget } from './highlight.ts'
 import { InlineBranchRow } from './InlineBranchRow.tsx'
-import { InlineCompressEditor, type InlineCompressForkItem } from './InlineCompressEditor.tsx'
+import { InlineCompressEditor, type CompressionSelection } from './InlineCompressEditor.tsx'
 import { getLiveNodeIndexForSnapshot } from './native-adapters.ts'
 import { RunTraceDrawer } from './RunTraceDrawer.tsx'
 import { selectionScopeKey, TempSelectionStickyRail } from './TempSelectionStickyRail.tsx'
@@ -361,82 +360,12 @@ interface PendingCrossBranchDelete {
   readonly pinnedCount: number
 }
 
-/** Resolve fold sources against the active physical branch and current pin state. */
-function resolveRootDeleteSources(
-  state: ChatFlowContextOsProps['state'],
-  nodes: readonly ChainNodeView[],
-): { readonly placementIds: readonly string[]; readonly pinnedCount: number } | { readonly error: string } {
-  const graph = state.graph as (NonNullable<ChatFlowContextOsProps['state']['graph']> & {
-    readonly folds?: Readonly<Record<string, {
-      readonly sources: readonly { readonly placementId: string }[]
-      readonly childFoldIds?: readonly string[]
-    }>>
-    readonly nodes?: Readonly<Record<string, {
-      readonly pinned?: boolean
-      readonly children?: readonly string[]
-    }>>
-  }) | undefined
-  const selected = new Set<string>()
-  const hasFolds = nodes.some((node) => Boolean(node.fold?.foldId ?? node.foldId))
-  const activeIds: string[] = []
-  if (hasFolds && graph?.activeCursor.kind === 'placement') {
-    let id: string | null = graph.activeCursor.placementId
-    const visited = new Set<string>()
-    while (id && !visited.has(id)) {
-      visited.add(id)
-      const placement: (typeof graph.placements)[string] | undefined = graph.placements[id]
-      if (!placement) break
-      if (!placement.omitted) activeIds.push(id)
-      id = placement.parentId
-    }
-    activeIds.reverse()
-  }
-  const active = new Set(activeIds)
-  for (const node of nodes) {
-    const foldId = node.fold?.foldId ?? node.foldId
-    if (!foldId) {
-      if (node.placementId && !node.omitted) selected.add(node.placementId)
-      continue
-    }
-    const sources = new Set<string>()
-    const visited = new Set<string>()
-    const expand = (id: string): void => {
-      if (visited.has(id)) return
-      visited.add(id)
-      const fold = graph?.folds?.[id]
-      for (const source of fold?.sources ?? []) sources.add(source.placementId)
-      for (const childId of fold?.childFoldIds ?? []) expand(childId)
-    }
-    expand(foldId)
-    for (const id of node.foldedPlacementIds ?? []) sources.add(id)
-    for (const id of node.fold?.childFoldIds ?? []) expand(id)
-    const alive = [...sources].filter((id) => active.has(id))
-    if (alive.length === 0) return { error: `压缩块“${node.title}”没有当前分支中可删除的存活原文，请先解压清除该空压缩块` }
-    for (const id of alive) selected.add(id)
-  }
-  const placementIds = hasFolds ? activeIds.filter((id) => selected.has(id)) : [...selected]
-  const pinned = (nodeId: string, visited = new Set<string>()): boolean => {
-    if (visited.has(nodeId)) return false
-    visited.add(nodeId)
-    const node = graph?.nodes?.[nodeId]
-    return Boolean(node?.pinned || node?.children?.some((id) => pinned(id, visited)))
-  }
-  const pinnedCount = placementIds.filter((id) => {
-    const placement = graph?.placements[id]
-    if (placement && graph?.nodes) return pinned(placement.nodeId)
-    const view = nodes.find((node) => node.placementId === id)
-      ?? nodes.flatMap((node) => node.fold?.pinnedChildren ?? []).find((node) => node.placementId === id)
-    return view ? hasPinnedRecursiveView(view) : false
-  }).length
-  return { placementIds, pinnedCount }
+function resolveRootDeleteSources(_state: unknown, nodes: readonly ChainNodeView[]) {
+  return { placementIds: nodes.flatMap(node => node.placementId ? [node.placementId] : []),
+    pinnedCount: nodes.filter(hasPinnedRecursiveView).length }
 }
 
-function getRootTargetId(node: ChainNodeView): string | null {
-  if (node.placementId) return node.placementId
-  const foldId = node.fold?.foldId ?? node.foldId
-  if (foldId) return `fold:${foldId}`
-  return null
-}
+function getRootTargetId(node: ChainNodeView) { return node.placementId }
 
 function findPrevPlacementId(
   items: ReadonlyArray<{ readonly node: ChainNodeView }>,
@@ -563,11 +492,8 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   const [hoverPreview, setHoverPreview] = useState<{ key: string; intent: HoverPreviewIntent } | null>(null)
   const [tempGroupPreview, setTempGroupPreview] = useState<HoverPreviewIntent>(null)
   const [summarizeTarget, setSummarizeTarget] = useState<{
-    readonly placementIds: readonly string[]
-    readonly foldIds?: readonly string[]
-    readonly targetIds?: readonly string[]
-    readonly pinnedCount: number
-    readonly baseRevision: number
+    selection: CompressionSelection
+    baseRevision: number
   } | null>(null)
   const [pendingForceDelete, setPendingForceDelete] = useState<PendingForceDelete | null>(null)
   const [pendingCrossBranchDelete, setPendingCrossBranchDelete] = useState<PendingCrossBranchDelete | null>(null)
@@ -863,12 +789,9 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       const targetIds = nodes.map((n) => getRootTargetId(n)).filter((id): id is string => Boolean(id))
       if (targetIds.length !== selectedIdentity.targetIds.length) return null
       const placementIds = nodes.map((n) => n.placementId).filter((id): id is string => Boolean(id))
-      const foldIds = nodes
-        .map((n) => n.fold?.foldId ?? n.foldId)
-        .filter((id): id is string => Boolean(id))
       const pinnedCount = nodes.reduce((acc, n) => acc + countPinnedRecursiveView(n), 0)
       const allSelectedDirectlyPinned = nodes.length > 0 && nodes.every((n) => n.pinned)
-      const canSolidify = foldIds.length === 0 && !(nodes.length === 1 && nodes[0]?.kind === 'container')
+      const canSolidify = !(nodes.length === 1 && nodes[0]?.kind === 'container')
       return {
         scope: selectedIdentity.scope,
         scopeKey: 'root' as const,
@@ -877,7 +800,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         nodes,
         targetIds,
         placementIds,
-        foldIds,
         pinnedCount,
         allSelectedDirectlyPinned,
         canSolidify,
@@ -887,6 +809,14 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
     const scopeNodes = resolveScopeNodes(committedItems, selectedIdentity.scope)
     if (!scopeNodes || scopeNodes.length === 0) return null
+    const selectedScope = selectedIdentity.scope
+    let selectedParent = committedItems.find(item => item.node.placementId === selectedScope.ownerPlacementId)?.node
+    for (const step of selectedScope.containerPath) selectedParent = selectedParent?.children?.[step.index]
+    const protectedSlots = selectedParent?.compression
+    if (protectedSlots && selectedIdentity.childSteps.some(step => {
+      const slot = selectedParent?.children?.[step.index]?.slotId
+      return !slot || protectedSlots.frozenSlotIds.includes(slot) || slot === protectedSlots.summarySlotId
+    })) return null
     const sortedSteps = [...selectedIdentity.childSteps].sort((a, b) => a.index - b.index)
     if (sortedSteps.length === 0) return null
     const start = sortedSteps[0]!.index
@@ -1248,6 +1178,28 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     setEditingTarget(target)
   }, [committedItems, flushOpenGroupChildEdit, updateActiveGroupEdit])
 
+  const confirmEdit = useCallback((pid: string, path: readonly ChildStepRef[], action: EditCommitAction) => {
+    let node = committedItems.find(item => item.node.placementId === pid)?.node
+    if (!node) return false
+    if (action.mode === 'save' || action.mode === 'replaceSubtree') {
+      if ((node.affectedBranchCount ?? 1) > 1 && !window.confirm(`此操作会影响 ${node.affectedBranchCount} 条分支。若只改当前路径，请取消后选择分支操作。`)) return false
+    }
+    if (action.mode === 'save' || action.mode === 'cloneBranch') return true
+    const titles: string[] = []
+    let tokens = 0
+    for (const step of path) {
+      const child: ChainNodeView | undefined = node.children?.[step.index]
+      if (!child || child.nodeId !== step.expectedNodeId) return false
+      if (node.compression) {
+        if (child.slotId === node.compression.summarySlotId) { showToast('截断摘要的后续前请先解压'); return false }
+        titles.push(node.title)
+        tokens += node.frozenTokens ?? 0
+      }
+      node = child
+    }
+    return !titles.length || window.confirm(`将解压「${titles.join('」「')}」再截断后续。恢复原文预计增加约 ${tokens} tokens，是否继续？`)
+  }, [committedItems, showToast])
+
   const handleCommitSingleEdit = useCallback(async (
     node: ChainNodeView,
     target: EditingTarget,
@@ -1275,33 +1227,15 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       }
     }
 
-    if (!target.placementId) {
-      const res = await applyOp(
-        {
-          type: 'node.edit',
-          nodeId: node.nodeId,
-          ...(target.ownerPlacementId ? { ownerPlacementId: target.ownerPlacementId } : {}),
-          ...(target.childPath?.length ? { childPath: target.childPath } : {}),
-          title: payload.title,
-          ...(payload.text !== undefined ? { text: payload.text } : {}),
-          ...(payload.reasoning !== undefined ? { reasoning: payload.reasoning } : {}),
-          ...(payload.managed !== undefined ? { managed: payload.managed } : {}),
-          ...(payload.fileRef !== undefined ? { fileRef: payload.fileRef } : {}),
-          ...(payload.stepId !== undefined ? { stepId: payload.stepId } : {}),
-          ...(payload.toolPair !== undefined ? { toolPair: payload.toolPair } : {}),
-          ...(payload.toolExchange !== undefined ? { toolExchange: payload.toolExchange } : {}),
-          ...(payload.messageRole !== undefined ? { messageRole: payload.messageRole } : {}),
-        },
-        { expectedRevision: target.baseRevision },
-      )
-      if (res) setEditingTarget(null)
-      return
-    }
+    const pid = target.placementId ?? target.ownerPlacementId
+    if (!pid) return
+    if (!confirmEdit(pid, target.childStepPath ?? [], action)) return
 
     const res = await applyOp(
       {
         type: 'placement.editAction',
-        placementId: target.placementId,
+        placementId: pid,
+        ...(target.childStepPath?.length ? { path: target.childStepPath } : {}),
         mode: action.mode,
         title: payload.title,
         ...(payload.text !== undefined ? { text: payload.text } : {}),
@@ -1327,7 +1261,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     } else if (action.mode === 'cloneBranch') {
       showToast('已复制并切换到新分支')
     }
-  }, [applyOp, showToast, startAgentRun, updateActiveGroupEdit])
+  }, [applyOp, confirmEdit, showToast, startAgentRun, updateActiveGroupEdit])
 
   // U1 / U14: Top-level & nested sub-group draft commit (Contract 3.2)
   const handleCommitGroupDraft = useCallback(async (
@@ -1335,29 +1269,12 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     action: EditCommitAction,
     draft: GroupDraftNode,
   ): Promise<boolean> => {
-    if (target.kind === 'groupChild') {
-      const res = await applyOp(
-        {
-          type: 'group.commitDraft',
-          ownerPlacementId: target.ownerPlacementId,
-          path: target.path,
-          mode: 'save',
-          draft,
-        },
-        { expectedRevision: target.baseRevision },
-      )
-      if (res) {
-        setEditingTarget(null)
-        showToast('已保存子组修改')
-        return true
-      }
-      return false
-    }
-
+    const pid = target.kind === 'groupChild' ? target.ownerPlacementId : target.placementId
+    if (!confirmEdit(pid, target.kind === 'groupChild' ? target.path : [], action)) return false
     const res = await applyOp(
       {
         type: 'group.commitDraft',
-        placementId: target.placementId,
+        ...(target.kind === 'groupChild' ? { ownerPlacementId: pid, path: target.path } : { placementId: pid }),
         mode: action.mode,
         draft,
       },
@@ -1376,7 +1293,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       showToast('已复制并切换到新分支')
     }
     return true
-  }, [applyOp, showToast, startAgentRun])
+  }, [applyOp, confirmEdit, showToast, startAgentRun])
 
   const handleChangeActiveGroupTitle = useCallback((nextTitle: string) => {
     const session = activeGroupEditRef.current
@@ -1437,10 +1354,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           placementId: latestResolved.ownerItem.node.placementId!,
           baseRevision: state.revision,
         }
-    const effectiveAction: EditCommitAction = latestSession.insideGroup
-      ? { mode: 'save', triggerRun: false }
-      : action
-    const committed = await handleCommitGroupDraft(commitTarget, effectiveAction, draft)
+    const committed = await handleCommitGroupDraft(commitTarget, action, draft)
     if (committed) {
       groupChildLivePayloadGetterRef.current = null
       setInlineEditingSubgroupKey(null)
@@ -1503,10 +1417,20 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }, [committedItems, showToast, state.revision, t, updateActiveGroupEdit])
 
   // U7: Top-level & nested sub-group ungroup (Contract 3.2)
+  const sharedStrategy = useCallback((pid: string): CrossBranchDeleteStrategy | null => {
+    const count = committedItems.find(item => item.node.placementId === pid)?.node.affectedBranchCount ?? 1
+    if (count <= 1) return 'requireConfirm'
+    if (window.confirm(`此操作会影响 ${count} 条分支。是否修改全部分支？取消后可另选新分支。`)) return 'forceDelete'
+    return window.confirm('保留原路径，仅在新分支上修改？') ? 'branchAndDelete' : null
+  }, [committedItems])
+
   const handleUngroup = useCallback((target: UngroupTarget) => {
+    const pid = target.kind === 'placement' ? target.placementId : target.ownerPlacementId
+    const crossBranchStrategy = sharedStrategy(pid)
+    if (!crossBranchStrategy) return
     if (target.kind === 'placement') {
       void applyOp(
-        { type: 'group.ungroup', placementId: target.placementId },
+        { type: 'group.ungroup', ...(crossBranchStrategy === 'requireConfirm' ? {} : { crossBranchStrategy }), placementId: target.placementId },
         { expectedRevision: state.revision },
       ).then((res) => {
         if (res) showToast('已解散组')
@@ -1515,7 +1439,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
     void applyOp(
       {
-        type: 'group.ungroup',
+        type: 'group.ungroup', ...(crossBranchStrategy === 'requireConfirm' ? {} : { crossBranchStrategy }),
         ownerPlacementId: target.ownerPlacementId,
         path: target.path,
       },
@@ -1523,7 +1447,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     ).then((res) => {
       if (res) showToast('已解散子组')
     })
-  }, [applyOp, showToast, state.revision])
+  }, [applyOp, sharedStrategy, showToast, state.revision])
 
   const finishTopLevelDeleteResult = useCallback((
     res: {
@@ -1642,7 +1566,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
             crossesBranchPoint: true,
             branchPointPlacementIds: [],
             affectedExternalBranches: 1,
-            affectedFoldIds: [],
           }
           setPendingCrossBranchDelete({
             placementIds,
@@ -1689,20 +1612,24 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
   }, [finishTopLevelDeleteResult, pendingCrossBranchDelete, runMutation, sessionId])
 
-  const handleUnfoldFold = useCallback(async (foldId: string) => {
-    const res = await applyOp(
-      { type: 'range.unfold', foldId },
-      { expectedRevision: state.revision },
-    )
-    if (!res) return
-    const restored = res.restoredCount ?? 0
-    const missing = res.missingSourceCount ?? 0
-    if (missing > 0) {
-      showToast(`已恢复 ${restored} 项（另有 ${missing} 项已被删除）`)
-    } else {
-      showToast(`已解压恢复 ${restored} 项`)
+  const handleDecompress = useCallback((group: ChainNodeView, placementId: string, path: readonly ChildStepRef[], dissolve: boolean) => {
+    let parent = committedItems.find(item => item.node.placementId === placementId)?.node
+    const affected = parent?.affectedBranchCount ?? 1
+    const childSlotPath: string[] = []
+    for (const step of path) {
+      parent = parent?.children?.[step.index]
+      if (!parent?.slotId || parent.nodeId !== step.expectedNodeId) return
+      childSlotPath.push(parent.slotId)
     }
-  }, [applyOp, showToast, state.revision])
+    if (!parent?.compression || parent.nodeId !== group.nodeId) return
+    const title = dissolve ? '解压并解散' : '解压'
+    if (!window.confirm(`${title}「${group.title}」将移除本层摘要（包括已编辑的内容），恢复本层原文。可撤销。`)) return
+    const crossBranchStrategy = affected <= 1 ? 'requireConfirm'
+      : window.confirm(`此组由 ${affected} 条分支共享。是否修改全部分支？取消后可另选新分支。`)
+        ? 'forceDecompress' : window.confirm('保留原路径，仅在新分支上修改？') ? 'branchAndDecompress' : null
+    if (!crossBranchStrategy) return
+    void applyOp({ type: 'group.decompress', placementId, childSlotPath, dissolve, crossBranchStrategy }, { expectedRevision: state.revision })
+  }, [applyOp, committedItems, state.revision])
 
   const handleDeletePlacement = useCallback((pid: string, node: ChainNodeView) => {
     if (hasPinnedRecursiveView(node)) {
@@ -1739,16 +1666,19 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       })
       return
     }
+    const strategy = sharedStrategy(ownerPlacementId)
+    if (!strategy) return
     void applyOp(
       {
         type: 'group.removeChild',
+        ...(strategy === 'requireConfirm' ? {} : { crossBranchStrategy: strategy }),
         ownerPlacementId,
         path,
         respectPinned: true,
       },
       { expectedRevision: state.revision },
     )
-  }, [applyOp, state.revision])
+  }, [applyOp, sharedStrategy, state.revision])
 
   const handleConfirmForceDelete = useCallback(async () => {
     if (!pendingForceDelete) return
@@ -1764,9 +1694,12 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         pinnedCount: 1,
       })
     } else {
+      const strategy = sharedStrategy(target.ownerPlacementId)
+      if (!strategy) return
       const res = await applyOp(
         {
           type: 'group.removeChild',
+          ...(strategy === 'requireConfirm' ? {} : { crossBranchStrategy: strategy }),
           ownerPlacementId: target.ownerPlacementId,
           path: target.path,
           respectPinned: false,
@@ -1775,7 +1708,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       )
       if (res) showToast('已从组中删除钉住片段')
     }
-  }, [pendingForceDelete, executeTopLevelDelete, applyOp, showToast])
+  }, [pendingForceDelete, executeTopLevelDelete, applyOp, showToast, sharedStrategy])
 
   // U7: Solidify selection into a top-level group or nested sub-group (Contract 3.2)
   const handleSolidifySelection = useCallback(() => {
@@ -1860,12 +1793,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     const pinnedNodesCount = sel.nodes.filter((n) => hasPinnedRecursiveView(n)).length
 
     if ('placementIds' in sel) {
-      const sources = resolveRootDeleteSources(state, sel.nodes)
-      if ('error' in sources) {
-        setActionError(sources.error)
-        return
-      }
-      const { placementIds, pinnedCount: placementPinnedCount } = sources
+      const { placementIds, pinnedCount: placementPinnedCount } = resolveRootDeleteSources(state, sel.nodes)
       if (placementIds.length === 0) {
         setActionError('选区没有当前分支中可删除的存活原文，请先刷新上下文')
         return
@@ -1890,9 +1818,12 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       return
     }
 
+    const strategy = sharedStrategy(sel.scope.ownerPlacementId)
+    if (!strategy) return
     void applyOp(
       {
         type: 'group.removeChildren',
+        ...(strategy === 'requireConfirm' ? {} : { crossBranchStrategy: strategy }),
         ownerPlacementId: sel.scope.ownerPlacementId,
         containerPath: sel.scope.containerPath,
         childSteps: sel.childSteps,
@@ -1910,7 +1841,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         showToast(`已从组内删除 ${removed} 项`)
       }
     })
-  }, [activeSelection, applyOp, executeTopLevelDelete, showToast, state])
+  }, [sharedStrategy, activeSelection, applyOp, executeTopLevelDelete, showToast, state])
 
   // Scoped seam drag-selection using rAF-throttled latest clientY midpoint lookup, clamped to current scope
   const computeSeamFromClientY = useCallback((scope: SelectionScope, clientY: number): number => {
@@ -2288,154 +2219,20 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
   const rootSelection = useMemo(
     () =>
-      activeSelection && activeSelection.scope.kind === 'root' && activeSelection.placementIds && activeSelection.foldIds && activeSelection.targetIds
+      activeSelection && activeSelection.scope.kind === 'root' && activeSelection.placementIds && activeSelection.targetIds
         ? {
             ...activeSelection,
             placementIds: activeSelection.placementIds,
-            foldIds: activeSelection.foldIds,
             targetIds: activeSelection.targetIds,
           }
         : null,
     [activeSelection],
   )
 
-  const inlineCompressCoverage = useMemo(() => {
-    if (!summarizeTarget) return null
-    const pidSet = new Set(summarizeTarget.placementIds)
-    const fidSet = new Set(summarizeTarget.foldIds ?? [])
-    const targetIdSet = new Set(summarizeTarget.targetIds ?? [])
-
-    const coveredItemIndices = new Set<number>()
-    const coveredOccurrenceKeys = new Set<string>()
-    const coveredPlacementIds = new Set<string>(summarizeTarget.placementIds)
-    const coveredFoldIds = new Set<string>(summarizeTarget.foldIds ?? [])
-    const crossedForkIds = new Set<string>()
-    const pinnedNodes: ChainNodeView[] = []
-    let entryFork: InlineCompressForkItem | null = null
-    const internalForks: InlineCompressForkItem[] = []
-    const seenDraftForkIds = new Set<string>()
-    let firstCoveredIdx = -1
-    let firstCoveredOccurrenceKey: string | null = null
-
-    effectiveReconciledItems.forEach((item, flowIdx) => {
-      if (item.kind !== 'committed') return
-      const node = item.node
-      const fid = node.fold?.foldId ?? node.foldId
-      const pid = node.placementId
-      const itemKey = fid ? `fold:${fid}` : item.occurrenceKey
-      const matched =
-        (pid !== undefined && (pidSet.has(pid) || targetIdSet.has(pid)))
-        || (fid !== undefined && (fidSet.has(fid) || targetIdSet.has(`fold:${fid}`) || targetIdSet.has(fid)))
-      if (!matched) return
-
-      const isFirstCovered = firstCoveredIdx < 0
-      if (isFirstCovered) {
-        firstCoveredIdx = flowIdx
-        firstCoveredOccurrenceKey = item.occurrenceKey
-      }
-      coveredItemIndices.add(flowIdx)
-      coveredOccurrenceKeys.add(itemKey)
-      coveredOccurrenceKeys.add(item.occurrenceKey)
-      if (pid) coveredPlacementIds.add(pid)
-      if (fid) coveredFoldIds.add(fid)
-      if (node.fold?.coveredPlacementIds) {
-        for (const cpid of node.fold.coveredPlacementIds) coveredPlacementIds.add(cpid)
-      }
-      if (node.siblings && node.siblings.total > 1) {
-        const forkId = node.siblings.parentId ?? '__root__'
-        crossedForkIds.add(forkId)
-        if (!seenDraftForkIds.has(forkId)) {
-          seenDraftForkIds.add(forkId)
-          const forkItem: InlineCompressForkItem = {
-            forkPlacementId: forkId,
-            items: node.siblings.items,
-            activeIndex: node.siblings.activeIndex,
-            ...(node.title ? { forkTitle: node.title } : {}),
-          }
-          if (isFirstCovered && entryFork === null) {
-            entryFork = forkItem
-          } else {
-            internalForks.push(forkItem)
-          }
-        }
-      }
-      if (node.fold?.crossedBranches) {
-        for (const cb of node.fold.crossedBranches) {
-          crossedForkIds.add(cb.forkPlacementId)
-          if (!seenDraftForkIds.has(cb.forkPlacementId)) {
-            seenDraftForkIds.add(cb.forkPlacementId)
-            const activeIdx = cb.activeSiblingId
-              ? Math.max(0, cb.siblings.findIndex((s) => s.id === cb.activeSiblingId))
-              : 0
-            internalForks.push({
-              forkPlacementId: cb.forkPlacementId,
-              items: cb.siblings,
-              activeIndex: activeIdx,
-              ...(cb.forkNodeTitle ? { forkTitle: cb.forkNodeTitle } : {}),
-            })
-          }
-        }
-      }
-      if (node.fold && node.pinned) {
-        pinnedNodes.push(node)
-      } else if (node.fold && node.fold.pinnedChildren.length > 0) {
-        for (const pc of node.fold.pinnedChildren) pinnedNodes.push(pc)
-      } else if (hasPinnedRecursiveView(node)) {
-        pinnedNodes.push(node)
-      }
-    })
-
-    const activeTipPid =
-      state.graph?.activeCursor.kind === 'placement'
-        ? state.graph.activeCursor.placementId
-        : [...committedItems].reverse().find((it) => it.node.placementId)?.node.placementId ?? null
-
-    return {
-      firstCoveredIdx,
-      firstCoveredOccurrenceKey,
-      coveredItemIndices,
-      coveredOccurrenceKeys,
-      coveredPlacementIds,
-      coveredFoldIds,
-      crossedForkIds,
-      entryFork: entryFork as InlineCompressForkItem | null,
-      internalForks,
-      pinnedNodes,
-      commitTipPlacementId: activeTipPid,
-    }
-  }, [summarizeTarget, effectiveReconciledItems, state.graph?.activeCursor, committedItems])
-
-  // Collect forkPlacementIds already owned by un-drafted top-level folds (or the active inline draft)
-  // so exit forks of a fold are NEVER duplicated on the next top-level sibling block (P1-1 / P5-7).
-  const claimedForkIdsByFolds = useMemo(() => {
-    const claimed = new Set<string>()
-    effectiveReconciledItems.forEach((item, flowIdx) => {
-      if (item.kind !== 'committed') return
-      if (summarizeTarget !== null && inlineCompressCoverage?.coveredItemIndices.has(flowIdx)) return
-      if (item.node.fold?.crossedBranches) {
-        for (const cb of item.node.fold.crossedBranches) {
-          claimed.add(cb.forkPlacementId)
-        }
-      }
-    })
-    return claimed
-  }, [effectiveReconciledItems, summarizeTarget, inlineCompressCoverage])
-
-  const claimedForkIdsByDraft = useMemo(() => {
-    const claimed = new Set<string>()
-    if (summarizeTarget !== null && inlineCompressCoverage) {
-      for (const f of inlineCompressCoverage.internalForks) {
-        claimed.add(f.forkPlacementId)
-      }
-    }
-    return claimed
-  }, [summarizeTarget, inlineCompressCoverage])
-
   // Sync top-level selection, inline compression draft, and action preview into unified highlight layer.
   // Depend ONLY on stable setter callbacks (never the controller object) to prevent render loops (P0-1).
   const {
     setSelection,
-    setDraftFold,
     setActionPreview,
     requestBranchSwitch,
     registerSelectFlowRange,
@@ -2456,29 +2253,16 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     if (!editable || committedItems.length === 0 || summarizeTarget !== null) return
     const occSet = new Set(target.occurrenceKeys)
     const pidSet = new Set(target.placementIds)
-    const foldSet = new Set(target.foldIds)
-    if (occSet.size === 0 && pidSet.size === 0 && foldSet.size === 0) return
-
-    const matchesNodeRecursivePinned = (node: ChainNodeView): boolean => {
-      if (node.placementId && pidSet.has(node.placementId)) return true
-      if (node.fold?.coveredPlacementIds?.some((pid) => pidSet.has(pid))) return true
-      if (node.fold?.pinnedChildren?.some(matchesNodeRecursivePinned)) return true
-      return false
-    }
+    if (occSet.size === 0 && pidSet.size === 0) return
 
     const rawMatched: number[] = []
     for (let i = 0; i < committedItems.length; i += 1) {
       const ci = committedItems[i]!
       const node = ci.node
       if (!getRootTargetId(node)) continue
-      const fid = node.fold?.foldId ?? node.foldId
-      const itemKey = fid ? `fold:${fid}` : ci.occurrenceKey
       const hit =
         occSet.has(ci.occurrenceKey)
-        || occSet.has(itemKey)
         || (node.placementId !== undefined && pidSet.has(node.placementId))
-        || (fid !== undefined && foldSet.has(fid))
-        || (node.fold !== undefined && matchesNodeRecursivePinned(node))
       if (hit) rawMatched.push(i)
     }
     if (rawMatched.length === 0) return
@@ -2548,31 +2332,14 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     for (let i = rootSelection.start; i <= rootSelection.end; i += 1) {
       const ci = committedItems[i]
       if (!ci) continue
-      const fid = ci.node.fold?.foldId ?? ci.node.foldId
       occKeys.add(ci.occurrenceKey)
-      if (fid) occKeys.add(`fold:${fid}`)
     }
     setSelection({
       occurrenceKeys: occKeys,
       placementIds: new Set(rootSelection.placementIds),
-      foldIds: new Set(rootSelection.foldIds),
     })
   }, [setSelection, rootSelection, committedItems, summarizeTarget])
 
-  useEffect(() => {
-    if (!inlineCompressCoverage) {
-      setDraftFold(null)
-      return
-    }
-    setDraftFold({
-      coveredOccurrenceKeys: inlineCompressCoverage.coveredOccurrenceKeys,
-      coveredPlacementIds: inlineCompressCoverage.coveredPlacementIds,
-      coveredFoldIds: inlineCompressCoverage.coveredFoldIds,
-      crossedForkIds: inlineCompressCoverage.crossedForkIds,
-      firstCoveredOccurrenceKey: inlineCompressCoverage.firstCoveredOccurrenceKey,
-      commitTipPlacementId: inlineCompressCoverage.commitTipPlacementId,
-    })
-  }, [setDraftFold, inlineCompressCoverage])
 
   useEffect(() => {
     if (tempGroupPreview !== null) {
@@ -2586,40 +2353,20 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
   useEffect(() => () => {
     setSelection(null)
-    setDraftFold(null)
     setActionPreview(null)
-  }, [setSelection, setDraftFold, setActionPreview])
+  }, [setSelection, setActionPreview])
 
-  const handleConfirmInlineFold = useCallback(async (summaryTitle: string, summaryText: string) => {
-    if (!summarizeTarget) return
-    setBusy(true)
-    setActionError(null)
-    try {
-      const res = await applyContextOp(
-        sessionId,
-        {
-          type: 'range.fold',
-          placementIds: summarizeTarget.placementIds,
-          ...(summarizeTarget.foldIds && summarizeTarget.foldIds.length > 0
-            ? { foldIds: summarizeTarget.foldIds }
-            : {}),
-          ...(summarizeTarget.targetIds && summarizeTarget.targetIds.length > 0
-            ? { targetIds: summarizeTarget.targetIds.map(normalizeFoldTargetId) }
-            : {}),
-          summaryTitle,
-          summaryText,
-          respectPinned: true,
-        },
-        { expectedRevision: summarizeTarget.baseRevision },
-      )
-      setState(res.state)
-      setSummarizeTarget(null)
-      setSelectedIdentity(null)
-      showToast('已压缩')
-    } finally {
-      setBusy(false)
-    }
-  }, [sessionId, setState, showToast, summarizeTarget])
+  const openCompression = useCallback(() => {
+    if (!activeSelection) return
+    const { scope, nodes, start } = activeSelection
+    const selection = scope.kind === 'root'
+      ? { placementIds: nodes.map(node => node.placementId!) }
+      : { ownerPlacementId: scope.ownerPlacementId, containerPath: scope.containerPath,
+          childSteps: nodes.map((node, i) => ({ index: start + i, expectedNodeId: node.nodeId })) }
+    setSummarizeTarget({ selection, baseRevision: state.revision })
+    setSelectedIdentity(null)
+  }, [activeSelection, state.revision])
+
 
   return (
     <div
@@ -2675,7 +2422,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           allSelectedDirectlyPinned={rootSelection.allSelectedDirectlyPinned}
           busy={busy}
           layoutVersion={selectionLayoutVersion}
-          {...(rootSelection.foldIds.length === 0
+           {...(rootSelection.placementIds.length > 0
             ? {
                 onDragStart: (e: DragEvent<HTMLButtonElement>) => {
                   e.dataTransfer.effectAllowed = 'move'
@@ -2692,15 +2439,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           onHoverIntent={setTempGroupPreview}
           canSolidify={rootSelection.canSolidify}
           onSolidify={handleSolidifySelection}
-          onSummarize={() => {
-            setTempGroupPreview(null)
-            setSummarizeTarget({
-              placementIds: rootSelection.placementIds,
-              ...(rootSelection.foldIds.length > 0 ? { foldIds: rootSelection.foldIds, targetIds: rootSelection.targetIds } : {}),
-              pinnedCount: rootSelection.pinnedCount,
-              baseRevision: rootSelection.baseRevision,
-            })
-          }}
+           onSummarize={openCompression}
           onTogglePin={handleTogglePinSelection}
           onCopy={handleCopySelection}
           onDelete={handleBatchDeleteSelection}
@@ -2725,48 +2464,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
             ]
           }
 
-          // P5-5: Converge selected range in place into the inline context compression editor
-          if (summarizeTarget !== null && inlineCompressCoverage?.coveredItemIndices.has(flowIdx)) {
-            if (flowIdx !== inlineCompressCoverage.firstCoveredIdx) {
-              return []
-            }
-            const draftEntryFork =
-              inlineCompressCoverage.entryFork
-              && !claimedForkIdsByFolds.has(inlineCompressCoverage.entryFork.forkPlacementId)
-                ? inlineCompressCoverage.entryFork
-                : null
-            const draftElements: ReactElement[] = []
-            if (draftEntryFork) {
-              draftElements.push(
-                <InlineBranchRow
-                  key={`fork:${draftEntryFork.forkPlacementId}`}
-                  forkPlacementId={draftEntryFork.forkPlacementId}
-                  items={draftEntryFork.items}
-                  activeIndex={draftEntryFork.activeIndex}
-                  {...(draftEntryFork.forkTitle !== undefined ? { forkTitle: draftEntryFork.forkTitle } : {})}
-                  disabled={busy || loading}
-                  onSelectTip={handleFallbackSwitchBranch}
-                />,
-              )
-            }
-            draftElements.push(
-              <InlineCompressEditor
-                key={`inline-compress:${summarizeTarget.baseRevision}`}
-                sessionId={sessionId}
-                placementIds={summarizeTarget.placementIds}
-                {...(summarizeTarget.targetIds ? { targetIds: summarizeTarget.targetIds } : {})}
-                {...(summarizeTarget.foldIds ? { foldIds: summarizeTarget.foldIds } : {})}
-                pinnedCount={summarizeTarget.pinnedCount}
-                pinnedNodes={inlineCompressCoverage.pinnedNodes}
-                crossedForks={inlineCompressCoverage.internalForks}
-                onSelectBranchTip={handleFallbackSwitchBranch}
-                onCancel={() => setSummarizeTarget(null)}
-                onConfirmFold={handleConfirmInlineFold}
-              />,
-            )
-            return draftElements
-          }
-
           const idx = item.topIndex
           const inSel = rootSelection !== null && idx >= rootSelection.start && idx <= rootSelection.end
           const selPos = !inSel || !rootSelection
@@ -2787,9 +2484,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               : null
 
           const afterPid = idx === 0 ? null : findPrevPlacementId(committedItems, idx)
-          const itemKey = item.node.fold?.foldId || item.node.foldId
-            ? `fold:${item.node.fold?.foldId ?? item.node.foldId}`
-            : item.occurrenceKey
+           const itemKey = item.occurrenceKey
 
           const topLevelForkId =
             item.node.siblings && item.node.siblings.total > 1
@@ -2798,8 +2493,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           const rowElements: ReactElement[] = []
           if (
             topLevelForkId !== null
-            && !claimedForkIdsByFolds.has(topLevelForkId)
-            && !claimedForkIdsByDraft.has(topLevelForkId)
           ) {
             rowElements.push(
               <InlineBranchRow
@@ -2879,18 +2572,13 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               baseRevision={state.revision}
               onBlockClick={handleBlockClick}
               onRecordShiftAnchor={handleRecordShiftAnchor}
-              onSwitchBranch={handleFallbackSwitchBranch}
               onTogglePin={handleTogglePin}
               onUngroup={handleUngroup}
-              onSummarizePlacement={(pid, pinnedCount) =>
-                setSummarizeTarget({ placementIds: [pid], pinnedCount, baseRevision: state.revision })
-              }
+               onDecompress={handleDecompress}
+               onSummarizeSelection={openCompression}
               onCopyNodes={(ids) => void handleCopyNodes(ids)}
               onDeletePlacement={handleDeletePlacement}
               onDeleteGroupChild={handleDeleteGroupChild}
-              onUnfoldSummary={(pid) => void applyOp({ type: 'range.unfold', summaryPlacementId: pid })}
-              onUnfoldFold={(fid) => void handleUnfoldFold(fid)}
-              onShowToast={showToast}
               onHoverBlockPreview={handleHoverBlockPreview}
               onTempGroupPreviewChange={setTempGroupPreview}
               onSolidifySelection={handleSolidifySelection}
@@ -2903,21 +2591,15 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           return rowElements
         })}
 
-        {/* Fallback: if summarizeTarget did not match any visible index (edge case), render inline editor at tail */}
-        {summarizeTarget !== null && (inlineCompressCoverage === null || inlineCompressCoverage.firstCoveredIdx < 0) && (
-          <InlineCompressEditor
-            key={`inline-compress-tail:${summarizeTarget.baseRevision}`}
-            sessionId={sessionId}
-            placementIds={summarizeTarget.placementIds}
-            {...(summarizeTarget.targetIds ? { targetIds: summarizeTarget.targetIds } : {})}
-            {...(summarizeTarget.foldIds ? { foldIds: summarizeTarget.foldIds } : {})}
-            pinnedCount={summarizeTarget.pinnedCount}
-            pinnedNodes={inlineCompressCoverage?.pinnedNodes ?? []}
+        {summarizeTarget && (
+          <InlineCompressEditor sessionId={sessionId} busy={busy} selection={summarizeTarget.selection}
+            revision={summarizeTarget.baseRevision} currentRevision={state.revision}
             onCancel={() => setSummarizeTarget(null)}
-            onConfirmFold={handleConfirmInlineFold}
-          />
+            onConfirm={async (summaryTitle, summaryText, crossBranchStrategy, expectedRevision) => {
+              const res = await applyOp({ type: 'group.compress', ...summarizeTarget.selection, summaryTitle, summaryText, crossBranchStrategy }, { expectedRevision })
+              if (res) setSummarizeTarget(null)
+            }} />
         )}
-
         {/* Shared native pending echoes and running status tail */}
         {pendingInputs.map((item) =>
           isLocalSubmission(item) ? (
@@ -2983,9 +2665,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           <p className={css.crossBranchDeleteDetail} data-cross-branch-detail="true">
             将涉及 {pendingCrossBranchDelete.plan.branchPointPlacementIds.length} 个分支点、
             {pendingCrossBranchDelete.plan.affectedExternalBranches} 条可见范围外的其他分支
-            {pendingCrossBranchDelete.plan.affectedFoldIds.length > 0
-              ? `；同时会使 ${pendingCrossBranchDelete.plan.affectedFoldIds.length} 个压缩块标记为来源有变。`
-              : '。'}
+             。
           </p>
         </Modal>
       )}

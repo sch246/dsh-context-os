@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { parseSlotSeq } from '../slot-ids.ts'
 
 export const SQLITE_DB_FILENAME = 'context.sqlite'
-export const SQLITE_SCHEMA_VERSION = 3
+export const SQLITE_SCHEMA_VERSION = 4
 
 /**
  * Cap WAL growth after checkpoints so long-lived workspace databases stay compact
@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS nodes (
   message_role              TEXT,
   trigger_flag              INTEGER,
   auto_group_json           TEXT,
+  compression_json          TEXT,
   step_id                   TEXT,
   has_children_array        INTEGER NOT NULL DEFAULT 0,
   has_sources_array         INTEGER NOT NULL DEFAULT 0,
@@ -409,8 +410,31 @@ export function migrateSqliteSchemaV2ToV3(db: DatabaseSync): void {
     db.exec(SQLITE_SCHEMA_V3_DDL)
     db.prepare(
       'UPDATE workspace_meta SET schema_version = ?, updated_at = ? WHERE singleton = 1',
-    ).run(SQLITE_SCHEMA_VERSION, now)
+    ).run(3, now)
 
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // ignore rollback error
+    }
+    throw error
+  }
+}
+
+/** Add compression metadata without rewriting existing nodes or view history. */
+export function migrateSqliteSchemaV3ToV4(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const meta = db.prepare('SELECT schema_version FROM workspace_meta WHERE singleton = 1').get()
+    if (Number(meta?.schema_version) < 4) {
+      if (!tableHasColumn(db, 'nodes', 'compression_json')) {
+        db.exec('ALTER TABLE nodes ADD COLUMN compression_json TEXT')
+      }
+      db.prepare('UPDATE workspace_meta SET schema_version = ?, updated_at = ? WHERE singleton = 1')
+        .run(4, Date.now())
+    }
     db.exec('COMMIT')
   } catch (error) {
     try {

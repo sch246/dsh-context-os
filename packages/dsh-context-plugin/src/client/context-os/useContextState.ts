@@ -151,9 +151,6 @@ function resolveScrollTargetPlacementId(
   for (const node of chain) {
     const currentHost = node.placementId ?? hostingPlacementId
     if (node.placementId === targetPlacementId) return node.placementId
-    if (node.foldedPlacementIds?.includes(targetPlacementId)) {
-      return currentHost ?? null
-    }
     if (node.children !== undefined && node.children.length > 0) {
       const nested = resolveScrollTargetPlacementId(node.children, targetPlacementId, currentHost)
       if (nested !== null) return nested

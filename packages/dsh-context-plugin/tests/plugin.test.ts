@@ -2207,7 +2207,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
     })
   })
 
-  it('R2-8 & R2-1: defaults pinned:true on all business user-node creation paths, preserves clone/paste/seed, and exposes HTTP removeRange/removeChild meta', async () => {
+  it('R2-8 & R2-1: defaults pinned:true on all business user-node creation paths, applies defaults to first import, preserves clone/paste, and exposes HTTP removeRange/removeChild meta', async () => {
     await withTempDir(async (dir) => {
       const manager = new DshContextManager(dir)
       const routes = new Map<string, ConnectionFetchRegistration>()
@@ -2289,7 +2289,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
       const pastedNodeId = manager.getStore(sid).getGraph().placements[pastedPid]!.nodeId
       assert.equal(Boolean(manager.getStore(sid).getGraph().nodes[pastedNodeId]?.pinned), false)
 
-      // Seed preserves historical unpinned user messages
+      // First import applies current defaults to previously untracked messages
       const sidSeed = 'sess-r2-8-seed'
       manager.prepareStep({
         sessionId: sidSeed,
@@ -2300,7 +2300,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
         admittedMessages: [],
         newUserMessages: [],
       })
-      assert.equal(manager.getWorkspaceViewState(sidSeed).chain[1]?.pinned, false)
+      assert.equal(manager.getWorkspaceViewState(sidSeed).chain[1]?.pinned, true)
 
       // HTTP /api/context-os.op returns removedCount & skippedPinnedCount for placement.removeRange
       const opRoute = routes.get('/api/context-os.op')!
@@ -2321,8 +2321,8 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
     })
   })
 
-  it('R2-12: computes exact rawProjection for active branch without leaking cloned-origin old outputs, omitted nodes, folded summary sources, or other-branch streaming', () => {
-    withTempDir((dir) => {
+  it('R2-12: computes exact rawProjection for active branch without leaking cloned-origin old outputs, omitted nodes, frozen originals, or other-branch streaming', () => {
+    return withTempDir((dir) => {
       const manager = new DshContextManager(dir)
       const sid = 'sess-r2-12-raw'
 
@@ -2497,10 +2497,10 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
       assert.ok(!projAfterOmit.ownedMessageIds.includes('m_a1'))
       assert.ok(!projAfterOmit.ownedTurnSteps.includes('1:1'))
 
-      // Folding Turn 4 container into a summary does NOT expand folded summary sources
+      // Compressing Turn 4 removes frozen tool origins from the active projection.
       const grpPid = manager.getWorkspaceViewState(sid).chain.find((c) => c.kind === 'container')!.placementId!
       store.applyOp({
-        type: 'range.fold',
+        type: 'group.compress',
         placementIds: [grpPid],
         summaryTitle: 'Folded T4 process',
         summaryText: 'Summarized read call',
@@ -6195,7 +6195,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
     })
   })
 
-  it('Phase 4 E2E #1: range.fold via HTTP op exposes FoldBlockView (pinnedChildren, crossedBranches, stale), context_map summary, and branch isolation', async () => {
+  it('HTTP compression rejects a middle fork, then exposes the isolated group, frozen slots, and retained children', async () => {
     await withTempDir(async (dir) => {
       const manager = new DshContextManager(dir)
       const routes = new Map<string, ConnectionFetchRegistration>()
@@ -6269,122 +6269,62 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
           return { status: res.status, json: (await res.json()) as Record<string, unknown> }
         }
 
-        // 1. Fold [pU1, pA1, pU2] via POST /api/context-os.op
-        const foldRes = await callRoute('/api/context-os.op', {
-          method: 'POST',
-          body: JSON.stringify({
-            sessionId: sid,
-            op: {
-              type: 'range.fold',
-              placementIds: [pU1, pA1, pU2],
-              summaryTitle: 'Phase 4 Summary',
-              summaryText: 'Distilled decision without repeating raw logs.',
-            },
-          }),
+        const op = {
+          type: 'group.compress', placementIds: [pU1, pA1, pU2],
+          summaryTitle: 'Group Summary', summaryText: 'Distilled decision without repeating raw logs.',
+        }
+        const apply = (operation: object) => callRoute('/api/context-os.op', {
+          method: 'POST', body: JSON.stringify({ sessionId: sid, op: operation }),
         })
-        assert.equal(foldRes.status, 200)
-        assert.equal(foldRes.json['ok'], true)
-        const foldId = foldRes.json['foldId'] as string
-        assert.ok(foldId && foldId.length > 0)
-        assert.equal(foldRes.json['pinnedCount'], 1)
-        assert.equal(foldRes.json['coveredCount'], 3)
+        const uncompressed = store.getGraph()
+        const denied = await apply(op)
+        assert.equal(denied.status, 409)
+        assert.match(String(denied.json['error']), /middle/)
+        assert.equal((await apply({ ...op, crossBranchStrategy: 'forceCompress' })).status, 409)
+        assert.deepEqual(store.getGraph(), uncompressed)
 
-        // 2. Inspect GET /api/context-os.state -> FoldBlockView
-        const stateRes = await callRoute(`/api/context-os.state?sessionId=${sid}`)
-        assert.equal(stateRes.status, 200)
-        const chain = stateRes.json['chain'] as Array<{
-          placementId?: string
-          slotId?: string
-          foldId?: string
-          nodeId: string
-          kind: string
-          title: string
-          effectiveText?: string
-          estimatedTokens: number
-          fold?: {
-            foldId: string
-            summaryNodeId: string
-            slotId: string
-            commitTipPlacementId: string
-            totalSourceCount: number
-            aliveSourceCount: number
-            missingSourceCount: number
-            changedSourceCount: number
-            stale: boolean
-            crossedBranchCount: number
-            crossedBranches: Array<{
-              forkPlacementId: string
-              forkNodeTitle: string
-              activeSiblingId?: string
-              siblings: Array<{ id: string; nodeId: string; label?: string; title: string; tipPlacementId: string }>
-            }>
-            pinnedChildren: Array<{
-              placementId?: string
-              nodeId: string
-              pinned: boolean
-              effectiveText?: string
-            }>
-          }
-        }>
-        // Visible chain should be [sys, fold, tail]
-        assert.equal(chain.length, 3)
+        const compressed = await apply({ ...op, crossBranchStrategy: 'branchAndCompress' })
+        assert.equal(compressed.status, 200)
+        assert.equal(compressed.json['ok'], true)
+        const meta = compressed.json['meta'] as { groupPlacementId: string; frozenCount: number }
+        assert.equal(meta.frozenCount, 2)
+        const state = await callRoute(`/api/context-os.state?sessionId=${sid}`)
+        assert.equal(state.status, 200)
+        type WorkspaceState = ReturnType<DshContextManager['getWorkspaceViewState']>
+        const chain = state.json['chain'] as WorkspaceState['chain']
+        assert.deepEqual(chain.map((item) => item.title), ['Sys', 'Group Summary', 'Final Tail'])
         assert.equal(chain[0]?.placementId, pSys)
-        const foldEntry = chain[1]!
-        assert.equal(foldEntry.placementId, undefined)
-        assert.equal(foldEntry.foldId, foldId)
-        assert.equal(foldEntry.kind, 'summary')
-        assert.ok(foldEntry.slotId && /^c\d+$/.test(foldEntry.slotId))
-        assert.equal(foldEntry.effectiveText, 'Distilled decision without repeating raw logs.')
-        assert.ok(foldEntry.estimatedTokens > 0)
-        assert.ok(foldEntry.fold)
-        assert.equal(foldEntry.fold.foldId, foldId)
-        assert.equal(foldEntry.fold.slotId, foldEntry.slotId)
-        assert.equal(foldEntry.fold.totalSourceCount, 3)
-        assert.equal(foldEntry.fold.aliveSourceCount, 3)
-        assert.equal(foldEntry.fold.missingSourceCount, 0)
-        assert.equal(foldEntry.fold.changedSourceCount, 0)
-        assert.equal(foldEntry.fold.stale, false)
-        assert.equal(foldEntry.fold.pinnedChildren.length, 1)
-        assert.equal(foldEntry.fold.pinnedChildren[0]?.nodeId, nU1)
-        assert.equal(foldEntry.fold.pinnedChildren[0]?.pinned, true)
-        assert.equal(foldEntry.fold.pinnedChildren[0]?.effectiveText, 'Must keep this constraint verbatim')
-        assert.equal(foldEntry.fold.crossedBranchCount, 1)
-        assert.equal(foldEntry.fold.crossedBranches[0]?.forkPlacementId, pA1)
-        assert.equal(foldEntry.fold.crossedBranches[0]?.forkNodeTitle, 'Fork Point Answer')
-        assert.equal(foldEntry.fold.crossedBranches[0]?.activeSiblingId, pU2)
-        assert.equal(foldEntry.fold.crossedBranches[0]?.siblings.length, 2)
-        const altSibling = foldEntry.fold.crossedBranches[0]!.siblings.find((s) => s.id === pAlt)
-        assert.ok(altSibling)
-        assert.equal(altSibling.tipPlacementId, pAlt)
-        assert.equal(altSibling.label, 'alt-path')
+        const group = chain[1]!
+        assert.equal(group.placementId, meta.groupPlacementId)
+        assert.equal(group.kind, 'container')
+        assert.match(group.slotId!, /^c\d+$/)
+        assert.ok(group.estimatedTokens > 0)
+        assert.ok(group.frozenTokens! > 0)
+        assert.ok(group.compression)
+        assert.deepEqual(group.children?.filter((item) => group.compression!.frozenSlotIds.includes(item.slotId!)).map((item) => item.title),
+          ['Fork Point Answer', 'Verbose Followup'])
+        const summary = group.children?.find((item) => item.slotId === group.compression!.summarySlotId)
+        assert.equal(summary?.effectiveText, op.summaryText)
+        const pinned = group.children?.find((item) => item.nodeId === nU1)
+        assert.equal(pinned?.pinned, true)
+        assert.equal(pinned?.effectiveText, 'Must keep this constraint verbatim')
 
-        // 3. context_map consumes compiled active view & lists fold compactly without duplicating hidden entries
         const map = manager.inspectContextMap(sid)
-        assert.match(map.text, new RegExp(`\\[${foldEntry.slotId}\\] fold:${foldId}`))
-        assert.match(map.text, /src:3\/3/)
-        assert.match(map.text, /pin:1/)
-        assert.ok(!map.text.includes(pA1), 'hidden folded placement must not be listed separately in context_map')
-        assert.ok(!map.text.includes(pU2), 'hidden folded placement must not be listed separately in context_map')
+        assert.match(map.text, /Group Summary/)
+        assert.match(map.text, /frozen:2/)
+        assert.match(map.text, /Pinned Question/)
+        assert.doesNotMatch(map.text, /Fork Point Answer|Verbose Followup/)
+        const frozen = group.children!.find((item) => item.title === 'Fork Point Answer')!
+        const beforeEdit = store.getGraph()
+        assert.equal((await apply({ type: 'node.edit', nodeId: frozen.nodeId, text: 'Attempted edit', global: true })).status, 409)
+        assert.deepEqual(store.getGraph(), beforeEdit)
 
-        // 4. Editing a folded source marks fold stale without blocking
-        store.applyOp({ type: 'node.edit', nodeId: nA1, text: 'Edited after fold', global: true })
-        const staleState = await callRoute(`/api/context-os.state?sessionId=${sid}`)
-        const staleFold = (staleState.json['chain'] as typeof chain)[1]!.fold!
-        assert.equal(staleFold.stale, true)
-        assert.equal(staleFold.changedSourceCount, 1)
-
-        // 5. Switching to the side branch via crossedBranches tipPlacementId hides the main branch's fold
-        const switchRes = await callRoute('/api/context-os.op', {
-          method: 'POST',
-          body: JSON.stringify({
-            sessionId: sid,
-            op: { type: 'cursor.set', cursor: { kind: 'placement', placementId: altSibling.tipPlacementId } },
-          }),
-        })
-        assert.equal(switchRes.status, 200)
-        const altChain = (switchRes.json['state'] as { chain: typeof chain }).chain
-        assert.ok(!altChain.some((c) => c.foldId === foldId), 'side branch must not see main branch fold')
-        assert.ok(altChain.some((c) => c.placementId === pAlt))
+        const switched = await apply({ type: 'cursor.set', cursor: { kind: 'placement', placementId: pAlt } })
+        assert.equal(switched.status, 200)
+        const alternative = (switched.json['state'] as WorkspaceState).chain
+        assert.deepEqual(alternative.map((item) => item.placementId), [pSys, pU1, pA1, pAlt])
+        assert.equal(alternative[2]?.effectiveText, 'Initial analysis before branch')
+        assert.equal(store.getGraph().placements[pAlt]?.label, 'alt-path')
       } finally {
         dispose()
         manager.close()
@@ -6392,7 +6332,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
     })
   })
 
-  it('Phase 4 E2E #2 & #3: POST /api/context-os.fold-peek returns alive items, deleted gaps, crossedBranches & pagination; range.unfold and tools restore surviving items', async () => {
+  it('frozen history tools paginate in physical order, reject deletion, and restore all originals through HTTP and tools', async () => {
     await withTempDir(async (dir) => {
       const manager = new DshContextManager(dir)
       const routes = new Map<string, ConnectionFetchRegistration>()
@@ -6423,138 +6363,62 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
         const nEnd = store.applyOp({ type: 'node.create', kind: 'assistant', title: 'Tail', text: 'Final' }).createdId!
         const pEnd = store.applyOp({ type: 'placement.append', nodeId: nEnd }).createdId!
 
-        // Add external branch off p1 so fold crosses a branch point
-        const nAlt = store.applyOp({ type: 'node.create', kind: 'assistant', title: 'Alt', text: 'Alt text' }).createdId!
-        const pAlt = store.applyOp({
-          type: 'placement.branch',
-          fromPlacementId: p1,
-          nodeId: nAlt,
-          label: 'branch-b',
-          moveCursor: false,
-        }).createdId!
-
-        const callRoute = async (path: string, init?: RequestInit) => {
-          const url = new URL(`http://localhost${path}`)
-          const route = routes.get(url.pathname)!
-          const res = await route.fetch(new Request(url, init))
-          return { status: res.status, json: (await res.json()) as Record<string, unknown> }
+        const apply = async (op: object) => {
+          const res = await routes.get('/api/context-os.op')!.fetch(new Request('http://localhost/api/context-os.op', {
+            method: 'POST', body: JSON.stringify({ sessionId: sid, op }),
+          }))
+          return { status: res.status, json: await res.json() as Record<string, unknown> }
         }
-
-        const foldRes = await callRoute('/api/context-os.op', {
-          method: 'POST',
-          body: JSON.stringify({
-            sessionId: sid,
-            op: {
-              type: 'range.fold',
-              placementIds: [p1, p2, p3],
-              summaryTitle: 'Three Steps',
-              summaryText: 'Summary of steps 1..3',
-            },
-          }),
+        const compressed = await apply({
+          type: 'group.compress', placementIds: [p1, p2, p3], summaryTitle: 'Three Steps', summaryText: 'Summary of steps 1..3',
         })
-        assert.equal(foldRes.status, 200)
-        const foldId = foldRes.json['foldId'] as string
-
-        // 1. Peek full + paginated
-        const peekFull = await callRoute('/api/context-os.fold-peek', {
-          method: 'POST',
-          body: JSON.stringify({ sessionId: sid, foldId }),
-        })
-        assert.equal(peekFull.status, 200)
-        assert.equal(peekFull.json['ok'], true)
-        const peek = peekFull.json['peek'] as {
-          foldId: string
-          summaryTitle: string
-          slotId: string
-          stale: boolean
-          totalSourceCount: number
-          aliveSourceCount: number
-          missingSourceCount: number
-          hasMore: boolean
-          items: Array<{ status: string; placementId: string; title: string; fullText?: string }>
-          crossedBranches: Array<{ forkPlacementId: string; forkNodeTitle: string; siblings: Array<{ id: string }> }>
-        }
-        assert.equal(peek.foldId, foldId)
-        assert.equal(peek.summaryTitle, 'Three Steps')
-        assert.ok(/^c\d+$/.test(peek.slotId))
-        assert.equal(peek.stale, false)
-        assert.equal(peek.totalSourceCount, 3)
-        assert.equal(peek.aliveSourceCount, 3)
-        assert.equal(peek.missingSourceCount, 0)
-        assert.equal(peek.hasMore, false)
-        assert.equal(peek.items.length, 3)
-        assert.equal(peek.items[0]?.status, 'alive')
-        assert.equal(peek.items[0]?.fullText, 'First step text')
-        assert.equal(peek.crossedBranches.length, 1)
-        assert.equal(peek.crossedBranches[0]?.forkPlacementId, p1)
-        assert.equal(peek.crossedBranches[0]?.forkNodeTitle, 'Step 1')
-        assert.ok(peek.crossedBranches[0]?.siblings.some((s) => s.id === pAlt))
-
-        const peekPage = await callRoute('/api/context-os.fold-peek', {
-          method: 'POST',
-          body: JSON.stringify({ sessionId: sid, foldId, offset: 0, limit: 2 }),
-        })
-        assert.equal(peekPage.status, 200)
-        const paged = peekPage.json['peek'] as typeof peek
-        assert.equal(paged.items.length, 2)
-        assert.equal(paged.hasMore, true)
-
-        // 2. Truly delete middle placement p2 -> peekFold reports missing gap
-        store.applyOp({
-          type: 'placement.removeRange',
-          placementIds: [p2],
-          respectPinned: false,
-          crossBranchStrategy: 'forceDelete',
-        })
-        const peekAfterDel = await callRoute('/api/context-os.fold-peek', {
-          method: 'POST',
-          body: JSON.stringify({ sessionId: sid, foldId }),
-        })
-        assert.equal(peekAfterDel.status, 200)
-        const gapPeek = peekAfterDel.json['peek'] as typeof peek
-        assert.equal(gapPeek.stale, true)
-        assert.equal(gapPeek.aliveSourceCount, 2)
-        assert.equal(gapPeek.missingSourceCount, 1)
-        assert.equal(gapPeek.items[1]?.status, 'missing')
-        assert.equal(gapPeek.items[1]?.placementId, p2)
-
-        // 3. Unfold via HTTP op -> returns restoredCount & missingSourceCount and restores surviving items
-        const unfoldRes = await callRoute('/api/context-os.op', {
-          method: 'POST',
-          body: JSON.stringify({
-            sessionId: sid,
-            op: { type: 'range.unfold', foldId },
-          }),
-        })
-        assert.equal(unfoldRes.status, 200)
-        assert.equal(unfoldRes.json['ok'], true)
-        assert.equal(unfoldRes.json['unfoldedFoldId'], foldId)
-        assert.equal(unfoldRes.json['restoredCount'], 2)
-        assert.equal(unfoldRes.json['missingSourceCount'], 1)
-        const restoredChain = (unfoldRes.json['state'] as { chain: Array<{ placementId?: string; foldId?: string }> }).chain
-        assert.ok(!restoredChain.some((c) => c.foldId === foldId))
-        assert.ok(restoredChain.some((c) => c.placementId === p1))
-        assert.ok(restoredChain.some((c) => c.placementId === p3))
-        assert.ok(restoredChain.some((c) => c.placementId === pEnd))
-
-        // 4. Verify context_fold and context_unfold tools accept foldId cleanly
+        assert.equal(compressed.status, 200)
+        const { groupPlacementId: placementId } = compressed.json['meta'] as { groupPlacementId: string }
         const tools = createContextTools(manager)
-        const foldTool = tools.find((t) => t.name === 'context_fold')!
-        const unfoldTool = tools.find((t) => t.name === 'context_unfold')!
+        const readTool = tools.find((tool) => tool.name === 'context_read_frozen')!
         const exec = { agent: { session: { id: sid } } }
-        const foldedViaTool = (await (foldTool.execute as Function)(
-          { placementIds: [p1, p3], summaryTitle: 'Tool Fold', summaryText: 'Via tool' },
-          exec,
-        )) as { data: { ok: boolean; foldId: string } }
-        assert.equal(foldedViaTool.data.ok, true)
-        assert.ok(foldedViaTool.data.foldId)
-        const unfoldedViaTool = (await (unfoldTool.execute as Function)(
-          { foldId: foldedViaTool.data.foldId },
-          exec,
-        )) as { data: { ok: boolean; unfoldedFoldId: string; restoredCount: number } }
-        assert.equal(unfoldedViaTool.data.ok, true)
-        assert.equal(unfoldedViaTool.data.unfoldedFoldId, foldedViaTool.data.foldId)
-        assert.equal(unfoldedViaTool.data.restoredCount, 2)
+        const beforeRead = store.getGraph()
+        type Page = { total: number; rows: Array<{ title: string; slotId: string; text: string }>; nextCursor: string | null }
+        const first = (await readTool.execute({ placementId, limit: 2 }, exec)).data as Page
+        assert.equal(first.total, 3)
+        assert.deepEqual(first.rows.map(({ text }) => text), ['First step text', 'Second step text'])
+        assert.ok(first.nextCursor)
+        const second = (await readTool.execute({ placementId, cursor: first.nextCursor }, exec)).data as Page
+        assert.deepEqual(second.rows.map(({ text }) => text), ['Third step text'])
+        assert.equal(second.nextCursor, null)
+        assert.deepEqual(store.getGraph(), beforeRead)
+
+        const node = beforeRead.nodes[beforeRead.placements[placementId]!.nodeId]!
+        const index = node.childSlotIds!.indexOf(first.rows[1]!.slotId)
+        assert.ok(index >= 0)
+        const deleted = await apply({
+          type: 'group.removeChild', ownerPlacementId: placementId, path: [{ index, expectedNodeId: node.children![index] }],
+          respectPinned: false, crossBranchStrategy: 'forceDelete',
+        })
+        assert.equal(deleted.status, 409)
+        assert.match(String(deleted.json['error']), /frozen/i)
+        assert.deepEqual(store.getGraph(), beforeRead)
+
+        const restored = await apply({ type: 'group.decompress', placementId, dissolve: true })
+        assert.equal(restored.status, 200)
+        assert.equal(restored.json['restoredCount'], 3)
+        type WorkspaceState = ReturnType<DshContextManager['getWorkspaceViewState']>
+        const chain = (restored.json['state'] as WorkspaceState).chain
+        assert.deepEqual(chain.map((item) => item.title), ['Sys', 'Step 1', 'Step 2', 'Step 3', 'Tail'])
+        assert.deepEqual(chain.slice(1, 4).map((item) => item.slotId), [...first.rows, ...second.rows].map((row) => row.slotId))
+        assert.equal(chain.at(-1)?.placementId, pEnd)
+        assert.ok(chain.every((item) => !item.compression))
+
+        const foldTool = tools.find((tool) => tool.name === 'context_fold')!
+        const unfoldTool = tools.find((tool) => tool.name === 'context_unfold')!
+        const folded = await foldTool.execute({
+          placementIds: [chain[1]!.placementId!, chain[2]!.placementId!], summaryTitle: 'Tool Group', summaryText: 'Via tool',
+        }, exec)
+        const { target } = folded.data as { target: { placementId: string; childSlotPath: string[] } }
+        assert.ok(target.placementId)
+        const unfolded = await unfoldTool.execute({ ...target, dissolve: true }, exec)
+        assert.match(unfolded.text, /"restoredCount":2/)
+        assert.deepEqual(manager.getWorkspaceViewState(sid).chain.map((item) => item.title), chain.map((item) => item.title))
       } finally {
         dispose()
         manager.close()
@@ -6696,7 +6560,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
     })
   })
 
-  it('Phase 4 E2E #5: POST /api/context-os.summarize includes prefix + subsequent_context, keeps earlier folds collapsed, preserves tool args/4000-char budget/attachments, allows all-pinned & nested foldIds', async () => {
+  it('Phase 4 E2E #5: POST /api/context-os.summarize includes prefix + subsequent_context, keeps earlier originals frozen, preserves tool args/4000-char budget/attachments, and accepts all-pinned and nested selections', async () => {
     await withTempDir(async (dir) => {
       const manager = new DshContextManager(dir)
       const routes = new Map<string, ConnectionFetchRegistration>()
@@ -6786,13 +6650,13 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
         }).createdId!
         store.applyOp({ type: 'placement.append', nodeId: nPost2 })
 
-        // Fold [pOld1, pOld2] first so earlier history is collapsed
-        const oldFoldId = store.applyOp({
-          type: 'range.fold',
+        // Compress the earlier history before generating another summary.
+        const oldGroupId = store.applyOp({
+          type: 'group.compress',
           placementIds: [pOld1, pOld2],
           summaryTitle: 'Earlier Fold',
           summaryText: 'EARLIER_FOLD_SUMMARY_ONLY',
-        }).meta!.foldId!
+        }).createdId!
 
         const sumRoute = routes.get('/api/context-os.summarize')!
 
@@ -6816,7 +6680,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
 
         const call1Msgs = capturedCalls[0] as Array<{ role: string; content: Array<{ text?: string }> }>
         const serializedAll = JSON.stringify(call1Msgs)
-        // Prefix keeps earlier fold collapsed and includes pre1
+        // The prefix includes the earlier summary and the adjacent note.
         assert.ok(serializedAll.includes('EARLIER_FOLD_SUMMARY_ONLY'))
         assert.ok(serializedAll.includes('PREFIX_CONTEXT_MARKER'))
         assert.ok(!serializedAll.includes('SECRET_HIDDEN_OLD_TEXT'), 'collapsed hidden source must NEVER leak into summarize prompt')
@@ -6847,13 +6711,13 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
         assert.equal(json2['pinnedCount'], 1)
         assert.equal(json2['segmentCount'], 1)
 
-        // 3. Nested fold compression via targetIds mixing foldId + placementId
+        // 3. Summarize a compressed group alongside the next placement.
         const res3 = await sumRoute.fetch(
           new Request('http://localhost/api/context-os.summarize', {
             method: 'POST',
             body: JSON.stringify({
               sessionId: sid,
-              targetIds: [oldFoldId, pPre],
+              placementIds: [oldGroupId, pPre],
             }),
           }),
         )
@@ -6866,6 +6730,28 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
         assert.ok(prompt3.includes('EARLIER_FOLD_SUMMARY_ONLY'))
         assert.ok(prompt3.includes('PREFIX_CONTEXT_MARKER'))
         assert.ok(!prompt3.includes('SECRET_HIDDEN_OLD_TEXT'))
+
+        const requestChild = (ownerPlacementId: string, index: number, expectedNodeId: string) =>
+          sumRoute.fetch(new Request('http://localhost/api/context-os.summarize', {
+            method: 'POST',
+            body: JSON.stringify({ sessionId: sid, ownerPlacementId, childSteps: [{ index, expectedNodeId }] }),
+          }))
+        const graph = store.getGraph()
+        const group = graph.nodes[graph.placements[oldGroupId]!.nodeId]!
+        const frozenIndex = group.childSlotIds!.indexOf(group.compression!.frozenSlotIds[0]!)
+        assert.ok(frozenIndex >= 0)
+        const frozen = await requestChild(oldGroupId, frozenIndex, group.children![frozenIndex]!)
+        assert.equal(frozen.status, 409)
+        assert.match(await frozen.text(), /冻结原文/)
+        assert.equal(capturedCalls.length, 3)
+
+        const selectionOwner = store.applyOp({ type: 'group.create', placementIds: [pTool, pMid], title: 'Investigation' }).createdId!
+        const visible = await requestChild(selectionOwner, 0, nTool)
+        assert.equal(visible.status, 200, await visible.text())
+        const prompt4 = JSON.stringify(capturedCalls[3])
+        assert.match(prompt4, /EARLIER_FOLD_SUMMARY_ONLY/)
+        assert.match(prompt4, /FOLD_MAGIC/)
+        assert.doesNotMatch(prompt4, /SECRET_HIDDEN_OLD_TEXT/)
       } finally {
         dispose()
         manager.close()

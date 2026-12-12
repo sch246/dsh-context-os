@@ -227,10 +227,6 @@ function findLatestTurn(chatSnapshot: ChatSnapshot): number | undefined {
 }
 
 function deriveCommittedBaseKey(node: ChainNodeView): string {
-  const foldId = node.foldId ?? node.fold?.foldId
-  if (foldId) {
-    return `fold:${foldId}`
-  }
   if (node.kind === 'tool-pair') {
     const callId = node.body.toolPair?.call.callId ?? node.origin?.callIds?.[0]
     if (callId) return `origin:call:${callId}`
@@ -617,7 +613,7 @@ export function reconcileContextFlowItems({
     const node = chain[topIndex]
     if (node === undefined) continue
     const baseKey = deriveCommittedBaseKey(node)
-    const fallbackSuffix = node.foldId ?? node.fold?.foldId ?? node.placementId ?? `${node.nodeId}:${topIndex}`
+    const fallbackSuffix = node.placementId ?? `${node.nodeId}:${topIndex}`
     const occurrenceKey = allocateUniqueKey(baseKey, fallbackSuffix, usedKeys)
     items.push({
       kind: 'committed',

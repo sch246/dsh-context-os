@@ -1,60 +1,12 @@
-import { createHash } from 'node:crypto'
 import type {
   ContextCursor,
   ContextNodeKind,
+  ContextNodeMeta,
   ContextWorkspaceGraph,
-  FoldRecord,
-  FoldSourceSnapshot,
   LoadedNodeContent,
   Placement,
   RemoveRangePlan,
-  ToolExchangeBody,
-  ToolPairBody,
-  ViewCommit,
 } from './types.ts'
-
-export interface CompiledPinnedSource {
-  placementId: string
-  nodeId: string
-  slotId?: string
-  kind: ContextNodeKind
-  title: string
-  fromFoldId?: string
-}
-
-export interface CrossedBranchPoint {
-  forkPlacementId: string
-  siblingsCount: number
-  externalBranchTipIds: string[]
-  /** Index in `pinnedOrder` immediately preceding this branch point; -1 means before the first pinned item. */
-  afterPinnedIndex?: number
-  /** Immediate pinned nested child fold ID that owns this branch point when expanded. */
-  ownerChildFoldId?: string
-}
-
-export type CompiledPinnedOrderItem =
-  | { kind: 'placement'; placementId: string }
-  | { kind: 'fold'; foldId: string }
-
-export interface CompiledFoldState {
-  foldId: string
-  summaryNodeId: string
-  slotId: string
-  commitTipPlacementId: string
-  pinnedSources: CompiledPinnedSource[]
-  /** Interleaved topological order of direct pinned placements and pinned nested child folds. */
-  pinnedOrder?: CompiledPinnedOrderItem[]
-  /** Recursively compiled states for immediate pinned child folds. */
-  pinnedChildFolds?: CompiledFoldState[]
-  /** Surviving placement IDs covered by this fold in topological order (zero body disk reads). */
-  coveredPlacementIds?: string[]
-  stale: boolean
-  changedSourceCount: number
-  missingSourceCount: number
-  aliveSourceCount: number
-  totalSourceCount: number
-  crossedBranchPoints: CrossedBranchPoint[]
-}
 
 export type CompiledActiveEntry =
   | {
@@ -62,15 +14,6 @@ export type CompiledActiveEntry =
       placementId: string
       nodeId: string
       slotId?: string
-    }
-  | {
-      kind: 'fold'
-      foldId: string
-      summaryNodeId: string
-      nodeId: string
-      slotId: string
-      fold: FoldRecord
-      state: CompiledFoldState
     }
   | {
       kind: 'slice-item'
@@ -82,66 +25,9 @@ export type CompiledActiveEntry =
 
 export interface CompiledActiveView {
   cursor: ContextCursor
-  effectiveViewVersionId: string | null
   totalChainLength: number
   visibleCount: number
   entries: CompiledActiveEntry[]
-  activeFoldIds: string[]
-}
-
-export interface CompileActiveViewOptions {
-  /** Optional body-file content hash provider (e.g. SQLite node_body_files.content_hash) for zero-disk-read staleness checks. */
-  getBodyHash?: (nodeId: string) => string | undefined
-  /** Optional fallback body reader used to compute body hashes when `getBodyHash` is omitted. */
-  readNodeBody?: (nodeId: string) => LoadedNodeContent | undefined
-}
-
-export interface FoldPeekAliveItem {
-  status: 'alive'
-  index: number
-  placementId: string
-  slotId?: string
-  nodeId: string
-  kind: ContextNodeKind
-  title: string
-  pinned: boolean
-  changed: boolean
-  textPreview: string
-  fullText: string
-  toolPair?: ToolPairBody
-  toolExchange?: ToolExchangeBody
-}
-
-export interface FoldPeekMissingItem {
-  status: 'missing'
-  index: number
-  placementId: string
-  slotId?: string
-  nodeId: string
-  kind: ContextNodeKind
-  title: string
-  pinnedAtFold: boolean
-}
-
-export type FoldPeekItem = FoldPeekAliveItem | FoldPeekMissingItem
-
-export interface FoldPeekResult {
-  foldId: string
-  summaryNodeId: string
-  slotId: string
-  title: string
-  summaryText: string
-  commitTipPlacementId: string
-  stale: boolean
-  changedSourceCount: number
-  missingSourceCount: number
-  aliveSourceCount: number
-  totalSourceCount: number
-  offset: number
-  limit: number
-  hasMore: boolean
-  items: FoldPeekItem[]
-  crossedBranchPoints: CrossedBranchPoint[]
 }
 
 export class CrossBranchDeleteConfirmError extends Error {
@@ -156,10 +42,6 @@ export class CrossBranchDeleteConfirmError extends Error {
     this.name = 'CrossBranchDeleteConfirmError'
     this.plan = plan
   }
-}
-
-function sha256(input: string): string {
-  return createHash('sha256').update(input).digest('hex')
 }
 
 /**
@@ -179,6 +61,46 @@ export function serializeNodeBodyContent(
   return body?.text ?? ''
 }
 
+/** Keep physical child indices for editing. Only these children enter model requests. */
+export function effectiveChildren(node: ContextNodeMeta): string[] {
+  const children = node.children ?? []
+  if (!node.compression) return children
+  const frozen = new Set(node.compression.frozenSlotIds)
+  const slots = node.childSlotIds
+  if (!slots || slots.length !== children.length || frozen.size === 0 ||
+    !slots.includes(node.compression.summarySlotId) || frozen.has(node.compression.summarySlotId)) {
+    throw new Error(`Invalid compression slots on ${node.id}`)
+  }
+  const active = children.filter((_, i) => !frozen.has(slots[i]!))
+  if (active.length + frozen.size !== children.length) throw new Error(`Missing frozen slots on ${node.id}`)
+  return active
+}
+
+/** Inner compression is atomic. Pin its group explicitly to keep it visible in the next layer. */
+export function retainForCompression(graph: ContextWorkspaceGraph, nodeId: string): boolean {
+  const node = graph.nodes[nodeId]
+  if (!node) throw new Error(`Missing compression target ${nodeId}`)
+  if (node.pinned) return true
+  return node.kind === 'container' && !node.compression &&
+    (node.children ?? []).some(id => retainForCompression(graph, id))
+}
+
+export function planCompressionInGraph(graph: ContextWorkspaceGraph, placementIds: string[]) {
+  const plan = planRemoveRangeInGraph(graph, placementIds, { respectPinned: false, includeOmitted: true })
+  const frozenPlacementIds = placementIds.filter(id => !retainForCompression(graph, graph.placements[id]!.nodeId))
+  const kind = plan.branchPointPlacementIds.length === 0 ? 'none' as const
+    : plan.branchPointPlacementIds.some(id => id !== placementIds.at(-1)) ? 'middle' as const : 'end' as const
+  const warnings: string[] = []
+  if (frozenPlacementIds.some(id => hasPinnedRecursiveGraph(graph, graph.placements[id]!.nodeId))) {
+    warnings.push('已有压缩组将整体冻结，其中的钉住项也会暂时退出上下文。')
+  }
+  return {
+    branchImpact: { kind, affectedBranchCount: plan.affectedExternalBranches },
+    frozenPlacementIds, frozenCount: frozenPlacementIds.length,
+    retainedCount: placementIds.length - frozenPlacementIds.length, warnings,
+  }
+}
+
 export function hasPinnedRecursiveGraph(
   graph: ContextWorkspaceGraph,
   nodeId: string,
@@ -190,187 +112,18 @@ export function hasPinnedRecursiveGraph(
   if (!node) return false
   if (node.pinned) return true
   if (node.kind === 'container' && node.children) {
-    for (const childId of node.children) {
+    for (const childId of effectiveChildren(node)) {
       if (hasPinnedRecursiveGraph(graph, childId, visited)) return true
     }
   }
   return false
 }
 
-export function computeNodeSnapshotHash(
-  graph: ContextWorkspaceGraph,
-  nodeId: string,
-  getBodyHash: (nodeId: string) => string | undefined,
-  visited = new Set<string>(),
-): string {
-  if (visited.has(nodeId)) return `cycle:${nodeId}`
-  const node = graph.nodes[nodeId]
-  if (!node) return `missing:${nodeId}`
-  const nextVisited = new Set(visited)
-  nextVisited.add(nodeId)
-
-  if (node.kind === 'container') {
-    const childHashes = (node.children ?? []).map((cid) =>
-      computeNodeSnapshotHash(graph, cid, getBodyHash, nextVisited),
-    )
-    return sha256(
-      JSON.stringify({
-        kind: node.kind,
-        title: node.title,
-        pinned: Boolean(node.pinned),
-        children: childHashes,
-      }),
-    )
-  }
-
-  const bodyHash = node.bodyFile ? (getBodyHash(nodeId) ?? '') : ''
-  return sha256(
-    JSON.stringify({
-      kind: node.kind,
-      title: node.title,
-      pinned: Boolean(node.pinned),
-      inlineText: node.inlineText ?? '',
-      reasoning: node.reasoning ?? '',
-      fileRef: node.fileRef ?? null,
-      contentBlocks: node.contentBlocks ?? null,
-      messageRole: node.messageRole ?? null,
-      bodyHash,
-    }),
-  )
-}
-
-export const ACTIVE_VIEW_CACHE_VERSION = 2
-
-export function makeActiveViewCacheKey(
-  cursor: ContextCursor,
-  effectiveViewVersionId: string | null,
-): string {
-  const prefix = `v${ACTIVE_VIEW_CACHE_VERSION}`
+export function makeActiveViewCacheKey(cursor: ContextCursor): string {
+  const prefix = 'v3'
   if (cursor.kind === 'empty') return `${prefix}:empty`
   if (cursor.kind === 'slice') return `${prefix}:slice:${cursor.sliceId}`
-  return `${prefix}:placement:${cursor.placementId}:v:${effectiveViewVersionId ?? 'null'}`
-}
-
-export function resolveEffectiveViewVersionId(
-  graph: ContextWorkspaceGraph,
-  cursor: ContextCursor,
-): string | null {
-  if (cursor.kind !== 'placement') return null
-  if (cursor.viewVersionId !== undefined) return cursor.viewVersionId
-  return graph.branchHeads?.[cursor.placementId]?.viewVersionId ?? null
-}
-
-/**
- * Walk `viewCommits` from `viewVersionId` back to root and replay `fold`/`unfold` commits
- * in chronological order to produce the active fold ID set for this branch head.
- */
-export function resolveActiveFoldIds(
-  graph: ContextWorkspaceGraph,
-  viewVersionId: string | null,
-): Set<string> {
-  const active = new Set<string>()
-  if (!viewVersionId || !graph.viewCommits) return active
-
-  const history: Array<{ kind: 'fold' | 'unfold'; foldId: string }> = []
-  const visited = new Set<string>()
-  let cur: string | null = viewVersionId
-  while (cur !== null) {
-    if (visited.has(cur)) break
-    visited.add(cur)
-    const vc: ViewCommit | undefined = graph.viewCommits[cur]
-    if (!vc) break
-    history.push({ kind: vc.kind, foldId: vc.foldId })
-    cur = vc.parentId
-  }
-
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const commit = history[i]!
-    if (commit.kind === 'fold') {
-      if (graph.folds?.[commit.foldId]) {
-        active.add(commit.foldId)
-      }
-    } else {
-      active.delete(commit.foldId)
-    }
-  }
-  return active
-}
-
-export interface FlattenedFoldSnapshotEntry {
-  snapshot: FoldSourceSnapshot
-  /** Child fold ID that originally owned this snapshot (undefined for direct sources). */
-  fromFoldId?: string
-}
-
-/**
- * Collect ordered covered source snapshots for a fold, including any child folds in its DAG
- * (deduplicated by placementId while tracking `fromFoldId` provenance for nested folds).
- */
-export function collectFoldSnapshotEntries(
-  graph: ContextWorkspaceGraph,
-  fold: FoldRecord,
-): FlattenedFoldSnapshotEntry[] {
-  // Build placement -> immediate child fold provenance map via DFS over childFoldIds
-  const childSourceOwner = new Map<string, string>()
-  const extraChildSnapshots: FlattenedFoldSnapshotEntry[] = []
-  const visitedFolds = new Set<string>([fold.id])
-
-  const walkChild = (childFoldId: string, topChildFoldId: string): void => {
-    if (visitedFolds.has(childFoldId)) return
-    visitedFolds.add(childFoldId)
-    const childFold = graph.folds?.[childFoldId]
-    if (!childFold) return
-    for (const snap of childFold.sources) {
-      if (!childSourceOwner.has(snap.placementId)) {
-        childSourceOwner.set(snap.placementId, topChildFoldId)
-      }
-      extraChildSnapshots.push({ snapshot: snap, fromFoldId: topChildFoldId })
-    }
-    for (const nestedId of childFold.childFoldIds ?? []) {
-      walkChild(nestedId, topChildFoldId)
-    }
-  }
-
-  for (const childFoldId of fold.childFoldIds ?? []) {
-    walkChild(childFoldId, childFoldId)
-  }
-
-  const seenPlacements = new Set<string>()
-  const result: FlattenedFoldSnapshotEntry[] = []
-
-  for (const snap of fold.sources) {
-    if (seenPlacements.has(snap.placementId)) continue
-    seenPlacements.add(snap.placementId)
-    const owner = childSourceOwner.get(snap.placementId)
-    result.push({
-      snapshot: snap,
-      ...(owner !== undefined ? { fromFoldId: owner } : {}),
-    })
-  }
-
-  for (const entry of extraChildSnapshots) {
-    if (seenPlacements.has(entry.snapshot.placementId)) continue
-    seenPlacements.add(entry.snapshot.placementId)
-    result.push(entry)
-  }
-
-  return result
-}
-
-function collectTransitiveChildFoldIds(
-  graph: ContextWorkspaceGraph,
-  rootFoldId: string,
-  out: Set<string>,
-  visiting = new Set<string>(),
-): void {
-  if (visiting.has(rootFoldId)) return
-  visiting.add(rootFoldId)
-  const fold = graph.folds?.[rootFoldId]
-  if (!fold?.childFoldIds) return
-  for (const childId of fold.childFoldIds) {
-    out.add(childId)
-    collectTransitiveChildFoldIds(graph, childId, out, visiting)
-  }
+  return `${prefix}:placement:${cursor.placementId}`
 }
 
 export function findBranchTipInGraph(
@@ -438,91 +191,20 @@ function resolvePhysicalChain(graph: ContextWorkspaceGraph, placementId: string)
 }
 
 /**
- * Determine whether a newly created branch tip `tipPlacementId` may safely inherit `viewVersionId`:
- * every active fold in `viewVersionId` must either have been committed at an ancestor of `tipPlacementId`
- * or have all of its surviving covered placements within `tipPlacementId`'s ancestor chain.
- */
-export function canInheritViewVersion(
-  graph: ContextWorkspaceGraph,
-  tipPlacementId: string,
-  viewVersionId: string | null,
-): boolean {
-  if (!viewVersionId) return false
-  if (!graph.viewCommits?.[viewVersionId]) return false
-  const chainIds = new Set(resolvePhysicalChain(graph, tipPlacementId).map((p) => p.id))
-  const activeFolds = resolveActiveFoldIds(graph, viewVersionId)
-  return [...activeFolds].every((foldId) => {
-    const fold = graph.folds?.[foldId]
-    return !fold || isFoldCoveredByChain(graph, fold, chainIds)
-  })
-}
-
-/** A fold may follow a fork only when its commit, surviving sources, or empty-source anchor fits. */
-export function isFoldCoveredByChain(
-  graph: ContextWorkspaceGraph,
-  fold: FoldRecord,
-  chainIds: ReadonlySet<string>,
-): boolean {
-  if (fold.commitTipPlacementId && chainIds.has(fold.commitTipPlacementId)) return true
-  const surviving = collectFoldSnapshotEntries(graph, fold)
-    .filter((e) => Boolean(graph.placements[e.snapshot.placementId]))
-  if (surviving.length > 0) return surviving.every((e) => chainIds.has(e.snapshot.placementId))
-  return (fold.anchorBeforePlacementId !== null && chainIds.has(fold.anchorBeforePlacementId))
-    || (fold.anchorAfterPlacementId !== null && chainIds.has(fold.anchorAfterPlacementId))
-}
-
-/**
- * Find the newest ancestor ViewCommit of `candidateViewVersionId` whose active folds are strictly
- * scoped within `prefixChainIds` (safe to carry onto a freshly forked branch rooted at that prefix).
- */
-export function findInheritablePrefixViewVersion(
-  graph: ContextWorkspaceGraph,
-  prefixChainIds: ReadonlySet<string>,
-  candidateViewVersionId: string | null,
-): string | null {
-  if (!candidateViewVersionId || !graph.viewCommits || prefixChainIds.size === 0) return null
-  const visited = new Set<string>()
-  let cur: string | null = candidateViewVersionId
-  while (cur !== null) {
-    if (visited.has(cur)) break
-    visited.add(cur)
-    const vc: ViewCommit | undefined = graph.viewCommits[cur]
-    if (!vc) break
-    const activeFolds = resolveActiveFoldIds(graph, cur)
-    if ([...activeFolds].every((fid) => {
-      const fold = graph.folds?.[fid]
-      return !fold || isFoldCoveredByChain(graph, fold, prefixChainIds)
-    })) return cur
-    cur = vc.parentId
-  }
-  return null
-}
-
-/**
- * Pure reference compiler that projects a physical placement tree + branch-tail fold commits
- * (or slice / empty cursor) into the ordered visible entries for the active branch.
+ * Pure reference compiler that projects the selected placement chain or slice
+ * into ordered visible entries.
  */
 export function compileActiveView(
   graph: ContextWorkspaceGraph,
   cursor?: ContextCursor,
-  readNodeBodyOrOptions?:
-    | ((nodeId: string) => LoadedNodeContent | undefined)
-    | CompileActiveViewOptions,
 ): CompiledActiveView {
   const effectiveCursor = cursor ?? graph.activeCursor
-  const options: CompileActiveViewOptions =
-    typeof readNodeBodyOrOptions === 'function'
-      ? { readNodeBody: readNodeBodyOrOptions }
-      : (readNodeBodyOrOptions ?? {})
-
   if (effectiveCursor.kind === 'empty') {
     return {
       cursor: effectiveCursor,
-      effectiveViewVersionId: null,
       totalChainLength: 0,
       visibleCount: 0,
       entries: [],
-      activeFoldIds: [],
     }
   }
 
@@ -541,311 +223,24 @@ export function compileActiveView(
     })
     return {
       cursor: effectiveCursor,
-      effectiveViewVersionId: null,
       totalChainLength: entries.length,
       visibleCount: entries.length,
       entries,
-      activeFoldIds: [],
     }
   }
 
-  // Placement cursor
   const physicalChain = resolvePhysicalChain(graph, effectiveCursor.placementId)
-  const visiblePhysicalChain = physicalChain.filter((p) => !p.omitted)
-  const effectiveViewVersionId = resolveEffectiveViewVersionId(graph, effectiveCursor)
-  const activeFoldIdSet = resolveActiveFoldIds(graph, effectiveViewVersionId)
-
-  // Fast path: no active folds on this branch
-  if (activeFoldIdSet.size === 0) {
-    const entries: CompiledActiveEntry[] = visiblePhysicalChain.map((p) => ({
-      kind: 'placement',
-      placementId: p.id,
-      nodeId: p.nodeId,
-      ...(p.slotId !== undefined ? { slotId: p.slotId } : {}),
-    }))
-    return {
-      cursor: effectiveCursor,
-      effectiveViewVersionId,
-      totalChainLength: physicalChain.length,
-      visibleCount: entries.length,
-      entries,
-      activeFoldIds: [],
-    }
-  }
-
-  // Exclude active folds that are swallowed as childFoldIds of another active fold
-  const swallowedFoldIds = new Set<string>()
-  for (const fid of activeFoldIdSet) {
-    collectTransitiveChildFoldIds(graph, fid, swallowedFoldIds)
-  }
-  const topLevelFolds: FoldRecord[] = []
-  for (const fid of activeFoldIdSet) {
-    if (swallowedFoldIds.has(fid)) continue
-    const fold = graph.folds?.[fid]
-    if (fold) topLevelFolds.push(fold)
-  }
-  topLevelFolds.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-
-  // Build hash helper (prefers zero-disk-read getBodyHash; falls back to readNodeBody)
-  const bodyHashMemo = new Map<string, string | undefined>()
-  const getBodyHash = (nodeId: string): string | undefined => {
-    if (bodyHashMemo.has(nodeId)) return bodyHashMemo.get(nodeId)
-    let h: string | undefined
-    if (options.getBodyHash) {
-      h = options.getBodyHash(nodeId)
-    } else if (options.readNodeBody) {
-      const node = graph.nodes[nodeId]
-      if (node?.bodyFile) {
-        const body = options.readNodeBody(nodeId)
-        h = sha256(serializeNodeBodyContent(node.kind, body))
-      }
-    }
-    bodyHashMemo.set(nodeId, h)
-    return h
-  }
-
-  const physicalIndexById = new Map<string, number>()
-  for (let i = 0; i < physicalChain.length; i += 1) {
-    physicalIndexById.set(physicalChain[i]!.id, i)
-  }
-  const visibleIndexById = new Map<string, number>()
-  for (let i = 0; i < visiblePhysicalChain.length; i += 1) {
-    visibleIndexById.set(visiblePhysicalChain[i]!.id, i)
-  }
-
-  // Lazily build non-omitted children adjacency map for crossedBranchPoints
-  const childrenByParent = new Map<string, Placement[]>()
-  for (const p of Object.values(graph.placements)) {
-    if (p.parentId === null || p.omitted) continue
-    const list = childrenByParent.get(p.parentId) ?? []
-    list.push(p)
-    childrenByParent.set(p.parentId, list)
-  }
-
-  // Evaluate each top-level active fold
-  const suppressedVisibleIndices = new Set<number>()
-  const replaceAtVisibleIndex = new Map<number, CompiledActiveEntry[]>()
-  const beforeVisibleIndex = new Map<number, CompiledActiveEntry[]>()
-  const afterVisibleIndex = new Map<number, CompiledActiveEntry[]>()
-  const headDetachedFolds: CompiledActiveEntry[] = []
-
-  const pushMapEntry = (map: Map<number, CompiledActiveEntry[]>, idx: number, entry: CompiledActiveEntry): void => {
-    const list = map.get(idx) ?? []
-    list.push(entry)
-    map.set(idx, list)
-  }
-
-  const compileFoldStateRecursive = (
-    targetFold: FoldRecord,
-    visitingFolds: Set<string>,
-  ): {
-    state: CompiledFoldState
-    coveredVisibleIndices: number[]
-    firstSurvivingVisibleIdx: number
-  } => {
-    const nextVisiting = new Set(visitingFolds)
-    nextVisiting.add(targetFold.id)
-
-    // Detect immediate child folds whose summary node itself is pinned (recursive sub-regions)
-    const pinnedChildFoldStates = new Map<string, CompiledFoldState>()
-    const placementOwnerPinnedChildFold = new Map<string, string>()
-    for (const childFoldId of targetFold.childFoldIds ?? []) {
-      if (nextVisiting.has(childFoldId)) continue
-      const childFold = graph.folds?.[childFoldId]
-      if (!childFold) continue
-      const childSummaryNode = graph.nodes[childFold.summaryNodeId]
-      if (!childSummaryNode || !hasPinnedRecursiveGraph(graph, childSummaryNode.id)) continue
-      const childCompiled = compileFoldStateRecursive(childFold, nextVisiting)
-      pinnedChildFoldStates.set(childFoldId, childCompiled.state)
-      for (const { snapshot } of collectFoldSnapshotEntries(graph, childFold)) {
-        if (!placementOwnerPinnedChildFold.has(snapshot.placementId)) {
-          placementOwnerPinnedChildFold.set(snapshot.placementId, childFoldId)
-        }
-      }
-    }
-
-    const snapshotEntries = collectFoldSnapshotEntries(graph, targetFold)
-    const pinnedSources: CompiledPinnedSource[] = []
-    const pinnedOrder: CompiledPinnedOrderItem[] = []
-    const emittedPinnedChildFoldIds = new Set<string>()
-    const crossedBranchPoints: CrossedBranchPoint[] = []
-    const seenForkIds = new Set<string>()
-    let changedSourceCount = 0
-    let missingSourceCount = 0
-    let aliveSourceCount = 0
-    const totalSourceCount = snapshotEntries.length
-
-    let firstSurvivingVisibleIdx = Number.POSITIVE_INFINITY
-    const coveredVisibleIndices: number[] = []
-    const coveredPlacementIds: string[] = []
-
-    for (const { snapshot, fromFoldId } of snapshotEntries) {
-      const visIdx = visibleIndexById.get(snapshot.placementId)
-      const placement = graph.placements[snapshot.placementId]
-      const isAliveOnChain = placement !== undefined && !placement.omitted && visIdx !== undefined
-      if (!isAliveOnChain) {
-        missingSourceCount += 1
-        continue
-      }
-
-      aliveSourceCount += 1
-      coveredVisibleIndices.push(visIdx)
-      coveredPlacementIds.push(placement.id)
-      if (visIdx < firstSurvivingVisibleIdx) {
-        firstSurvivingVisibleIdx = visIdx
-      }
-
-      const ownerChildFoldId = placementOwnerPinnedChildFold.get(placement.id)
-      if (ownerChildFoldId !== undefined && !emittedPinnedChildFoldIds.has(ownerChildFoldId)) {
-        emittedPinnedChildFoldIds.add(ownerChildFoldId)
-        pinnedOrder.push({ kind: 'fold', foldId: ownerChildFoldId })
-      }
-
-      const node = graph.nodes[placement.nodeId]
-      const currentPinned = node ? hasPinnedRecursiveGraph(graph, node.id) : false
-      const currentHash = node ? computeNodeSnapshotHash(graph, node.id, getBodyHash) : `missing:${placement.nodeId}`
-      if (
-        placement.nodeId !== snapshot.nodeId
-        || currentHash !== snapshot.contentHash
-        || currentPinned !== snapshot.pinnedAtFold
-      ) {
-        changedSourceCount += 1
-      }
-
-      if (currentPinned && node) {
-        pinnedSources.push({
-          placementId: placement.id,
-          nodeId: node.id,
-          ...(placement.slotId !== undefined ? { slotId: placement.slotId } : {}),
-          kind: node.kind,
-          title: node.title,
-          ...(fromFoldId !== undefined ? { fromFoldId } : {}),
-        })
-        if (ownerChildFoldId === undefined) {
-          pinnedOrder.push({ kind: 'placement', placementId: placement.id })
-        }
-      }
-
-      // Check crossed branch points on this surviving source placement
-      const physIdx = physicalIndexById.get(placement.id)
-      const nextOnChainId =
-        physIdx !== undefined && physIdx + 1 < physicalChain.length
-          ? physicalChain[physIdx + 1]!.id
-          : undefined
-      const directChildren = childrenByParent.get(placement.id) ?? []
-      const externalChildren = directChildren.filter((ch) => ch.id !== nextOnChainId)
-      if (externalChildren.length > 0 && !seenForkIds.has(placement.id)) {
-        seenForkIds.add(placement.id)
-        const externalBranchTipIds = [
-          ...new Set(externalChildren.map((ch) => findBranchTipInGraph(graph, ch.id, childrenByParent))),
-        ]
-        crossedBranchPoints.push({
-          forkPlacementId: placement.id,
-          siblingsCount: directChildren.length,
-          externalBranchTipIds,
-          afterPinnedIndex: pinnedOrder.length - 1,
-          ...(ownerChildFoldId !== undefined ? { ownerChildFoldId } : {}),
-        })
-      }
-    }
-
-    // Preserve any pinned child fold whose covered placements were all deleted elsewhere (non-blocking staleness)
-    for (const childFoldId of pinnedChildFoldStates.keys()) {
-      if (!emittedPinnedChildFoldIds.has(childFoldId)) {
-        emittedPinnedChildFoldIds.add(childFoldId)
-        pinnedOrder.push({ kind: 'fold', foldId: childFoldId })
-      }
-    }
-
-    const pinnedChildFolds = pinnedChildFoldStates.size > 0 ? [...pinnedChildFoldStates.values()] : undefined
-
-    const state: CompiledFoldState = {
-      foldId: targetFold.id,
-      summaryNodeId: targetFold.summaryNodeId,
-      slotId: targetFold.slotId,
-      commitTipPlacementId: targetFold.commitTipPlacementId,
-      pinnedSources,
-      ...(pinnedOrder.length > 0 ? { pinnedOrder } : {}),
-      ...(pinnedChildFolds !== undefined ? { pinnedChildFolds } : {}),
-      coveredPlacementIds,
-      stale: missingSourceCount > 0 || changedSourceCount > 0,
-      changedSourceCount,
-      missingSourceCount,
-      aliveSourceCount,
-      totalSourceCount,
-      crossedBranchPoints,
-    }
-
-    return { state, coveredVisibleIndices, firstSurvivingVisibleIdx }
-  }
-
-  for (const fold of topLevelFolds) {
-    const { state, coveredVisibleIndices, firstSurvivingVisibleIdx } = compileFoldStateRecursive(
-      fold,
-      new Set<string>(),
-    )
-
-    const foldEntry: CompiledActiveEntry = {
-      kind: 'fold',
-      foldId: fold.id,
-      summaryNodeId: fold.summaryNodeId,
-      nodeId: fold.summaryNodeId,
-      slotId: fold.slotId,
-      fold,
-      state,
-    }
-
-    if (coveredVisibleIndices.length > 0 && Number.isFinite(firstSurvivingVisibleIdx)) {
-      for (const idx of coveredVisibleIndices) {
-        suppressedVisibleIndices.add(idx)
-      }
-      pushMapEntry(replaceAtVisibleIndex, firstSurvivingVisibleIdx, foldEntry)
-    } else {
-      // All sources were truly deleted -> non-blocking anchor positioning
-      const beforeIdx =
-        fold.anchorBeforePlacementId !== null ? visibleIndexById.get(fold.anchorBeforePlacementId) : undefined
-      const afterIdx =
-        fold.anchorAfterPlacementId !== null ? visibleIndexById.get(fold.anchorAfterPlacementId) : undefined
-      if (beforeIdx !== undefined) {
-        pushMapEntry(afterVisibleIndex, beforeIdx, foldEntry)
-      } else if (afterIdx !== undefined) {
-        pushMapEntry(beforeVisibleIndex, afterIdx, foldEntry)
-      } else {
-        headDetachedFolds.push(foldEntry)
-      }
-    }
-  }
-
-  // Emit ordered entries
-  const entries: CompiledActiveEntry[] = [...headDetachedFolds]
-  for (let i = 0; i < visiblePhysicalChain.length; i += 1) {
-    const beforeList = beforeVisibleIndex.get(i)
-    if (beforeList) entries.push(...beforeList)
-
-    const replacements = replaceAtVisibleIndex.get(i)
-    if (replacements) {
-      entries.push(...replacements)
-    } else if (!suppressedVisibleIndices.has(i)) {
-      const p = visiblePhysicalChain[i]!
-      entries.push({
-        kind: 'placement',
-        placementId: p.id,
-        nodeId: p.nodeId,
-        ...(p.slotId !== undefined ? { slotId: p.slotId } : {}),
-      })
-    }
-
-    const afterList = afterVisibleIndex.get(i)
-    if (afterList) entries.push(...afterList)
-  }
-
+  const entries: CompiledActiveEntry[] = physicalChain.filter(p => !p.omitted).map(p => ({
+    kind: 'placement',
+    placementId: p.id,
+    nodeId: p.nodeId,
+    ...(p.slotId !== undefined ? { slotId: p.slotId } : {}),
+  }))
   return {
     cursor: effectiveCursor,
-    effectiveViewVersionId,
     totalChainLength: physicalChain.length,
     visibleCount: entries.length,
     entries,
-    activeFoldIds: topLevelFolds.map((f) => f.id),
   }
 }
 
@@ -877,7 +272,7 @@ function countExternalLeafTips(
 export function planRemoveRangeInGraph(
   graph: ContextWorkspaceGraph,
   placementIds: readonly string[],
-  options: { respectPinned?: boolean } = {},
+  options: { respectPinned?: boolean; includeOmitted?: boolean } = {},
 ): RemoveRangePlan {
   if (placementIds.length === 0) {
     throw new Error('placement.removeRange requires placementIds')
@@ -915,7 +310,7 @@ export function planRemoveRangeInGraph(
 
   const childrenByParent = new Map<string, Placement[]>()
   for (const p of Object.values(graph.placements)) {
-    if (p.parentId === null || p.omitted) continue
+    if (p.parentId === null || (!options.includeOmitted && p.omitted)) continue
     const list = childrenByParent.get(p.parentId) ?? []
     list.push(p)
     childrenByParent.set(p.parentId, list)
@@ -943,16 +338,6 @@ export function planRemoveRangeInGraph(
     }
   }
 
-  const affectedFoldIds: string[] = []
-  if (removableSet.size > 0 && graph.folds) {
-    for (const fold of Object.values(graph.folds)) {
-      if (fold.sources.some((s) => removableSet.has(s.placementId))) {
-        affectedFoldIds.push(fold.id)
-      }
-    }
-    affectedFoldIds.sort()
-  }
-
   return {
     baseRevision: graph.revision ?? 0,
     placementIds: [...placementIds],
@@ -961,6 +346,5 @@ export function planRemoveRangeInGraph(
     crossesBranchPoint: branchPointPlacementIds.length > 0,
     branchPointPlacementIds,
     affectedExternalBranches,
-    affectedFoldIds,
   }
 }

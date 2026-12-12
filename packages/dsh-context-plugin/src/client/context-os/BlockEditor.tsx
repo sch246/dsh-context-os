@@ -78,6 +78,7 @@ export interface BlockEditorProps {
   insideGroup?: boolean
   /** Legacy alias for `!insideGroup` when `insideGroup` is omitted. */
   allowBranchActions?: boolean
+  summaryMember?: boolean
   /**
    * true = mounted inside a native GroupDraftEditor frame:
    *        renders Cancel + Done ("完成") and keeps `livePayloadGetterRef` synced
@@ -93,6 +94,7 @@ export interface BlockEditorProps {
   onExpandToTopGroup?: (payload: BlockEditPayload) => void
   onCommit: (action: EditCommitAction, payload: BlockEditPayload) => void | Promise<void>
   onCancel: () => void
+  onDelete?: (() => void) | undefined
   t?: ChatFlowSlotProps['t']
 }
 
@@ -130,7 +132,6 @@ export interface DraftTreeNode {
   estimatedTokens?: number
   omitted?: boolean
   sources?: readonly string[]
-  foldedPlacementIds?: readonly string[]
 }
 
 export interface GroupDraftEditorProps {
@@ -549,7 +550,6 @@ export function draftTreeNodeToChainNodeView(
   const toolMeta = draft.toolMeta ?? sourceNode?.toolMeta
   const model = draft.model ?? sourceNode?.model
   const sources = draft.sources ?? sourceNode?.sources
-  const foldedPlacementIds = draft.foldedPlacementIds ?? sourceNode?.foldedPlacementIds
 
   const base = {
     ...(placementId !== undefined ? { placementId } : {}),
@@ -578,7 +578,6 @@ export function draftTreeNodeToChainNodeView(
     ...(toolMeta !== undefined ? { toolMeta } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(sources !== undefined ? { sources } : {}),
-    ...(foldedPlacementIds !== undefined ? { foldedPlacementIds } : {}),
   }
 
   if (draft.kind === 'container') {
@@ -724,8 +723,10 @@ type MatrixColumn = 'branch' | 'save'
 export interface ActionMatrix2x2Props {
   nodeKind: ContextNodeKind
   busy: boolean
+  summaryMember?: boolean | undefined
   onSelect: (action: EditCommitAction) => void
   onCancel: () => void
+  onDelete?: (() => void) | undefined
   align?: 'start' | 'end' | 'between'
   borderless?: boolean
   /** Compact inline mode for in-place placement inside a header's right action slot. */
@@ -737,11 +738,21 @@ export interface ActionMatrix2x2Props {
   leadingSlot?: ReactNode
 }
 
+export function EditorDelete({ busy, onDelete }: { busy: boolean; onDelete?: (() => void) | undefined }) {
+  return onDelete ? (
+    <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnDanger}`} disabled={busy} onClick={onDelete}>
+      删除
+    </button>
+  ) : null
+}
+
 export function ActionMatrix2x2({
   nodeKind,
   busy,
   onSelect,
+  summaryMember,
   onCancel,
+  onDelete,
   align = 'end',
   borderless = false,
   inline = false,
@@ -887,6 +898,8 @@ export function ActionMatrix2x2({
       )}
 
       <div className={css.matrix}>
+        {summaryMember && <span className={css.editHint}>截断后续前请先解压</span>}
+        <EditorDelete busy={busy} onDelete={onDelete} />
         <button
           type="button"
           className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}
@@ -910,7 +923,7 @@ export function ActionMatrix2x2({
           }}
           onKeyDown={(e) => handleColKeyDown('save', e)}
         >
-          {openCol === 'save' && !busy && (
+          {openCol === 'save' && !busy && !summaryMember && (
             <div ref={savePopoverRef} className={popoverClassName} role="menu" aria-label="保存扩展动作">
               <button
                 type="button"
@@ -965,7 +978,7 @@ export function ActionMatrix2x2({
           }}
           onKeyDown={(e) => handleColKeyDown('branch', e)}
         >
-          {openCol === 'branch' && !busy && (
+          {openCol === 'branch' && !busy && !summaryMember && (
             <div ref={branchPopoverRef} className={popoverClassName} role="menu" aria-label="分支扩展动作">
               <button
                 type="button"
@@ -2318,6 +2331,7 @@ export function BlockEditor({
   sessionId,
   insideGroup,
   allowBranchActions,
+  summaryMember,
   draftMode = false,
   livePayloadGetterRef,
   busy = false,
@@ -2326,6 +2340,7 @@ export function BlockEditor({
   onExpandToTopGroup,
   onCommit,
   onCancel,
+  onDelete,
   t,
 }: BlockEditorProps): ReactElement {
   const isInsideGroup =
@@ -2424,7 +2439,7 @@ export function BlockEditor({
       )
     }
 
-    if (!isInsideGroup) {
+    if (!isInsideGroup || allowBranchActions) {
       return (
         <ActionMatrix2x2
           nodeKind={node.kind}
@@ -2433,7 +2448,11 @@ export function BlockEditor({
           placement={placement}
           align={align}
           borderless={borderless}
+          leadingSlot={onExpandToTopGroup && <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnGhost}`} disabled={busy}
+            onClick={() => onExpandToTopGroup(latestPayloadBuilderRef.current())}>更多</button>}
+          summaryMember={summaryMember}
           onSelect={submit}
+          onDelete={onDelete}
           onCancel={onCancel}
         />
       )
@@ -2458,6 +2477,7 @@ export function BlockEditor({
               </button>
             </Tooltip>
           )}
+          <EditorDelete busy={busy} onDelete={onDelete} />
           <button
             type="button"
             className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}
@@ -2886,7 +2906,6 @@ function attachUids(node: GroupDraftNode, sourceNode?: ChainNodeView): DraftTree
     ...(sourceNode?.estimatedTokens !== undefined ? { estimatedTokens: sourceNode.estimatedTokens } : {}),
     ...(sourceNode?.omitted ? { omitted: true } : {}),
     ...(sourceNode?.sources !== undefined ? { sources: sourceNode.sources } : {}),
-    ...(sourceNode?.foldedPlacementIds !== undefined ? { foldedPlacementIds: sourceNode.foldedPlacementIds } : {}),
     ...(node.kind === 'container'
       ? {
           children: (node.children ?? []).map((child, idx) => attachUids(child, sourceChildren[idx])),

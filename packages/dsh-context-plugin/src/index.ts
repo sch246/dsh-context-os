@@ -1,3 +1,4 @@
+import { createEditBudgetFacts } from './edit-budget.ts'
 import z from '@deepseek-ai/schemastery'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -30,9 +31,6 @@ export {
   type DshStepCommitOutput,
   type DshToolEventMeta,
   type DshTurnEndInput,
-  type EnrichedFoldPeekResult,
-  type FoldBlockView,
-  type FoldCrossedBranchView,
   type GlobalTreeConnection,
   type GlobalTreePlacementNode,
   type GlobalTreeSessionNode,
@@ -227,6 +225,46 @@ function buildRuntimeBridge(
   }
 
   return {
+    async getEditBudgetFacts(sessionId: string) {
+      type Selection = { provider: string; model: string; reasoningEffort?: string }
+      type Live = {
+        model?: { current(): Selection | undefined }
+        session?: { requestHeader?(): Parameters<typeof createEditBudgetFacts>[2] }
+        options?: { maxTokens?: number }
+      }
+      const agents = getService<{ get(id: string): Live | undefined }>('agents')
+      const llm = getService<{ resolveModelInfo(provider: string, model: string): Promise<Parameters<typeof createEditBudgetFacts>[1]> }>('llm')
+      if (!llm?.resolveModelInfo) return undefined
+      const savedSelection = async () => {
+        const query = getService<{ observeSession(id: string, opts: { projectionMode: 'all' }): Promise<{
+          projections?: { values: { modelSelection?: { next?: Selection } } }
+          [Symbol.dispose](): void
+        }> }>('sessionQuery')
+        const observation = await query?.observeSession(sessionId, { projectionMode: 'all' })
+        if (!observation) return undefined
+        try {
+          return observation.projections?.values.modelSelection?.next
+        } finally {
+          observation[Symbol.dispose]()
+        }
+      }
+      try {
+        const live = agents?.get(sessionId)
+        const selected = live ? live.model?.current() : await savedSelection()
+        if (!selected?.provider || !selected.model) return undefined
+        const { provider, model, reasoningEffort } = selected
+        const info = await llm.resolveModelInfo(provider, model)
+        const current = live ? live.model?.current() : await savedSelection()
+        if (agents?.get(sessionId) !== live || current?.provider !== provider || current.model !== model ||
+            current.reasoningEffort !== reasoningEffort) return undefined
+        const header = live?.session?.requestHeader?.()
+        const tools = live ? this.listToolSchemas?.(sessionId) : undefined
+        return createEditBudgetFacts(selected, info, header, live?.options?.maxTokens, tools?.length ? tools : undefined)
+      } catch {
+        ctx.logger?.warn('Cannot determine the selected session model budget; returning unknown')
+        return undefined
+      }
+    },
     getAgent(sessionId: string) {
       const agents = getService<{ get?: (id: string) => unknown }>('agents')
       return agents?.get?.(sessionId) as ReturnType<NonNullable<HostRuntimeBridge['getAgent']>>

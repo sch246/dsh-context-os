@@ -3,98 +3,58 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ContextWorkspaceStore, compileActiveView } from '../src/index.ts'
+import { ContextWorkspaceStore, compileActiveView, effectiveChildren } from '../src/index.ts'
 
-function withTempWorkspace(fn: (dir: string) => void): void {
-  const dir = mkdtempSync(join(tmpdir(), 'ctxos-p5-fold-slots-'))
+test('nested compressed groups preserve physical pin order and leave crossed branches intact', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ctxos-p5-compression-slots-'))
+  const store = ContextWorkspaceStore.create(dir)
   try {
-    fn(dir)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-}
-
-test('Phase 5: compileActiveView computes afterPinnedIndex, ownerChildFoldId, and recursive pinnedChildFolds', () => {
-  withTempWorkspace((dir) => {
-    const store = ContextWorkspaceStore.create(dir, 'ws-p5-slots', 'Phase 5 Recursive Fold Slots')
-
-    // Build main chain: p1(user, pinned) -> p2(assistant, fork-A) -> p3(user, pinned) -> p4(assistant, fork-B) -> p5(assistant)
-    const addMsg = (kind: 'user' | 'assistant', title: string, pinned: boolean): string => {
-      const n = store.applyOp({ type: 'node.create', kind, title, text: title, pinned }).createdId!
-      return store.applyOp({ type: 'placement.append', nodeId: n }).createdId!
+    const append = (text: string, pinned = false) => {
+      const nodeId = store.applyOp({ type: 'node.create', kind: 'user', title: text, text, pinned }).createdId!
+      return store.applyOp({ type: 'placement.append', nodeId }).createdId!
     }
+    const branch = (fromPlacementId: string, text: string) => {
+      const nodeId = store.applyOp({ type: 'node.create', kind: 'assistant', title: text, text }).createdId!
+      return store.applyOp({ type: 'placement.branch', fromPlacementId, nodeId, moveCursor: false }).createdId!
+    }
+    const p1 = append('first pin', true)
+    const p2 = append('inner raw')
+    const side1 = branch(p2, 'inner side')
+    const p3 = append('second pin', true)
+    const p4 = append('outer raw')
+    const side2 = branch(p4, 'outer side')
+    append('tail')
 
-    const p1 = addMsg('user', 'U1 pinned', true)
-    const p2 = addMsg('assistant', 'A1 fork inner', false)
-    // Add side branch off p2
-    const nSide1 = store.applyOp({ type: 'node.create', kind: 'assistant', title: 'Side 1', text: 'side1' }).createdId!
-    store.applyOp({ type: 'placement.branch', fromPlacementId: p2, nodeId: nSide1, moveCursor: false })
-
-    const p3 = addMsg('user', 'U2 pinned', true)
-    const p4 = addMsg('assistant', 'A2 fork outer', false)
-    // Add side branch off p4
-    const nSide2 = store.applyOp({ type: 'node.create', kind: 'assistant', title: 'Side 2', text: 'side2' }).createdId!
-    store.applyOp({ type: 'placement.branch', fromPlacementId: p4, nodeId: nSide2, moveCursor: false })
-
-    const p5 = addMsg('assistant', 'A3 tail', false)
-
-    // 1. Fold [p1, p2] into innerFold, then PIN innerFold's summary node!
-    store.applyOp({
-      type: 'range.fold',
-      placementIds: [p1, p2],
-      summaryTitle: 'Inner Pinned Fold',
-      summaryText: 'Inner summary',
-      foldId: 'f_inner',
-    })
-    const graphAfterInner = store.getGraph()
-    const innerSummaryNodeId = graphAfterInner.folds!['f_inner']!.summaryNodeId
-    store.applyOp({ type: 'node.setPinned', nodeId: innerSummaryNodeId, pinned: true })
-
-    // 2. Fold [f_inner, p3, p4] into outerFold!
-    store.applyOp({
-      type: 'range.fold',
-      placementIds: [p3, p4],
-      foldIds: ['f_inner'],
-      targetIds: ['f_inner', p3, p4],
-      summaryTitle: 'Outer Fold',
-      summaryText: 'Outer summary',
-      foldId: 'f_outer',
-    })
+    const inner = store.applyOp({
+      type: 'group.compress', placementIds: [p1, p2], summaryTitle: 'Inner', summaryText: 'inner summary',
+      crossBranchStrategy: 'forceCompress',
+    }).createdId!
+    const innerId = store.getGraph().placements[inner]!.nodeId
+    store.applyOp({ type: 'node.setPinned', nodeId: innerId, pinned: true })
+    const original = store.getGraph()
+    const outer = store.applyOp({
+      type: 'group.compress', placementIds: [inner, p3, p4], summaryTitle: 'Outer', summaryText: 'outer summary',
+      crossBranchStrategy: 'branchAndCompress',
+    }).createdId!
 
     const graph = store.getGraph()
     const compiled = compileActiveView(graph)
-    const outerEntry = compiled.entries.find((e) => e.kind === 'fold' && e.foldId === 'f_outer')
-    assert.ok(outerEntry && outerEntry.kind === 'fold', 'expected outer fold entry in compiled active view')
-
-    // pinnedOrder should contain [ { kind: 'fold', foldId: 'f_inner' }, { kind: 'placement', placementId: p3 } ]
-    assert.deepEqual(outerEntry.state.pinnedOrder, [
-      { kind: 'fold', foldId: 'f_inner' },
-      { kind: 'placement', placementId: p3 },
-    ])
-
-    // pinnedChildFolds should include f_inner with its own pinned p1 and crossed branch p2 at afterPinnedIndex=0
-    assert.equal(outerEntry.state.pinnedChildFolds?.length, 1)
-    const innerState = outerEntry.state.pinnedChildFolds![0]!
-    assert.equal(innerState.foldId, 'f_inner')
-    assert.deepEqual(innerState.pinnedOrder, [{ kind: 'placement', placementId: p1 }])
-    assert.equal(innerState.crossedBranchPoints.length, 1)
-    assert.equal(innerState.crossedBranchPoints[0]!.forkPlacementId, p2)
-    assert.equal(innerState.crossedBranchPoints[0]!.afterPinnedIndex, 0)
-
-    // outer crossedBranchPoints should include BOTH p2 (ownerChildFoldId='f_inner', afterPinnedIndex=0)
-    // and p4 (no ownerChildFoldId, afterPinnedIndex=1 after p3)
-    const cpInner = outerEntry.state.crossedBranchPoints.find((c) => c.forkPlacementId === p2)
-    const cpOuter = outerEntry.state.crossedBranchPoints.find((c) => c.forkPlacementId === p4)
-    assert.ok(cpInner, 'expected inner fork p2 in outer crossedBranchPoints')
-    assert.equal(cpInner.ownerChildFoldId, 'f_inner')
-    assert.equal(cpInner.afterPinnedIndex, 0)
-
-    assert.ok(cpOuter, 'expected outer fork p4 in outer crossedBranchPoints')
-    assert.equal(cpOuter.ownerChildFoldId, undefined)
-    assert.equal(cpOuter.afterPinnedIndex, 1)
-
-    // coveredPlacementIds records all 4 surviving placements in topological order
-    assert.deepEqual(outerEntry.state.coveredPlacementIds, [p1, p2, p3, p4])
-    assert.equal(outerEntry.state.commitTipPlacementId, p5)
-  })
+    assert.deepEqual(compiled.entries.map(e => e.kind), ['placement', 'placement'])
+    assert.equal(compiled.entries[0]?.nodeId, graph.placements[outer]?.nodeId)
+    const outerGroup = graph.nodes[graph.placements[outer]!.nodeId]!
+    const innerGroup = graph.nodes[innerId]!
+    assert.deepEqual(outerGroup.children?.map(id => graph.nodes[id]?.title), ['Outer', 'Inner', 'second pin', 'outer raw'])
+    assert.deepEqual(effectiveChildren(outerGroup), outerGroup.children?.slice(0, 3))
+    assert.deepEqual(outerGroup.compression?.frozenSlotIds, outerGroup.childSlotIds?.slice(3))
+    assert.deepEqual(innerGroup.children?.map(id => graph.nodes[id]?.title), ['Inner', 'first pin', 'inner raw'])
+    assert.deepEqual(innerGroup.compression?.frozenSlotIds, innerGroup.childSlotIds?.slice(2))
+    assert.deepEqual(graph.placements[side1], original.placements[side1])
+    assert.deepEqual(graph.placements[side2], original.placements[side2])
+    assert.deepEqual(store.materialize().messages.map(m => m.content), ['outer summary', 'inner summary', 'first pin', 'second pin', 'tail'])
+    assert.deepEqual(store.materialize({ cursor: { kind: 'placement', placementId: side1 } }).messages.map(m => m.content), ['inner summary', 'first pin', 'inner side'])
+    assert.deepEqual(store.materialize({ cursor: { kind: 'placement', placementId: side2 } }).messages.map(m => m.content), ['inner summary', 'first pin', 'second pin', 'outer raw', 'outer side'])
+  } finally {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

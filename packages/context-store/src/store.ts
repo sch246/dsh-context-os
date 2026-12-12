@@ -1,4 +1,3 @@
-import { normalizeFoldTargetId } from './fold-content.ts'
 import { randomUUID } from 'node:crypto'
 import {
   existsSync,
@@ -8,27 +7,24 @@ import {
 import { join, resolve } from 'node:path'
 import YAML from 'yaml'
 import {
-  canInheritViewVersion,
-  collectFoldSnapshotEntries,
   compileActiveView,
-  computeNodeSnapshotHash,
+  effectiveChildren,
   CrossBranchDeleteConfirmError,
-  isFoldCoveredByChain,
-  resolveEffectiveViewVersionId,
   planRemoveRangeInGraph,
-  resolveActiveFoldIds,
-  serializeNodeBodyContent,
-  type CompiledActiveEntry,
+  planCompressionInGraph,
+  retainForCompression,
   type CompiledActiveView,
-  type FoldPeekResult,
 } from './active-view.ts'
 import {
   computeLegacyToolExchangeReplayHash,
   computeToolCallFingerprint,
   computeToolExchangeReplayHash,
   hashContent,
-  resolvePlacementChain,
+  materializeGraph,
+  readSafeWorkspaceFile,
+  type MaterializeOptions,
 } from './materialize.ts'
+import { applyNestedEditPath, planNestedEdit } from './nested-edit.ts'
 import { allocateSlotId, ensureGraphSlotIds, isValidSlotId } from './slot-ids.ts'
 import { computeCompiledAssistantReplayHash } from './step-translator.ts'
 import {
@@ -44,17 +40,15 @@ import {
 import {
   CONTEXT_GRAPH_VERSION,
   type AutoGroupMeta,
-  type BranchHeadState,
   type ChildStepRef,
   type ContextCursor,
+  type EditCommitMode,
   type ContextNodeKind,
   type ContextNodeMeta,
   type ContextNodeOrigin,
   type ContextOp,
   type ContextWorkspaceGraph,
   type FileRefConfig,
-  type FoldRecord,
-  type FoldSourceSnapshot,
   type GroupDraftNode,
   type LoadedNodeContent,
   type ManagedPolicy,
@@ -66,7 +60,6 @@ import {
   type ToolCallDisplayMeta,
   type ToolExchangeBody,
   type ToolPairBody,
-  type ViewCommit,
 } from './types.ts'
 import {
   ContextValidationError,
@@ -94,13 +87,12 @@ export interface ApplyOpMeta {
   removedCount?: number
   skippedPinnedCount?: number
   dissolvedGroup?: boolean
-  foldId?: string
-  summaryNodeId?: string
-  pinnedCount?: number
-  coveredCount?: number
   restoredCount?: number
-  missingSourceCount?: number
-  unfoldedFoldId?: string
+  groupPlacementId?: string
+  groupChildSlotPath?: string[]
+  frozenCount?: number
+  /** Original compression group node IDs opened by an edit cut. */
+  decompressNodeIds?: string[]
 }
 
 export interface ApplyOpResult {
@@ -117,11 +109,19 @@ export interface ApplyOpsResult {
   graph: ContextWorkspaceGraph
 }
 
+type CandidateMaterializeOptions = Pick<MaterializeOptions, 'managedOverrides' | 'allowExternalFileRefs' | 'maxLiveFileBytes'>
+
 export interface ApplyOpOptions {
   /** Optional optimistic concurrency guard; rejects with ContextConflictError if disk/memory revision differs. */
   expectedRevision?: number
   /** Whether to push this mutation onto the undo stack (default true; set false for automatic system bookkeeping). */
   recordUndo?: boolean
+  /** Inspect a validated mutation synchronously before writing it. Throw to abort the mutation. */
+  inspectCandidate?: (candidate: {
+    opMetas: readonly (ApplyOpMeta | undefined)[]
+    materializeBefore: (options?: CandidateMaterializeOptions) => MaterializedContext
+    materializeAfter: (options?: CandidateMaterializeOptions) => MaterializedContext
+  }) => void
   /** Optional test barrier invoked after pre-writing new body files and immediately before SQLite BEGIN IMMEDIATE. */
   beforeCommitTx?: (createdFiles: readonly string[]) => void
 }
@@ -186,6 +186,25 @@ function setContainerChildrenWithSlots(
   children: string[],
   childSlotIds: string[],
 ): void {
+  if (container.compression) {
+    const { summarySlotId, frozenSlotIds } = container.compression
+    if (childSlotIds[0] !== summarySlotId) {
+      throw new ContextConflictError('Decompress the group before removing or moving its summary')
+    }
+    const oldSlots = container.childSlotIds!
+    let lastOld = -2
+    let lastNew = -1
+    for (const slot of frozenSlotIds) {
+      const oldIndex = oldSlots.indexOf(slot)
+      const newIndex = childSlotIds.indexOf(slot)
+      if (newIndex <= lastNew || children[newIndex] !== container.children![oldIndex] ||
+          (oldIndex === lastOld + 1 && newIndex !== lastNew + 1)) {
+        throw new ContextConflictError('Decompress the group before changing its frozen members')
+      }
+      lastOld = oldIndex
+      lastNew = newIndex
+    }
+  }
   container.children = children
   if (children.length > 0) {
     container.childSlotIds = childSlotIds
@@ -296,26 +315,14 @@ function resolveReplacedSlotIds(
 
 function collectActiveNodeIds(graph: ContextWorkspaceGraph): Set<string> {
   const active = new Set<string>()
-  const rootIds: string[] = []
-  const compiled = compileActiveView(graph, graph.activeCursor)
-  for (const entry of compiled.entries) {
-    if (entry.kind === 'fold') {
-      rootIds.push(entry.summaryNodeId)
-      for (const ps of entry.state.pinnedSources) {
-        rootIds.push(ps.nodeId)
-      }
-    } else {
-      rootIds.push(entry.nodeId)
-    }
-  }
-  const queue = [...rootIds]
+  const queue = compileActiveView(graph, graph.activeCursor).entries.map((entry) => entry.nodeId)
   while (queue.length > 0) {
     const nid = queue.shift()!
     if (active.has(nid)) continue
     active.add(nid)
     const node = graph.nodes[nid]
     if (node?.kind === 'container' && Array.isArray(node.children)) {
-      for (const cid of node.children) {
+      for (const cid of effectiveChildren(node)) {
         if (!active.has(cid)) queue.push(cid)
       }
     }
@@ -471,73 +478,7 @@ function countPlacementRefs(graph: ContextWorkspaceGraph, nodeId: string): numbe
       if (nid === nodeId) count += 1
     }
   }
-  for (const f of Object.values(graph.folds ?? {})) {
-    if (f.summaryNodeId === nodeId) count += 1
-  }
   return count
-}
-
-function inheritBranchViewVersion(
-  nextGraph: ContextWorkspaceGraph,
-  parentId: string | null,
-  newTipId: string,
-  now: number,
-): string | null {
-  const sourceVv = nextGraph.activeCursor.kind === 'placement'
-    && nextGraph.activeCursor.placementId === parentId
-    ? resolveEffectiveViewVersionId(nextGraph, nextGraph.activeCursor) : null
-  return inheritViewVersionForFork(nextGraph, newTipId, sourceVv, parentId, now)
-}
-
-function inheritViewVersionForFork(
-  nextGraph: ContextWorkspaceGraph,
-  newTipId: string,
-  sourceViewVersionId: string | null,
-  fallbackParentId: string | null,
-  now: number,
-): string | null {
-  const candidateVv = sourceViewVersionId
-    ?? (fallbackParentId ? nextGraph.branchHeads?.[fallbackParentId]?.viewVersionId ?? null : null)
-  const writeHead = (viewVersionId: string | null): string | null => {
-    // Empty forks need no head; overwrite an existing head only to clear a now-invalid view.
-    if (viewVersionId === null && !nextGraph.branchHeads?.[newTipId]) return null
-    nextGraph.branchHeads = {
-      ...(nextGraph.branchHeads ?? {}),
-      [newTipId]: { tipPlacementId: newTipId, viewVersionId, updatedAt: now },
-    }
-    return viewVersionId
-  }
-  if (!candidateVv) return writeHead(null)
-  if (canInheritViewVersion(nextGraph, newTipId, candidateVv)) return writeHead(candidateVv)
-  const chainIds = new Set(resolvePlacementChain(nextGraph, newTipId).map((p) => p.id))
-  const safeFoldIds = new Set([...resolveActiveFoldIds(nextGraph, candidateVv)].filter((fid) => {
-    const fold = nextGraph.folds?.[fid]
-    return fold && isFoldCoveredByChain(nextGraph, fold, chainIds)
-  }))
-  if (safeFoldIds.size === 0) return writeHead(null)
-  const visited = new Set<string>()
-  let cur: string | null = candidateVv
-  while (cur !== null && !visited.has(cur)) {
-    visited.add(cur)
-    const vc: ViewCommit | undefined = nextGraph.viewCommits?.[cur]
-    if (!vc) break
-    const active = resolveActiveFoldIds(nextGraph, cur)
-    if (active.size === safeFoldIds.size && [...active].every((fid) => safeFoldIds.has(fid))) {
-      return writeHead(cur)
-    }
-    cur = vc.parentId
-  }
-  // Replay only retained folds from an empty root; each commit remains a schema-valid single operation.
-  let parentId: string | null = null
-  for (const foldId of safeFoldIds) {
-    const id = makeId('vc')
-    nextGraph.viewCommits = {
-      ...(nextGraph.viewCommits ?? {}),
-      [id]: { id, parentId, commitTipPlacementId: newTipId, kind: 'fold', foldId, createdAt: now },
-    }
-    parentId = id
-  }
-  return writeHead(parentId)
 }
 
 /**
@@ -551,7 +492,6 @@ function ensureIsolatedPlacementOnActiveChain(
   placementId: string,
   now: number,
 ): { placementId: string; placementRemap: Map<string, string> } {
-  const prevActiveVv = resolveEffectiveViewVersionId(nextGraph, nextGraph.activeCursor)
   const placementRemap = new Map<string, string>()
   const activeChain = getActiveChain(nextGraph)
   const idx = activeChain.findIndex((p) => p.id === placementId)
@@ -574,15 +514,13 @@ function ensureIsolatedPlacementOnActiveChain(
       slotId: allocateSlotId(nextGraph),
       ...(orig.omitted ? { omitted: true } : {}),
       ...(orig.label !== undefined ? { label: orig.label } : {}),
-      ...(orig.foldedPlacementIds !== undefined ? { foldedPlacementIds: [...orig.foldedPlacementIds] } : {}),
       createdAt: now,
     }
     placementRemap.set(orig.id, clonedId)
     prev = clonedId
   }
   if (prev !== null) {
-    const vv = inheritViewVersionForFork(nextGraph, prev, prevActiveVv, suffix[0]!.parentId, now)
-    nextGraph.activeCursor = { kind: 'placement', placementId: prev, viewVersionId: vv }
+    nextGraph.activeCursor = { kind: 'placement', placementId: prev }
   }
   return { placementId: placementRemap.get(placementId) ?? placementId, placementRemap }
 }
@@ -757,6 +695,7 @@ function cowAlongOwnerPath(
     const nid = path[i]!
     const node = nextGraph.nodes[nid]
     if (!node) throw new Error(`Node "${nid}" in CoW path not found`)
+    if (i === path.length - 1) assertWritableNode(nextGraph, nid)
     if (i > 0) {
       const parent = nextGraph.nodes[path[i - 1]!]!
       const exactIdx = stepIndices?.[i - 1]
@@ -983,7 +922,6 @@ function rewriteActiveChain(
           slotId: allocateSlotId(nextGraph),
           ...(orig.omitted ? { omitted: true } : {}),
           ...(orig.label !== undefined ? { label: orig.label } : {}),
-          ...(orig.foldedPlacementIds !== undefined ? { foldedPlacementIds: [...orig.foldedPlacementIds] } : {}),
           createdAt: now,
         }
         placementRemap.set(orig.id, clonedId)
@@ -1091,7 +1029,7 @@ function directChildrenOf(graph: ContextWorkspaceGraph, parentId: string | null)
 
 /**
  * Check if any placement in `rangeIds` has child placements outside the active continuation.
- * When true, structural edits (group/fold/remove/reorder) must linearize onto a fresh branch
+ * When true, structural edits (group/remove/reorder) must linearize onto a fresh branch
  * rooted at `rangeIds[0].parentId` so existing sibling/child branches are preserved untouched.
  */
 function rangeHasExternalBranches(
@@ -1126,12 +1064,92 @@ function clonePlacementChain(
       slotId: allocateSlotId(graph),
       ...(orig.omitted ? { omitted: true } : {}),
       ...(orig.label !== undefined ? { label: orig.label } : {}),
-      ...(orig.foldedPlacementIds !== undefined ? { foldedPlacementIds: [...orig.foldedPlacementIds] } : {}),
       createdAt: now,
     }
     parentId = newId
   }
   return parentId
+}
+
+/** Apply the four placement transitions shared by top-level edits and nested edits. */
+function editPlacementDraft(
+  graph: ContextWorkspaceGraph,
+  target: Placement,
+  mode: EditCommitMode,
+  branchLabel: string | undefined,
+  now: number,
+  edit: (placement: Placement) => void,
+): string {
+  if (mode === 'save') {
+    const { placementId } = ensureIsolatedPlacementOnActiveChain(graph, target.id, now)
+    edit(graph.placements[placementId]!)
+    return placementId
+  }
+
+  const activeChain = getActiveChain(graph)
+  const targetIdx = activeChain.findIndex((p) => p.id === target.id)
+  const tailAfter = targetIdx >= 0 ? activeChain.slice(targetIdx + 1) : []
+  const fork = mode !== 'replaceSubtree' || rangeHasExternalBranches(
+    graph,
+    [target.id, ...tailAfter.map((p) => p.id)],
+    undefined,
+  )
+  const placement: Placement = fork
+    ? {
+        id: makeId('p'),
+        nodeId: target.nodeId,
+        parentId: target.parentId,
+        slotId: allocateSlotId(graph),
+        ...(branchLabel !== undefined ? { label: branchLabel } : {}),
+        createdAt: now,
+      }
+    : target
+  graph.placements[placement.id] = placement
+  edit(placement)
+  const tipId = mode === 'cloneBranch'
+    ? clonePlacementChain(graph, tailAfter, placement.id, now) ?? placement.id
+    : placement.id
+  if (!fork) {
+    for (const tail of tailAfter) delete graph.placements[tail.id]
+  }
+  graph.activeCursor = { kind: 'placement', placementId: tipId }
+  return placement.id
+}
+
+function editNestedPlacementDraft(
+  graph: ContextWorkspaceGraph,
+  bodies: Map<string, LoadedNodeContent>,
+  ownerPlacementId: string,
+  path: readonly ChildStepRef[],
+  mode: EditCommitMode,
+  branchLabel: string | undefined,
+  now: number,
+  edit: (nodeId: string) => string,
+  isolateTarget: boolean,
+  validateTarget?: (nodeId: string) => void,
+): { placementId: string; nodeId: string; decompressNodeIds: string[] } {
+  const owner = graph.placements[ownerPlacementId]
+  if (!owner || owner.omitted || !getActiveChain(graph).some((p) => p.id === owner.id)) {
+    throw new ContextConflictError(`Owner placement "${ownerPlacementId}" is not on the active chain`)
+  }
+  const plan = planNestedEdit(graph, owner.nodeId, path, mode, (message) => new ContextConflictError(message))
+  const targetNodeId = plan.nodeIds[plan.nodeIds.length - 1]!
+  validateTarget?.(targetNodeId)
+  let nodeId = targetNodeId
+  const placementId = editPlacementDraft(graph, owner, mode, branchLabel, now, (placement) => {
+    nodeId = applyNestedEditPath(graph, plan, isolateTarget, {
+      isolatePath: (ids, indices) => cowAlongOwnerPath(graph, bodies, placement.id, ids, now, indices),
+      editTarget: edit,
+      childSlots: (parent) => ensureContainerChildSlotIds(graph, parent),
+      setChildren: setContainerChildrenWithSlots,
+      restoreFrozenChildren: (children, indices) => restoreFrozenChildren(graph, bodies, children, indices, now),
+      updateParent: (parent) => {
+        parent.updatedAt = now
+        if (parent.autoGroup) recomputeAutoGroupStats(graph, bodies, parent)
+      },
+    })
+  })
+  return { placementId, nodeId, decompressNodeIds: plan.decompressNodeIds }
 }
 
 function createNodeDraft(
@@ -1294,10 +1312,165 @@ function cloneNodeDraft(
     },
     now,
   )
+  if (orig.compression) {
+    const slots = nextGraph.nodes[clonedId]!.childSlotIds!
+    const slotMap = new Map(orig.childSlotIds!.map((slot, i) => [slot, slots[i]!]))
+    nextGraph.nodes[clonedId]!.compression = {
+      summarySlotId: slotMap.get(orig.compression.summarySlotId)!,
+      frozenSlotIds: orig.compression.frozenSlotIds.map((slot) => slotMap.get(slot)!),
+    }
+  }
   if (orig.replayState !== undefined && orig.replayStateContentHash !== undefined) {
     nextGraph.nodes[clonedId]!.replayStateContentHash = orig.replayStateContentHash
   }
   return clonedId
+}
+
+function frozenNodeIds(graph: ContextWorkspaceGraph): Set<string> {
+  const frozen = new Set<string>()
+  const visit = (id: string): void => {
+    if (frozen.has(id)) return
+    frozen.add(id)
+    graph.nodes[id]?.children?.forEach(visit)
+  }
+  for (const node of Object.values(graph.nodes)) {
+    if (!node.compression) continue
+    for (const slot of node.compression.frozenSlotIds) {
+      const id = node.children?.[node.childSlotIds?.indexOf(slot) ?? -1]
+      if (id !== undefined) visit(id)
+    }
+  }
+  return frozen
+}
+
+function assertWritableNode(graph: ContextWorkspaceGraph, id: string): void {
+  if (frozenNodeIds(graph).has(id)) {
+    throw new ContextConflictError(`Node "${id}" is frozen; decompress its group first`)
+  }
+}
+
+function snapshotCompressionMember(
+  graph: ContextWorkspaceGraph,
+  bodies: Map<string, LoadedNodeContent>,
+  id: string,
+  now: number,
+): string {
+  const source = graph.nodes[id]!
+  if (source.bodyFile && !bodies.get(id)) {
+    throw new ContextConflictError(`Cannot freeze "${source.title}" (${id}): body is unavailable`)
+  }
+  const copy = graph.nodes[cloneNodeDraft(graph, bodies, id, now)]!
+  if (source.children) {
+    copy.children = source.children.map((child) => snapshotCompressionMember(graph, bodies, child, now))
+  }
+  if (source.fileRef?.mode === 'live') {
+    const baseRoot = graph.projectRoot ?? process.cwd()
+    try {
+      const { content } = readSafeWorkspaceFile(source.fileRef.path, { baseRoot, allowedRoots: [baseRoot] })
+      copy.fileRef = { ...source.fileRef, mode: 'snapshot' }
+      if (content.length > 0) {
+        copy.bodyFile = `${NODES_DIR}/${copy.id}.md`
+        delete copy.inlineText
+        bodies.set(copy.id, { text: content })
+      } else {
+        delete copy.bodyFile
+        copy.inlineText = ''
+        bodies.delete(copy.id)
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new ContextConflictError(`Cannot freeze "${source.title}" (${id}): ${detail}`)
+    }
+  }
+  return copy.id
+}
+
+function restoreFrozenChildren(
+  graph: ContextWorkspaceGraph,
+  bodies: Map<string, LoadedNodeContent>,
+  children: string[],
+  indices: number[],
+  now: number,
+): void {
+  const stillFrozen = frozenNodeIds(graph)
+  for (const i of indices) {
+    const id = children[i]!
+    if (stillFrozen.has(id)) children[i] = snapshotCompressionMember(graph, bodies, id, now)
+  }
+}
+
+function createCompressionGroup(
+  graph: ContextWorkspaceGraph,
+  bodies: Map<string, LoadedNodeContent>,
+  members: string[],
+  slots: string[],
+  frozen: boolean[],
+  title: string,
+  text: string,
+  now: number,
+): string {
+  if (!frozen.some(Boolean)) throw new ContextConflictError('No eligible members to compress')
+  const summary = createNodeDraft(graph, bodies, { kind: 'context', title, text }, now)
+  const summarySlotId = allocateSlotId(graph)
+  const children = members.map((id, i) => frozen[i] ? snapshotCompressionMember(graph, bodies, id, now) : id)
+  const id = createNodeDraft(graph, bodies, {
+    kind: 'container', title, children: [summary, ...children], childSlotIds: [summarySlotId, ...slots],
+  }, now)
+  graph.nodes[id]!.compression = { summarySlotId, frozenSlotIds: slots.filter((_, i) => frozen[i]) }
+  return id
+}
+
+function compressionNeedsBranch(
+  impact: ReturnType<typeof planCompressionInGraph>['branchImpact'],
+  strategy: string | undefined,
+): boolean {
+  if (impact.kind === 'none') return false
+  if (strategy === 'branchAndCompress' || strategy === 'branchAndDecompress') return true
+  if (impact.kind === 'end' && (strategy === 'forceCompress' || strategy === 'forceDecompress')) return false
+  throw new ContextConflictError(
+    `Compression operation affects ${impact.affectedBranchCount} external branch(es) at the ${impact.kind} of the selection; ` +
+    (impact.kind === 'middle' ? 'create a branch to continue' : 'confirm force or create a branch'),
+  )
+}
+
+function replaceCompressionPlacements(
+  graph: ContextWorkspaceGraph,
+  selected: readonly Placement[],
+  replacements: readonly Placement[],
+  fork: boolean,
+  now: number,
+): void {
+  const last = selected.at(-1)!
+  const activeChain = getActiveChain(graph)
+  const lastIndex = activeChain.findIndex((placement) => placement.id === last.id)
+  const tail = activeChain.slice(lastIndex + 1)
+  const parent = selected[0]!.parentId
+  let prev = parent
+  for (const placement of replacements) {
+    graph.placements[placement.id] = { ...placement, parentId: prev }
+    prev = placement.id
+  }
+  if (fork) {
+    const tip = clonePlacementChain(graph, tail, prev, now) ?? prev
+    if (tip) {
+      graph.activeCursor = { kind: 'placement', placementId: tip }
+    }
+    return
+  }
+  for (const child of directChildrenOf(graph, last.id)) child.parentId = prev
+  for (const placement of selected) {
+    delete graph.placements[placement.id]
+  }
+  const tip = tail.at(-1)?.id ?? prev
+  if (tip) {
+    graph.activeCursor = { kind: 'placement', placementId: tip }
+  } else {
+    graph.activeCursor = { kind: 'empty' }
+  }
+}
+
+function childSlotsAlongPath(graph: ContextWorkspaceGraph, path: string[], indices: number[]): string[] {
+  return indices.map((index, i) => graph.nodes[path[i]!]!.childSlotIds![index]!)
 }
 
 function applyNodeEditsInPlace(
@@ -1430,13 +1603,24 @@ function createNodesFromSerialized(
   nextBodies: Map<string, LoadedNodeContent>,
   blocks: readonly SerializedBlock[],
   now: number,
+  frozenParent = false,
+  frozenIndices = new Set<number>(),
 ): string[] {
   const ids: string[] = []
-  for (const blk of blocks) {
-    let children: string[] | undefined
-    if (blk.kind === 'container') {
-      children = createNodesFromSerialized(nextGraph, nextBodies, blk.children ?? [], now)
+  for (const [index, blk] of blocks.entries()) {
+    const frozen = frozenParent || frozenIndices.has(index)
+    if (frozen && blk.fileRef?.mode === 'live') {
+      throw new ContextConflictError(`Frozen serialized member "${blk.title}" must contain a file snapshot`)
     }
+    const indices = blk.compression?.frozenChildIndices
+    const childBlocks = blk.children ?? []
+    if (indices && (blk.kind !== 'container' || !indices.length || new Set(indices).size !== indices.length ||
+        indices.some((i) => !Number.isInteger(i) || i < 1 || i >= childBlocks.length))) {
+      throw new ContextConflictError('Invalid serialized compression slots')
+    }
+    const children = blk.kind === 'container'
+      ? createNodesFromSerialized(nextGraph, nextBodies, childBlocks, now, frozen, new Set(indices))
+      : undefined
     const id = createNodeDraft(
       nextGraph,
       nextBodies,
@@ -1459,6 +1643,13 @@ function createNodesFromSerialized(
       },
       now,
     )
+    if (indices) {
+      const slots = nextGraph.nodes[id]!.childSlotIds!
+      nextGraph.nodes[id]!.compression = {
+        summarySlotId: slots[0]!,
+        frozenSlotIds: slots.filter((_, i) => indices.includes(i)),
+      }
+    }
     ids.push(id)
   }
   return ids
@@ -1545,6 +1736,7 @@ function materializeDraftTreeNode(
   now: number,
   claimedInPlaceIds = new Set<string>(),
 ): string {
+  if (draft.nodeId) assertWritableNode(nextGraph, draft.nodeId)
   if (draft.kind === 'container') {
     const existingContainer = draft.nodeId ? nextGraph.nodes[draft.nodeId] : undefined
     const isSharedContainer = Boolean(
@@ -1554,7 +1746,43 @@ function materializeDraftTreeNode(
     const prevChildren = existingContainer ? [...(existingContainer.children ?? [])] : []
     const prevChildSlots =
       existingContainer ? [...ensureContainerChildSlotIds(nextGraph, existingContainer)] : []
-    const draftChildren = draft.children ?? []
+    const compression = existingContainer?.compression
+    const draftChildren = [...(draft.children ?? [])]
+    const frozenSlots = new Set(compression?.frozenSlotIds)
+    const frozenIndices = new Set<number>()
+    if (compression) {
+      const summaryId = prevChildren[prevChildSlots.indexOf(compression.summarySlotId)]
+      if (draftChildren[0]?.nodeId !== summaryId) {
+        throw new ContextConflictError('Decompress the group before removing or moving its summary')
+      }
+      const frozenIds = new Set(prevChildren.filter((_, i) => frozenSlots.has(prevChildSlots[i]!)))
+      if (draftChildren.some((child) => frozenSlots.has(child.slotId ?? '') || frozenIds.has(child.nodeId ?? ''))) {
+        throw new ContextConflictError('Frozen members cannot be edited through a group draft')
+      }
+      // Anchor each hidden run after the closest preceding visible occurrence kept by the draft.
+      const frozenAfter = new Map<number, GroupDraftNode[]>()
+      let anchor = 0
+      for (const [i, slot] of prevChildSlots.entries()) {
+        const nodeId = prevChildren[i]!
+        if (!frozenSlots.has(slot)) {
+          const index = draftChildren.findIndex((child, j) => j > anchor &&
+            (child.slotId !== undefined ? child.slotId === slot : child.nodeId === nodeId))
+          if (index >= 0) anchor = index
+          continue
+        }
+        const hidden = frozenAfter.get(anchor) ?? []
+        hidden.push({ nodeId, slotId: slot, kind: nextGraph.nodes[nodeId]!.kind, title: '' })
+        frozenAfter.set(anchor, hidden)
+      }
+      const visible = draftChildren.splice(0)
+      for (const [i, child] of visible.entries()) {
+        draftChildren.push(child)
+        for (const frozen of frozenAfter.get(i) ?? []) {
+          frozenIndices.add(draftChildren.length)
+          draftChildren.push(frozen)
+        }
+      }
+    }
     const hasExplicitChildSlots = draftChildren.some((ch) => ch.slotId !== undefined)
     const explicitChildSlots = hasExplicitChildSlots ? draftChildren.map((ch) => ch.slotId) : undefined
 
@@ -1575,8 +1803,9 @@ function materializeDraftTreeNode(
       )
     }
 
-    const childIds = draftChildren.map((ch) =>
-      materializeDraftTreeNode(nextGraph, nextBodies, ch, childForceNew, now, claimedInPlaceIds),
+    const childIds = draftChildren.map((ch, i) => frozenIndices.has(i)
+      ? ch.nodeId!
+      : materializeDraftTreeNode(nextGraph, nextBodies, ch, childForceNew, now, claimedInPlaceIds),
     )
     if (!forceNewNodes && !isSharedContainer && existingContainer) {
       claimedInPlaceIds.add(existingContainer.id)
@@ -1603,7 +1832,14 @@ function materializeDraftTreeNode(
       const cloned = nextGraph.nodes[clonedId]!
       cloned.title = draft.title
       const nextSlots = childIds.map(() => allocateSlotId(nextGraph))
+      delete cloned.compression
       setContainerChildrenWithSlots(cloned, childIds, nextSlots)
+      if (compression) {
+        cloned.compression = {
+          summarySlotId: nextSlots[0]!,
+          frozenSlotIds: nextSlots.filter((_, i) => frozenIndices.has(i)),
+        }
+      }
       delete cloned.autoGroup
       if (draft.pinned !== undefined) cloned.pinned = draft.pinned
       cloned.updatedAt = now
@@ -1847,13 +2083,14 @@ export class ContextWorkspaceStore {
     sqliteIndexChanged: boolean
   } {
     const activeNodeIds = collectActiveNodeIds(this.graph)
+    const frozen = frozenNodeIds(this.graph)
     const dbRecords = this.backend.getAllBodyFileRecords()
     const activeChangedIds: string[] = []
     const nonActiveChangedIds: string[] = []
     let sqliteIndexChanged = false
 
     for (const [id, node] of Object.entries(this.graph.nodes)) {
-      if (!node.bodyFile) continue
+      if (!node.bodyFile || frozen.has(id)) continue
       const isActive = activeNodeIds.has(id)
       const knownHash = this.bodyContentHashes.get(id)
       const dbRec = dbRecords.get(id)
@@ -2010,10 +2247,6 @@ export class ContextWorkspaceStore {
     return this.backend.getNodeMeta(nodeId)
   }
 
-  getBranchHead(tipPlacementId: string): BranchHeadState | undefined {
-    return this.backend.getBranchHead(tipPlacementId)
-  }
-
   getCompiledActiveView(cursor?: ContextCursor): CompiledActiveView {
     return this.backend.getCompiledActiveView(cursor)
   }
@@ -2023,10 +2256,6 @@ export class ContextWorkspaceStore {
     options?: { respectPinned?: boolean },
   ): RemoveRangePlan {
     return this.backend.planRemoveRange(placementIds, options)
-  }
-
-  peekFold(foldId: string, options?: { offset?: number; limit?: number }): FoldPeekResult {
-    return this.backend.peekFold(foldId, options)
   }
 
   getCursorEpoch(): number {
@@ -2046,6 +2275,9 @@ export class ContextWorkspaceStore {
     if (!node.bodyFile) {
       const cached = this.bodies.get(nodeId)
       return cached ? structuredClone(cached) : undefined
+    }
+    if (frozenNodeIds(this.graph).has(nodeId)) {
+      return this.backend.readNodeBody(nodeId, { syncExternal: false })
     }
     if (this.readSnapshotDepth > 0) {
       const cached = this.bodies.get(nodeId)
@@ -2093,15 +2325,21 @@ export class ContextWorkspaceStore {
     if (!node) throw new Error(`Node "${nodeId}" not found`)
     const nextVisited = new Set(visited)
     nextVisited.add(nodeId)
-    const body =
-      this.bodies.get(nodeId)
-      ?? (node.bodyFile ? this.backend.readNodeBody(nodeId, { syncExternal: false }) : undefined)
+    const body = node.bodyFile && frozenNodeIds(this.graph).has(nodeId)
+      ? this.backend.readNodeBody(nodeId, { syncExternal: false })
+      : this.bodies.get(nodeId)
+        ?? (node.bodyFile ? this.backend.readNodeBody(nodeId, { syncExternal: false }) : undefined)
     if (node.kind === 'container') {
       return {
         kind: 'container',
         title: node.title,
         ...(node.pinned ? { pinned: true } : {}),
         children: (node.children ?? []).map((cid) => this.serializeNode(cid, nextVisited)),
+        ...(node.compression ? {
+          compression: {
+            frozenChildIndices: node.compression.frozenSlotIds.map((slot) => node.childSlotIds!.indexOf(slot)),
+          },
+        } : {}),
       }
     }
     return {
@@ -2259,6 +2497,7 @@ export class ContextWorkspaceStore {
 
     if (
       isPureCursorSwitch
+      && !options?.inspectCandidate
       && discardedSnapshots.length === 0
       && typeof this.backend.commitCursorOnly === 'function'
     ) {
@@ -2300,6 +2539,26 @@ export class ContextWorkspaceStore {
       (id) => nextBodies.get(id),
       untouchedBodyNodeIds.size > 0 ? { skipBodyValidationNodeIds: untouchedBodyNodeIds } : undefined,
     )
+
+    if (options?.inspectCandidate) {
+      const readBefore = (id: string): LoadedNodeContent | undefined =>
+        prevSnapshot.bodies.get(id) ?? (prevSnapshot.graph.nodes[id]?.bodyFile
+          ? this.backend.readNodeBody(id, { syncExternal: false })
+          : undefined)
+      options.inspectCandidate({
+        opMetas: structuredClone(opMetas),
+        materializeBefore: (projectionOptions) => structuredClone(materializeGraph(prevSnapshot.graph, {
+          ...projectionOptions,
+          workspaceRoot: this.dir,
+          readNodeBody: readBefore,
+        })),
+        materializeAfter: (projectionOptions) => structuredClone(materializeGraph(nextGraph, {
+          ...projectionOptions,
+          workspaceRoot: this.dir,
+          readNodeBody: (id) => untouchedBodyNodeIds.has(id) ? readBefore(id) : nextBodies.get(id),
+        })),
+      })
+    }
 
     const preserveRelPaths = this.collectPreservedBodyFiles(nextUndoStack, [])
 
@@ -2349,11 +2608,13 @@ export class ContextWorkspaceStore {
 
     switch (op.type) {
       case 'node.create': {
+        for (const child of op.children ?? []) assertWritableNode(nextGraph, child)
         createdId = createNodeDraft(nextGraph, nextBodies, op, now)
         break
       }
 
       case 'node.edit': {
+        assertWritableNode(nextGraph, op.nodeId)
         let targetNodeId = op.nodeId
         if (!nextGraph.nodes[targetNodeId]) throw new Error(`Node "${targetNodeId}" not found`)
         const explicitOwnerId = op.ownerPlacementId ?? op.placementId
@@ -2447,123 +2708,32 @@ export class ContextWorkspaceStore {
       }
 
       case 'placement.editAction': {
-        const prevActiveVv = resolveEffectiveViewVersionId(nextGraph, nextGraph.activeCursor)
+        if (op.path?.length) {
+          const edited = editNestedPlacementDraft(
+            nextGraph, nextBodies, op.placementId, op.path, op.mode, op.branchLabel, now,
+            (nodeId) => {
+              applyNodeEditsInPlace(nextGraph, nextBodies, nodeId, op, now)
+              return nodeId
+            },
+            true,
+          )
+          createdId = edited.placementId
+          if (edited.decompressNodeIds.length > 0) meta = { decompressNodeIds: edited.decompressNodeIds }
+          break
+        }
         const target = nextGraph.placements[op.placementId]
         if (!target) throw new Error(`Placement "${op.placementId}" not found`)
-        const activeChain = getActiveChain(nextGraph)
-        const targetIdx = activeChain.findIndex((p) => p.id === target.id)
-        const tailAfter = targetIdx >= 0 ? activeChain.slice(targetIdx + 1) : []
-
-        if (op.mode === 'save') {
-          const { placementId: effectiveTargetId } = ensureIsolatedPlacementOnActiveChain(
-            nextGraph,
-            target.id,
-            now,
-          )
-          const effectiveTarget = nextGraph.placements[effectiveTargetId]!
-          let targetNodeId = effectiveTarget.nodeId
-          if (countPlacementRefs(nextGraph, targetNodeId) > 1) {
-            targetNodeId = cloneNodeDraft(nextGraph, nextBodies, targetNodeId, now)
-            effectiveTarget.nodeId = targetNodeId
+        createdId = editPlacementDraft(nextGraph, target, op.mode, op.branchLabel, now, (placement) => {
+          if (countPlacementRefs(nextGraph, placement.nodeId) > 1) {
+            placement.nodeId = cloneNodeDraft(nextGraph, nextBodies, placement.nodeId, now)
           }
-          applyNodeEditsInPlace(nextGraph, nextBodies, targetNodeId, op, now)
-          createdId = effectiveTarget.id
-          break
-        }
-
-        if (op.mode === 'branch') {
-          const newNodeId = cloneNodeDraft(nextGraph, nextBodies, target.nodeId, now)
-          applyNodeEditsInPlace(nextGraph, nextBodies, newNodeId, op, now)
-          const newPlacementId = makeId('p')
-          nextGraph.placements[newPlacementId] = {
-            id: newPlacementId,
-            nodeId: newNodeId,
-            parentId: target.parentId,
-            slotId: allocateSlotId(nextGraph),
-            ...(op.branchLabel !== undefined ? { label: op.branchLabel } : {}),
-            createdAt: now,
-          }
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: newPlacementId,
-            viewVersionId: inheritViewVersionForFork(nextGraph, newPlacementId, prevActiveVv, target.parentId, now),
-          }
-          createdId = newPlacementId
-          break
-        }
-
-        if (op.mode === 'cloneBranch') {
-          const newNodeId = cloneNodeDraft(nextGraph, nextBodies, target.nodeId, now)
-          applyNodeEditsInPlace(nextGraph, nextBodies, newNodeId, op, now)
-          const newPlacementId = makeId('p')
-          nextGraph.placements[newPlacementId] = {
-            id: newPlacementId,
-            nodeId: newNodeId,
-            parentId: target.parentId,
-            slotId: allocateSlotId(nextGraph),
-            ...(op.branchLabel !== undefined ? { label: op.branchLabel } : {}),
-            createdAt: now,
-          }
-          const tipId = clonePlacementChain(nextGraph, tailAfter, newPlacementId, now) ?? newPlacementId
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: tipId,
-            viewVersionId: inheritViewVersionForFork(nextGraph, tipId, prevActiveVv, target.parentId, now),
-          }
-          createdId = newPlacementId
-          break
-        }
-
-        // op.mode === 'replaceSubtree'
-        // Update current placement's node (CoW if shared) and drop current branch's downstream placements
-        // without touching sibling branches rooted off this branch.
-        const hasExternalTailBranch = rangeHasExternalBranches(
-          nextGraph,
-          [target.id, ...tailAfter.map((p) => p.id)],
-          undefined,
-        )
-        if (hasExternalTailBranch) {
-          // Preserve external branches by replacing via a fresh placement at target.parentId
-          const newNodeId = cloneNodeDraft(nextGraph, nextBodies, target.nodeId, now)
-          applyNodeEditsInPlace(nextGraph, nextBodies, newNodeId, op, now)
-          const newPlacementId = makeId('p')
-          nextGraph.placements[newPlacementId] = {
-            id: newPlacementId,
-            nodeId: newNodeId,
-            parentId: target.parentId,
-            slotId: allocateSlotId(nextGraph),
-            ...(op.branchLabel !== undefined ? { label: op.branchLabel } : {}),
-            createdAt: now,
-          }
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: newPlacementId,
-            viewVersionId: inheritViewVersionForFork(nextGraph, newPlacementId, prevActiveVv, target.parentId, now),
-          }
-          createdId = newPlacementId
-        } else {
-          let targetNodeId = target.nodeId
-          if (countPlacementRefs(nextGraph, targetNodeId) > 1) {
-            targetNodeId = cloneNodeDraft(nextGraph, nextBodies, targetNodeId, now)
-            target.nodeId = targetNodeId
-          }
-          applyNodeEditsInPlace(nextGraph, nextBodies, targetNodeId, op, now)
-          const inheritedVv = inheritViewVersionForFork(nextGraph, target.id, prevActiveVv, target.parentId, now)
-          for (const tailP of tailAfter) {
-            delete nextGraph.placements[tailP.id]
-          }
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: target.id,
-            viewVersionId: inheritedVv,
-          }
-          createdId = target.id
-        }
+          applyNodeEditsInPlace(nextGraph, nextBodies, placement.nodeId, op, now)
+        })
         break
       }
 
       case 'placement.insertAfter': {
-        const prevActiveVv = resolveEffectiveViewVersionId(nextGraph, nextGraph.activeCursor)
+        assertWritableNode(nextGraph, op.nodeId)
         if (!nextGraph.nodes[op.nodeId]) throw new Error(`Node "${op.nodeId}" not found`)
         if (op.afterPlacementId !== null && !nextGraph.placements[op.afterPlacementId]) {
           throw new Error(`Placement "${op.afterPlacementId}" not found`)
@@ -2584,24 +2754,14 @@ export class ContextWorkspaceStore {
         }
 
         if (!keepTail || tailAfter.length === 0) {
-          const inheritedVv = inheritViewVersionForFork(nextGraph, newId, prevActiveVv, op.afterPlacementId, now)
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: newId,
-            ...(inheritedVv ? { viewVersionId: inheritedVv } : {}),
-          }
+          nextGraph.activeCursor = { kind: 'placement', placementId: newId }
         } else {
           const nextOnChain = tailAfter[0]!
           const siblingsAtInsert = directChildrenOf(nextGraph, op.afterPlacementId).filter((p) => p.id !== newId)
           if (siblingsAtInsert.length > 1) {
             // Multiple branches hang off afterPlacementId -> linearize active tail onto newId without touching siblings
             const newTip = clonePlacementChain(nextGraph, tailAfter, newId, now) ?? newId
-            const inheritedVv = inheritViewVersionForFork(nextGraph, newTip, prevActiveVv, op.afterPlacementId, now)
-            nextGraph.activeCursor = {
-              kind: 'placement',
-              placementId: newTip,
-              ...(inheritedVv ? { viewVersionId: inheritedVv } : {}),
-            }
+            nextGraph.activeCursor = { kind: 'placement', placementId: newTip }
           } else {
             nextOnChain.parentId = newId
           }
@@ -2611,7 +2771,6 @@ export class ContextWorkspaceStore {
       }
 
       case 'placement.removeRange': {
-        const prevActiveVv = resolveEffectiveViewVersionId(nextGraph, nextGraph.activeCursor)
         const activeChain = getActiveChain(nextGraph)
         const plan = planRemoveRangeInGraph(nextGraph, op.placementIds, {
           ...(op.respectPinned !== undefined ? { respectPinned: op.respectPinned } : {}),
@@ -2640,18 +2799,11 @@ export class ContextWorkspaceStore {
         const keptInRange = placements.filter((p) => !removeSet.has(p.id))
 
         if (!plan.crossesBranchPoint || strategy === 'forceDelete') {
-          // Atomic in-place deletion: re-parent every surviving child (including external side branches)
-          // to its nearest surviving ancestor along the original route, update branchHeads, activeCursor,
-          // and fold anchors while preserving FoldRecord & sources snapshots for non-blocking staleness.
+          // Re-parent each surviving child to its nearest surviving ancestor.
           const origParentById = new Map<string, string | null>()
           for (const p of Object.values(nextGraph.placements)) {
             origParentById.set(p.id, p.parentId)
           }
-          const origActiveNextById = new Map<string, string>()
-          for (let i = 0; i < activeChain.length - 1; i += 1) {
-            origActiveNextById.set(activeChain[i]!.id, activeChain[i + 1]!.id)
-          }
-
           const nearestSurvivingAncestor = (pid: string | null): string | null => {
             let cur = pid
             const seen = new Set<string>()
@@ -2659,17 +2811,6 @@ export class ContextWorkspaceStore {
               if (seen.has(cur)) return null
               seen.add(cur)
               cur = origParentById.get(cur) ?? null
-            }
-            return cur !== null && nextGraph.placements[cur] !== undefined && !removeSet.has(cur) ? cur : null
-          }
-
-          const nearestSurvivingSuccessor = (pid: string | null): string | null => {
-            let cur = pid
-            const seen = new Set<string>()
-            while (cur !== null && removeSet.has(cur)) {
-              if (seen.has(cur)) return null
-              seen.add(cur)
-              cur = origActiveNextById.get(cur) ?? null
             }
             return cur !== null && nextGraph.placements[cur] !== undefined && !removeSet.has(cur) ? cur : null
           }
@@ -2685,25 +2826,8 @@ export class ContextWorkspaceStore {
             delete nextGraph.placements[pid]
           }
 
-          if (nextGraph.branchHeads) {
-            const origHeads = Object.entries(nextGraph.branchHeads)
-            for (const [tipId, headState] of origHeads) {
-              if (!removeSet.has(tipId)) continue
-              delete nextGraph.branchHeads[tipId]
-              const fallbackTip = nearestSurvivingAncestor(tipId)
-              if (fallbackTip !== null && !nextGraph.branchHeads[fallbackTip]) {
-                nextGraph.branchHeads[fallbackTip] = {
-                  tipPlacementId: fallbackTip,
-                  viewVersionId: headState.viewVersionId,
-                  updatedAt: now,
-                }
-              }
-            }
-          }
-
           if (nextGraph.activeCursor.kind === 'placement' && removeSet.has(nextGraph.activeCursor.placementId)) {
             const origCurId = nextGraph.activeCursor.placementId
-            const origViewVersionId = nextGraph.activeCursor.viewVersionId
             const lastIdxInActive = activeChain.findIndex((p) => p.id === last.id)
             const survivingTail =
               lastIdxInActive >= 0
@@ -2714,33 +2838,12 @@ export class ContextWorkspaceStore {
                 ? survivingTail[survivingTail.length - 1]!.id
                 : nearestSurvivingAncestor(origCurId)
             if (fallbackTip !== null) {
-              const resolvedVv =
-                origViewVersionId !== undefined
-                  ? origViewVersionId
-                  : nextGraph.branchHeads?.[fallbackTip]?.viewVersionId
-              nextGraph.activeCursor = {
-                kind: 'placement',
-                placementId: fallbackTip,
-                ...(resolvedVv !== undefined && resolvedVv !== null ? { viewVersionId: resolvedVv } : {}),
-              }
+              nextGraph.activeCursor = { kind: 'placement', placementId: fallbackTip }
             } else {
               nextGraph.activeCursor = { kind: 'empty' }
             }
           }
 
-          if (nextGraph.folds) {
-            for (const fold of Object.values(nextGraph.folds)) {
-              if (fold.anchorBeforePlacementId !== null && removeSet.has(fold.anchorBeforePlacementId)) {
-                fold.anchorBeforePlacementId = nearestSurvivingAncestor(fold.anchorBeforePlacementId)
-              }
-              if (fold.anchorAfterPlacementId !== null && removeSet.has(fold.anchorAfterPlacementId)) {
-                fold.anchorAfterPlacementId = nearestSurvivingSuccessor(fold.anchorAfterPlacementId)
-              }
-              if (removeSet.has(fold.commitTipPlacementId)) {
-                fold.commitTipPlacementId = nearestSurvivingAncestor(fold.commitTipPlacementId) ?? ''
-              }
-            }
-          }
         } else {
           // strategy === 'branchAndDelete':
           // Fork cleanly at first.parentId, clone keptInRange (pinned items), and recursively clone
@@ -2756,7 +2859,6 @@ export class ContextWorkspaceStore {
           for (const list of origChildrenByParent.values()) {
             list.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
           }
-          const origBranchHeads = structuredClone(nextGraph.branchHeads ?? {})
           const origCurId =
             nextGraph.activeCursor.kind === 'placement' ? nextGraph.activeCursor.placementId : undefined
 
@@ -2770,7 +2872,6 @@ export class ContextWorkspaceStore {
               slotId: allocateSlotId(nextGraph),
               ...(orig.omitted ? { omitted: true } : {}),
               ...(orig.label !== undefined ? { label: orig.label } : {}),
-              ...(orig.foldedPlacementIds !== undefined ? { foldedPlacementIds: [...orig.foldedPlacementIds] } : {}),
               createdAt: now,
             }
             clonedIdMap.set(orig.id, newId)
@@ -2795,28 +2896,12 @@ export class ContextWorkspaceStore {
             }
           }
 
-          // Source coverage, rather than the original commit point, determines fork safety.
-          for (const [origId, newId] of clonedIdMap.entries()) {
-            const sourceVv = origId === origCurId ? prevActiveVv : origBranchHeads[origId]?.viewVersionId ?? prevActiveVv
-            inheritViewVersionForFork(nextGraph, newId, sourceVv, first.parentId, now)
-          }
-
           if (origCurId !== undefined && clonedIdMap.has(origCurId)) {
             const newTipId = clonedIdMap.get(origCurId)!
-            const vv = nextGraph.branchHeads?.[newTipId]?.viewVersionId
-            nextGraph.activeCursor = {
-              kind: 'placement',
-              placementId: newTipId,
-              ...(vv !== undefined && vv !== null ? { viewVersionId: vv } : {}),
-            }
+            nextGraph.activeCursor = { kind: 'placement', placementId: newTipId }
             createdId = newTipId
           } else if (attachParentId !== null) {
-            const vv = nextGraph.branchHeads?.[attachParentId]?.viewVersionId
-            nextGraph.activeCursor = {
-              kind: 'placement',
-              placementId: attachParentId,
-              ...(vv !== undefined && vv !== null ? { viewVersionId: vv } : {}),
-            }
+            nextGraph.activeCursor = { kind: 'placement', placementId: attachParentId }
             createdId = attachParentId
           } else {
             nextGraph.activeCursor = { kind: 'empty' }
@@ -2966,6 +3051,7 @@ export class ContextWorkspaceStore {
               )
             }
           }
+          assertWritableNode(nextGraph, containerId)
           const newNodeIds = createNodesFromSerialized(nextGraph, nextBodies, op.blocks, now)
           const targetContainer = nextGraph.nodes[containerId]!
           const existing = [...(targetContainer.children ?? [])]
@@ -3018,6 +3104,153 @@ export class ContextWorkspaceStore {
           }
         }
         createdId = insertedIds[0]
+        break
+      }
+
+      case 'group.compress': {
+        const title = op.summaryTitle.trim() || 'Compressed context'
+        if ('ownerPlacementId' in op) {
+          const { containerNodePath, stepIndices } = resolveContainerPath(
+            nextGraph, op.ownerPlacementId, op.containerPath, 'group.compress',
+          )
+          const parent = nextGraph.nodes[containerNodePath.at(-1)!]!
+          const start = op.childSteps[0]?.index
+          if (nextGraph.placements[op.ownerPlacementId]!.omitted) {
+            throw new ContextConflictError('Cannot compress omitted placements; restore them first')
+          }
+          if (start === undefined || op.childSteps.some((step, i) =>
+            step.index !== start + i || parent.children?.[step.index] !== step.expectedNodeId)) {
+            throw new ContextConflictError('group.compress requires a contiguous current child selection')
+          }
+          assertWritableNode(nextGraph, parent.id)
+          const protectedSlots = new Set([parent.compression?.summarySlotId, ...parent.compression?.frozenSlotIds ?? []])
+          if (op.childSteps.some((step) => protectedSlots.has(parent.childSlotIds?.[step.index]))) {
+            throw new ContextConflictError('Cannot compress a frozen member or compression summary in place')
+          }
+          const frozen = op.childSteps.map((step) => !retainForCompression(nextGraph, step.expectedNodeId))
+          const impact = planCompressionInGraph(nextGraph, [op.ownerPlacementId]).branchImpact
+          const fork = compressionNeedsBranch(impact, op.crossBranchStrategy)
+          const owner = fork
+            ? ensureIsolatedPlacementOnActiveChain(nextGraph, op.ownerPlacementId, now).placementId
+            : op.ownerPlacementId
+          const path = cowAlongOwnerPath(nextGraph, nextBodies, owner, containerNodePath, now, stepIndices)
+          const cowParent = nextGraph.nodes[path.at(-1)!]!
+          const children = [...cowParent.children!]
+          const slots = [...ensureContainerChildSlotIds(nextGraph, cowParent)]
+          const group = createCompressionGroup(nextGraph, nextBodies,
+            children.slice(start, start + frozen.length), slots.slice(start, start + frozen.length),
+            frozen, title, op.summaryText, now)
+          const groupSlot = allocateSlotId(nextGraph)
+          children.splice(start, frozen.length, group)
+          slots.splice(start, frozen.length, groupSlot)
+          setContainerChildrenWithSlots(cowParent, children, slots)
+          cowParent.updatedAt = now
+          for (const id of path) recomputeAutoGroupStats(nextGraph, nextBodies, nextGraph.nodes[id]!)
+          createdId = group
+          meta = {
+            groupPlacementId: owner,
+            groupChildSlotPath: [...childSlotsAlongPath(nextGraph, path, stepIndices), groupSlot],
+            frozenCount: frozen.filter(Boolean).length,
+          }
+          break
+        }
+
+        const plan = planCompressionInGraph(nextGraph, op.placementIds)
+        const activeIds = new Set(getActiveChain(nextGraph).map((placement) => placement.id))
+        if (op.placementIds.some((id) => !activeIds.has(id))) {
+          throw new ContextConflictError('Compression selection must be on the active branch')
+        }
+        const fork = compressionNeedsBranch(plan.branchImpact, op.crossBranchStrategy)
+        const selected = op.placementIds.map((id) => nextGraph.placements[id]!)
+        if (selected.some((placement) => placement.omitted)) {
+          throw new ContextConflictError('Cannot compress omitted placements; restore them first')
+        }
+        const frozen = new Set(plan.frozenPlacementIds)
+        const group = createCompressionGroup(nextGraph, nextBodies,
+          selected.map((placement) => placement.nodeId),
+          selected.map((placement) => (!fork && placement.slotId) || allocateSlotId(nextGraph)),
+          selected.map((placement) => frozen.has(placement.id)), title, op.summaryText, now)
+        createdId = makeId('p')
+        replaceCompressionPlacements(nextGraph, selected, [{
+          id: createdId, nodeId: group, parentId: null, slotId: allocateSlotId(nextGraph), createdAt: now,
+        }], fork, now)
+        meta = { groupPlacementId: createdId, groupChildSlotPath: [], frozenCount: plan.frozenCount }
+        break
+      }
+
+      case 'group.decompress': {
+        const steps: ChildStepRef[] = []
+        const placement = nextGraph.placements[op.placementId]
+        if (!placement || placement.omitted) throw new ContextConflictError('Compression group placement is unavailable')
+        let target = nextGraph.nodes[placement.nodeId]!
+        for (const slot of op.childSlotPath ?? []) {
+          const index = target.childSlotIds?.indexOf(slot) ?? -1
+          const child = target.children?.[index]
+          if (!child) throw new ContextConflictError(`Compression group path has stale slot "${slot}"`)
+          steps.push({ index, expectedNodeId: child })
+          target = nextGraph.nodes[child]!
+        }
+        if (!target.compression) throw new ContextConflictError(`Node "${target.id}" is not a compression group`)
+        assertWritableNode(nextGraph, target.id)
+        const resolved = resolveContainerPath(nextGraph, placement.id, steps, 'group.decompress')
+        const impact = planCompressionInGraph(nextGraph, [placement.id]).branchImpact
+        const fork = compressionNeedsBranch(impact, op.crossBranchStrategy)
+        const originalSummaryIndex = target.childSlotIds!.indexOf(target.compression.summarySlotId)
+        const restoredCount = target.compression.frozenSlotIds.length
+        if (op.dissolve && steps.length === 0) {
+          const carry = !fork && countPlacementRefs(nextGraph, target.id) === 1
+          const replacements = target.children!.flatMap((id, i): Placement[] => i === originalSummaryIndex ? [] : [{
+            id: makeId('p'),
+            nodeId: target.compression!.frozenSlotIds.includes(target.childSlotIds![i]!) && !carry
+              ? snapshotCompressionMember(nextGraph, nextBodies, id, now) : id,
+            slotId: carry ? target.childSlotIds![i]! : allocateSlotId(nextGraph),
+            parentId: null,
+            createdAt: now,
+          }])
+          replaceCompressionPlacements(nextGraph, [placement], replacements, fork, now)
+          if (carry) {
+            delete target.compression
+            detachDissolvedContainerSlots(nextGraph, target.id)
+          }
+          createdId = replacements[0]?.id
+          meta = { restoredCount, dissolvedGroup: true }
+          break
+        }
+        const owner = fork
+          ? ensureIsolatedPlacementOnActiveChain(nextGraph, placement.id, now).placementId
+          : placement.id
+        const path = cowAlongOwnerPath(nextGraph, nextBodies, owner, resolved.containerNodePath, now, resolved.stepIndices)
+        const group = nextGraph.nodes[path.at(-1)!]!
+        const slots = [...group.childSlotIds!]
+        const children = [...group.children!]
+        const summaryIndex = slots.indexOf(group.compression!.summarySlotId)
+        const frozenSlots = new Set(group.compression!.frozenSlotIds)
+        children.splice(summaryIndex, 1)
+        slots.splice(summaryIndex, 1)
+        delete group.compression
+        const restoredIndices = slots.flatMap((slot, i) => frozenSlots.has(slot) ? [i] : [])
+        restoreFrozenChildren(nextGraph, nextBodies, children, restoredIndices, now)
+        setContainerChildrenWithSlots(group, children, slots)
+        group.updatedAt = now
+        if (op.dissolve) {
+          const parent = nextGraph.nodes[path.at(-2)!]!
+          const index = resolved.stepIndices.at(-1)!
+          const parentChildren = [...parent.children!]
+          const parentSlots = [...parent.childSlotIds!]
+          parentChildren.splice(index, 1, ...children)
+          parentSlots.splice(index, 1, ...slots)
+          setContainerChildrenWithSlots(parent, parentChildren, parentSlots)
+          parent.updatedAt = now
+          detachDissolvedContainerSlots(nextGraph, group.id)
+        }
+        for (const id of path) {
+          const node = nextGraph.nodes[id]
+          if (node) recomputeAutoGroupStats(nextGraph, nextBodies, node)
+        }
+        createdId = owner
+        meta = { groupPlacementId: owner, restoredCount, dissolvedGroup: Boolean(op.dissolve),
+          ...(!op.dissolve ? { groupChildSlotPath: childSlotsAlongPath(nextGraph, path, resolved.stepIndices) } : {}),
+        }
         break
       }
 
@@ -3268,6 +3501,7 @@ export class ContextWorkspaceStore {
 
         const targetStep = op.path[op.path.length - 1]!
         const targetNodeId = targetStep.expectedNodeId
+        assertWritableNode(nextGraph, targetNodeId)
         const targetIndex = targetStep.index
         const respectPinned = op.respectPinned ?? true
         if (respectPinned && hasPinnedRecursive(nextGraph, targetNodeId)) {
@@ -3360,6 +3594,7 @@ export class ContextWorkspaceStore {
               `group.removeChildren: child at index ${step.index} in container "${parentContainerId}" is "${actualNodeId}", expected "${step.expectedNodeId}"`,
             )
           }
+          assertWritableNode(nextGraph, actualNodeId)
           seenIndices.add(step.index)
           validatedSteps.push(step)
         }
@@ -3469,6 +3704,8 @@ export class ContextWorkspaceStore {
               `group.ungroup: child "${actualNodeId}" at index ${targetStep.index} is not a container`,
             )
           }
+          assertWritableNode(nextGraph, targetNode.id)
+          if (targetNode.compression) throw new ContextConflictError('Decompress the group before dissolving it')
           const grandChildren = [...(targetNode.children ?? [])]
 
           const willDissolveRoot =
@@ -3534,6 +3771,8 @@ export class ContextWorkspaceStore {
         if (!containerNode || containerNode.kind !== 'container') {
           throw new Error(`Placement "${op.placementId}" is not a container group`)
         }
+        assertWritableNode(nextGraph, containerNode.id)
+        if (containerNode.compression) throw new ContextConflictError('Decompress the group before dissolving it')
         const childNodeIds = containerNode.children ?? []
         const activeChain = getActiveChain(nextGraph)
         const groupIdx = activeChain.findIndex((p) => p.id === groupPlacement.id)
@@ -3586,6 +3825,15 @@ export class ContextWorkspaceStore {
 
       case 'group.setChildren': {
         const origContainerId = op.containerNodeId
+        assertWritableNode(nextGraph, origContainerId)
+        const frozen = frozenNodeIds(nextGraph)
+        const previousChildren = nextGraph.nodes[origContainerId]?.children ?? []
+        for (const child of new Set(op.children)) {
+          if (frozen.has(child) && op.children.filter((id) => id === child).length >
+              previousChildren.filter((id) => id === child).length) {
+            throw new ContextConflictError(`Node "${child}" is frozen; decompress its group first`)
+          }
+        }
         let containerId = origContainerId
         const existing = nextGraph.nodes[containerId]
         if (!existing || existing.kind !== 'container') {
@@ -3688,84 +3936,27 @@ export class ContextWorkspaceStore {
       }
 
       case 'group.commitDraft': {
-        const prevActiveVv = resolveEffectiveViewVersionId(nextGraph, nextGraph.activeCursor)
         if ('ownerPlacementId' in op) {
-          if (op.mode !== 'save') {
-            throw new Error('group.commitDraft with ownerPlacementId only supports mode "save"')
-          }
-          if (!Array.isArray(op.path) || op.path.length === 0) {
-            throw new Error('group.commitDraft with ownerPlacementId requires non-empty path')
-          }
           if (op.draft.kind !== 'container') {
             throw new Error('group.commitDraft with ownerPlacementId requires a container draft')
           }
-          const parentPath = op.path.slice(0, -1)
-          const targetStep = op.path[op.path.length - 1]!
-          const { containerNodePath, stepIndices } = resolveContainerPath(
-            nextGraph,
-            op.ownerPlacementId,
-            parentPath,
-            'group.commitDraft',
+          const edited = editNestedPlacementDraft(
+            nextGraph, nextBodies, op.ownerPlacementId, op.path, op.mode, op.branchLabel, now,
+            (nodeId) => materializeDraftTreeNode(
+              nextGraph, nextBodies, { ...op.draft, nodeId }, op.mode === 'branch' || op.mode === 'cloneBranch', now,
+            ),
+            false,
+            (nodeId) => validateDraftSubtreeAgainstOriginal(nextGraph, nodeId, op.draft),
           )
-          const parentContainerId = containerNodePath[containerNodePath.length - 1]!
-          const parentChildren = nextGraph.nodes[parentContainerId]!.children ?? []
-          if (!Number.isInteger(targetStep.index) || targetStep.index < 0 || targetStep.index >= parentChildren.length) {
-            throw new ContextConflictError(
-              `group.commitDraft: invalid child index ${targetStep.index} in container "${parentContainerId}" (length ${parentChildren.length})`,
-            )
-          }
-          const actualNodeId = parentChildren[targetStep.index]!
-          if (actualNodeId !== targetStep.expectedNodeId) {
-            throw new ContextConflictError(
-              `group.commitDraft: child at index ${targetStep.index} in container "${parentContainerId}" is "${actualNodeId}", expected "${targetStep.expectedNodeId}"`,
-            )
-          }
-          const targetNode = nextGraph.nodes[actualNodeId]
-          if (!targetNode || targetNode.kind !== 'container') {
-            throw new ContextConflictError(
-              `group.commitDraft: child "${actualNodeId}" at index ${targetStep.index} is not a container`,
-            )
-          }
-          if (op.draft.nodeId !== undefined && op.draft.nodeId !== targetStep.expectedNodeId) {
-            throw new ContextConflictError(
-              `group.commitDraft: draft nodeId "${op.draft.nodeId}" does not match target "${targetStep.expectedNodeId}"`,
-            )
-          }
-          validateDraftSubtreeAgainstOriginal(nextGraph, targetStep.expectedNodeId, op.draft)
-
-          const { placementId: effectiveOwnerId } = ensureIsolatedPlacementOnActiveChain(
-            nextGraph,
-            op.ownerPlacementId,
-            now,
-          )
-          const cowParentPath = cowAlongOwnerPath(
-            nextGraph,
-            nextBodies,
-            effectiveOwnerId,
-            containerNodePath,
-            now,
-            stepIndices,
-          )
-          const cowParent = nextGraph.nodes[cowParentPath[cowParentPath.length - 1]!]!
-          const updatedNodeId = materializeDraftTreeNode(nextGraph, nextBodies, op.draft, false, now)
-          const nextChildren = [...(cowParent.children ?? [])]
-          nextChildren[targetStep.index] = updatedNodeId
-          cowParent.children = nextChildren
-          cowParent.updatedAt = now
-
-          for (const cid of cowParentPath) {
-            const cNode = nextGraph.nodes[cid]
-            if (cNode?.autoGroup) {
-              recomputeAutoGroupStats(nextGraph, nextBodies, cNode)
-            }
-          }
-          createdId = updatedNodeId
+          createdId = edited.nodeId
+          if (edited.decompressNodeIds.length > 0) meta = { decompressNodeIds: edited.decompressNodeIds }
           break
         }
 
         const target = nextGraph.placements[op.placementId]
         if (!target) throw new Error(`Placement "${op.placementId}" not found`)
         validateDraftSubtreeAgainstOriginal(nextGraph, target.nodeId, op.draft)
+        const draft = nextGraph.nodes[target.nodeId]?.compression ? { ...op.draft, nodeId: target.nodeId } : op.draft
         const activeChain = getActiveChain(nextGraph)
         const targetIdx = activeChain.findIndex((p) => p.id === target.id)
         const tailAfter = targetIdx >= 0 ? activeChain.slice(targetIdx + 1) : []
@@ -3777,14 +3968,14 @@ export class ContextWorkspaceStore {
             now,
           )
           const effectiveTarget = nextGraph.placements[effectiveTargetId]!
-          const updatedNodeId = materializeDraftTreeNode(nextGraph, nextBodies, op.draft, false, now)
+          const updatedNodeId = materializeDraftTreeNode(nextGraph, nextBodies, draft, false, now)
           effectiveTarget.nodeId = updatedNodeId
           createdId = effectiveTarget.id
           break
         }
 
         if (op.mode === 'branch') {
-          const newNodeId = materializeDraftTreeNode(nextGraph, nextBodies, op.draft, true, now)
+          const newNodeId = materializeDraftTreeNode(nextGraph, nextBodies, draft, true, now)
           const newPlacementId = makeId('p')
           nextGraph.placements[newPlacementId] = {
             id: newPlacementId,
@@ -3794,17 +3985,13 @@ export class ContextWorkspaceStore {
             ...(op.branchLabel !== undefined ? { label: op.branchLabel } : {}),
             createdAt: now,
           }
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: newPlacementId,
-            viewVersionId: inheritViewVersionForFork(nextGraph, newPlacementId, prevActiveVv, target.parentId, now),
-          }
+          nextGraph.activeCursor = { kind: 'placement', placementId: newPlacementId }
           createdId = newPlacementId
           break
         }
 
         if (op.mode === 'cloneBranch') {
-          const newNodeId = materializeDraftTreeNode(nextGraph, nextBodies, op.draft, true, now)
+          const newNodeId = materializeDraftTreeNode(nextGraph, nextBodies, draft, true, now)
           const newPlacementId = makeId('p')
           nextGraph.placements[newPlacementId] = {
             id: newPlacementId,
@@ -3815,11 +4002,7 @@ export class ContextWorkspaceStore {
             createdAt: now,
           }
           const tipId = clonePlacementChain(nextGraph, tailAfter, newPlacementId, now) ?? newPlacementId
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: tipId,
-            viewVersionId: inheritViewVersionForFork(nextGraph, tipId, prevActiveVv, target.parentId, now),
-          }
+          nextGraph.activeCursor = { kind: 'placement', placementId: tipId }
           createdId = newPlacementId
           break
         }
@@ -3831,7 +4014,7 @@ export class ContextWorkspaceStore {
           undefined,
         )
         if (hasExternalTailBranch) {
-          const newNodeId = materializeDraftTreeNode(nextGraph, nextBodies, op.draft, true, now)
+          const newNodeId = materializeDraftTreeNode(nextGraph, nextBodies, draft, true, now)
           const newPlacementId = makeId('p')
           nextGraph.placements[newPlacementId] = {
             id: newPlacementId,
@@ -3841,30 +4024,22 @@ export class ContextWorkspaceStore {
             ...(op.branchLabel !== undefined ? { label: op.branchLabel } : {}),
             createdAt: now,
           }
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: newPlacementId,
-            viewVersionId: inheritViewVersionForFork(nextGraph, newPlacementId, prevActiveVv, target.parentId, now),
-          }
+          nextGraph.activeCursor = { kind: 'placement', placementId: newPlacementId }
           createdId = newPlacementId
         } else {
-          const updatedNodeId = materializeDraftTreeNode(nextGraph, nextBodies, op.draft, false, now)
+          const updatedNodeId = materializeDraftTreeNode(nextGraph, nextBodies, draft, false, now)
           target.nodeId = updatedNodeId
-          const inheritedVv = inheritViewVersionForFork(nextGraph, target.id, prevActiveVv, target.parentId, now)
           for (const tailP of tailAfter) {
             delete nextGraph.placements[tailP.id]
           }
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: target.id,
-            viewVersionId: inheritedVv,
-          }
+          nextGraph.activeCursor = { kind: 'placement', placementId: target.id }
           createdId = target.id
         }
         break
       }
 
       case 'node.setPinned': {
+        assertWritableNode(nextGraph, op.nodeId)
         const node = nextGraph.nodes[op.nodeId]
         if (!node) throw new Error(`Node "${op.nodeId}" not found`)
         node.pinned = op.pinned
@@ -3873,14 +4048,14 @@ export class ContextWorkspaceStore {
       }
 
       case 'node.delete': {
+        assertWritableNode(nextGraph, op.nodeId)
         if (!nextGraph.nodes[op.nodeId]) throw new Error(`Node "${op.nodeId}" not found`)
         const referencedByPlacement = Object.values(nextGraph.placements).some((p) => p.nodeId === op.nodeId)
         const referencedBySlice = Object.values(nextGraph.slices).some((s) => s.nodeIds.includes(op.nodeId))
         const referencedByNode = Object.values(nextGraph.nodes).some(
           (n) => n.sources?.includes(op.nodeId) || n.children?.includes(op.nodeId),
         )
-        const referencedByFold = Object.values(nextGraph.folds ?? {}).some((f) => f.summaryNodeId === op.nodeId)
-        if (referencedByPlacement || referencedBySlice || referencedByNode || referencedByFold) {
+        if (referencedByPlacement || referencedBySlice || referencedByNode) {
           throw new Error(`Node "${op.nodeId}" is still referenced and cannot be deleted`)
         }
         delete nextGraph.nodes[op.nodeId]
@@ -3889,6 +4064,7 @@ export class ContextWorkspaceStore {
       }
 
       case 'placement.append': {
+        assertWritableNode(nextGraph, op.nodeId)
         if (!nextGraph.nodes[op.nodeId]) throw new Error(`Node "${op.nodeId}" not found`)
         const id = op.id ?? makeId('p')
         if (nextGraph.placements[id]) throw new Error(`Placement "${id}" already exists`)
@@ -3907,20 +4083,15 @@ export class ContextWorkspaceStore {
           createdAt: now,
         }
         nextGraph.placements[id] = placement
-        const inheritedVv = inheritBranchViewVersion(nextGraph, parentId, id, now)
         if (op.moveCursor ?? true) {
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: id,
-            ...(inheritedVv ? { viewVersionId: inheritedVv } : {}),
-          }
+          nextGraph.activeCursor = { kind: 'placement', placementId: id }
         }
         createdId = id
         break
       }
 
       case 'placement.branch': {
-        const prevActiveVv = resolveEffectiveViewVersionId(nextGraph, nextGraph.activeCursor)
+        assertWritableNode(nextGraph, op.nodeId)
         if (!nextGraph.nodes[op.nodeId]) throw new Error(`Node "${op.nodeId}" not found`)
         if (op.fromPlacementId !== null && !nextGraph.placements[op.fromPlacementId]) {
           throw new Error(`Branch source placement "${op.fromPlacementId}" not found`)
@@ -3935,13 +4106,8 @@ export class ContextWorkspaceStore {
           ...(op.label !== undefined ? { label: op.label } : {}),
           createdAt: now,
         }
-        const inheritedVv = inheritViewVersionForFork(nextGraph, id, prevActiveVv, op.fromPlacementId, now)
         if (op.moveCursor ?? true) {
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: id,
-            ...(inheritedVv ? { viewVersionId: inheritedVv } : {}),
-          }
+          nextGraph.activeCursor = { kind: 'placement', placementId: id }
         }
         createdId = id
         break
@@ -4070,6 +4236,8 @@ export class ContextWorkspaceStore {
           movedNodeId = srcChildren[source.childIndex]!
           movedSlotId = srcContainer.childSlotIds?.[source.childIndex]
         }
+
+        assertWritableNode(nextGraph, movedNodeId)
 
         // 2. Validate target & forbid moving a container into itself or any descendant
         let tgtIndexPath: number[] | undefined
@@ -4495,6 +4663,7 @@ export class ContextWorkspaceStore {
       }
 
       case 'tool.rewriteResult': {
+        assertWritableNode(nextGraph, op.nodeId)
         let targetNodeId = op.nodeId
         const initialNode = nextGraph.nodes[targetNodeId]
         if (!initialNode || (initialNode.kind !== 'tool-exchange' && initialNode.kind !== 'tool-pair')) {
@@ -4612,361 +4781,8 @@ export class ContextWorkspaceStore {
         break
       }
 
-      case 'range.fold': {
-        if (nextGraph.activeCursor.kind !== 'placement') {
-          throw new Error('range.fold requires an active placement cursor')
-        }
-        const tipPlacementId = nextGraph.activeCursor.placementId
-
-        const getDraftBodyHash = (nodeId: string): string | undefined => {
-          const node = nextGraph.nodes[nodeId]
-          if (!node || !node.bodyFile) return undefined
-          if (nextBodies.has(nodeId)) {
-            return hashContent(serializeNodeBodyContent(node.kind, nextBodies.get(nodeId)))
-          }
-          const committedHash = this.bodyContentHashes.get(nodeId)
-          if (committedHash !== undefined && this.graph.nodes[nodeId]?.bodyFile === node.bodyFile) {
-            return committedHash
-          }
-          const loaded = nextBodies.get(nodeId)
-          return hashContent(serializeNodeBodyContent(node.kind, loaded))
-        }
-
-        const activeView = compileActiveView(nextGraph, nextGraph.activeCursor, {
-          getBodyHash: getDraftBodyHash,
-        })
-
-        // Index active view entries by placementId and foldId
-        const entryIdxByPlacementId = new Map<string, number>()
-        const entryIdxByFoldId = new Map<string, number>()
-        for (let i = 0; i < activeView.entries.length; i += 1) {
-          const e = activeView.entries[i]!
-          if (e.kind === 'placement') entryIdxByPlacementId.set(e.placementId, i)
-          else if (e.kind === 'fold') entryIdxByFoldId.set(e.foldId, i)
-        }
-
-        const rawTargetIds: string[] =
-          op.targetIds && op.targetIds.length > 0
-            ? [...op.targetIds]
-            : [...(op.placementIds ?? []), ...(op.foldIds ?? [])]
-        if (rawTargetIds.length === 0) {
-          throw new Error('range.fold requires at least one placementId or foldId')
-        }
-
-        const matchedIndices: number[] = []
-        const seenIdx = new Set<number>()
-        const explicitOrderProvided = Boolean(op.targetIds?.length) || !(op.foldIds && op.foldIds.length > 0)
-        for (const rawTargetId of rawTargetIds) {
-          const tid = normalizeFoldTargetId(rawTargetId)
-          const idx = entryIdxByPlacementId.get(tid) ?? entryIdxByFoldId.get(tid)
-          if (idx === undefined) {
-            if (!nextGraph.placements[tid] && !nextGraph.folds?.[tid]) {
-              throw new Error(`Placement or fold "${tid}" not found`)
-            }
-            throw new Error(`Target "${tid}" is not directly visible in the current active view`)
-          }
-          if (seenIdx.has(idx)) {
-            throw new Error(`Duplicate target "${tid}" in range.fold`)
-          }
-          seenIdx.add(idx)
-          matchedIndices.push(idx)
-        }
-
-        if (explicitOrderProvided) {
-          for (let i = 1; i < matchedIndices.length; i += 1) {
-            if (matchedIndices[i]! !== matchedIndices[i - 1]! + 1) {
-              throw new Error('range.fold placementIds must form a contiguous ancestor->descendant chain')
-            }
-          }
-        } else {
-          matchedIndices.sort((a, b) => a - b)
-          for (let i = 1; i < matchedIndices.length; i += 1) {
-            if (matchedIndices[i]! !== matchedIndices[i - 1]! + 1) {
-              throw new Error('range.fold targets must form a contiguous range in the active view')
-            }
-          }
-        }
-
-        const summaryNodeId = op.summaryNodeId ?? makeId('n')
-        assertSafeId('node', summaryNodeId)
-        if (nextGraph.nodes[summaryNodeId]) {
-          throw new Error(`Summary node "${summaryNodeId}" already exists`)
-        }
-
-        const foldId = op.foldId ?? op.summaryPlacementId ?? makeId('f')
-        assertSafeId('fold', foldId)
-        if (nextGraph.folds?.[foldId] || nextGraph.placements[foldId]) {
-          throw new Error(`Fold or placement "${foldId}" already exists`)
-        }
-
-        // Gather ordered covered source snapshots and direct childFoldIds (single unified FoldRecord)
-        const selectedEntries: CompiledActiveEntry[] = matchedIndices.map((idx) => activeView.entries[idx]!)
-        const sources: FoldSourceSnapshot[] = []
-        const seenSourcePlacementIds = new Set<string>()
-        const childFoldIds: string[] = []
-        let pinnedCount = 0
-
-        for (const entry of selectedEntries) {
-          if (entry.kind === 'placement') {
-            const p = nextGraph.placements[entry.placementId]!
-            const node = nextGraph.nodes[p.nodeId]!
-            const pinnedAtFold = hasPinnedRecursive(nextGraph, node.id)
-            if (pinnedAtFold) pinnedCount += 1
-            seenSourcePlacementIds.add(p.id)
-            sources.push({
-              placementId: p.id,
-              ...(p.slotId !== undefined ? { slotId: p.slotId } : {}),
-              nodeId: node.id,
-              kind: node.kind,
-              title: node.title,
-              contentHash: computeNodeSnapshotHash(nextGraph, node.id, getDraftBodyHash),
-              pinnedAtFold,
-            })
-          } else if (entry.kind === 'fold') {
-            childFoldIds.push(entry.foldId)
-            const childSnapshots = collectFoldSnapshotEntries(nextGraph, entry.fold)
-            for (const { snapshot } of childSnapshots) {
-              if (seenSourcePlacementIds.has(snapshot.placementId)) continue
-              seenSourcePlacementIds.add(snapshot.placementId)
-              const livePlacement = nextGraph.placements[snapshot.placementId]
-              const liveNode = livePlacement ? nextGraph.nodes[livePlacement.nodeId] : undefined
-              if (livePlacement && liveNode) {
-                const pinnedNow = hasPinnedRecursive(nextGraph, liveNode.id)
-                if (pinnedNow) pinnedCount += 1
-                sources.push({
-                  placementId: livePlacement.id,
-                  ...(livePlacement.slotId !== undefined ? { slotId: livePlacement.slotId } : {}),
-                  nodeId: liveNode.id,
-                  kind: liveNode.kind,
-                  title: liveNode.title,
-                  contentHash: computeNodeSnapshotHash(nextGraph, liveNode.id, getDraftBodyHash),
-                  pinnedAtFold: pinnedNow,
-                })
-              } else {
-                // Preserve already-missing snapshot faithfully
-                sources.push({ ...snapshot })
-              }
-            }
-          }
-        }
-
-        // Determine stable physical anchors immediately before and after the covered range
-        const physicalChain = resolvePlacementChain(nextGraph, tipPlacementId)
-        let firstCoveredPhysIdx = Number.POSITIVE_INFINITY
-        let lastCoveredPhysIdx = -1
-        for (let i = 0; i < physicalChain.length; i += 1) {
-          if (seenSourcePlacementIds.has(physicalChain[i]!.id)) {
-            if (i < firstCoveredPhysIdx) firstCoveredPhysIdx = i
-            if (i > lastCoveredPhysIdx) lastCoveredPhysIdx = i
-          }
-        }
-        let anchorBeforePlacementId: string | null = null
-        let anchorAfterPlacementId: string | null = null
-        if (lastCoveredPhysIdx >= 0 && Number.isFinite(firstCoveredPhysIdx)) {
-          anchorBeforePlacementId = firstCoveredPhysIdx > 0 ? physicalChain[firstCoveredPhysIdx - 1]!.id : null
-          anchorAfterPlacementId =
-            lastCoveredPhysIdx + 1 < physicalChain.length ? physicalChain[lastCoveredPhysIdx + 1]!.id : null
-        } else {
-          const firstEntry = selectedEntries[0]
-          const lastEntry = selectedEntries[selectedEntries.length - 1]
-          if (firstEntry?.kind === 'fold') anchorBeforePlacementId = firstEntry.fold.anchorBeforePlacementId
-          if (lastEntry?.kind === 'fold') anchorAfterPlacementId = lastEntry.fold.anchorAfterPlacementId
-        }
-
-        const existingSourceNodeIds = [
-          ...new Set(sources.map((s) => s.nodeId).filter((nid) => Boolean(nextGraph.nodes[nid]))),
-        ]
-        createNodeDraft(
-          nextGraph,
-          nextBodies,
-          {
-            id: summaryNodeId,
-            kind: 'summary',
-            title: op.summaryTitle,
-            text: op.summaryText,
-            sources: existingSourceNodeIds,
-            externalFile: true,
-          },
-          now,
-        )
-
-        const foldSlotId = allocateSlotId(nextGraph)
-        const foldRecord: FoldRecord = {
-          id: foldId,
-          summaryNodeId,
-          slotId: foldSlotId,
-          commitTipPlacementId: tipPlacementId,
-          sources,
-          ...(childFoldIds.length > 0 ? { childFoldIds } : {}),
-          anchorBeforePlacementId,
-          anchorAfterPlacementId,
-          createdAt: now,
-          updatedAt: now,
-        }
-        nextGraph.folds = { ...(nextGraph.folds ?? {}), [foldId]: foldRecord }
-
-        const commitId = makeId('vc')
-        const viewCommit: ViewCommit = {
-          id: commitId,
-          parentId: activeView.effectiveViewVersionId,
-          commitTipPlacementId: tipPlacementId,
-          kind: 'fold',
-          foldId,
-          createdAt: now,
-        }
-        nextGraph.viewCommits = { ...(nextGraph.viewCommits ?? {}), [commitId]: viewCommit }
-        nextGraph.branchHeads = {
-          ...(nextGraph.branchHeads ?? {}),
-          [tipPlacementId]: {
-            tipPlacementId,
-            viewVersionId: commitId,
-            updatedAt: now,
-          },
-        }
-        nextGraph.activeCursor = {
-          kind: 'placement',
-          placementId: tipPlacementId,
-          viewVersionId: commitId,
-        }
-
-        createdId = foldId
-        meta = {
-          foldId,
-          summaryNodeId,
-          pinnedCount,
-          coveredCount: sources.length,
-        }
-        break
-      }
-
-      case 'range.unfold': {
-        const targetId = op.foldId ?? op.summaryPlacementId
-        if (!targetId) {
-          throw new Error('range.unfold requires foldId or summaryPlacementId')
-        }
-
-        // New Phase 4 branch-tail fold unfold
-        const fold = nextGraph.folds?.[targetId]
-        if (fold) {
-          if (nextGraph.activeCursor.kind !== 'placement') {
-            throw new Error('range.unfold requires an active placement cursor')
-          }
-          const tipPlacementId = nextGraph.activeCursor.placementId
-          const activeView = compileActiveView(nextGraph, nextGraph.activeCursor)
-          const activeFoldIdSet = resolveActiveFoldIds(nextGraph, activeView.effectiveViewVersionId)
-          if (!activeFoldIdSet.has(fold.id)) {
-            throw new Error(`Fold "${fold.id}" is not active on the current branch`)
-          }
-
-          const physicalChainSet = new Set(resolvePlacementChain(nextGraph, tipPlacementId).map((p) => p.id))
-          const allSnapshots = collectFoldSnapshotEntries(nextGraph, fold)
-          let restoredCount = 0
-          let missingSourceCount = 0
-          for (const { snapshot } of allSnapshots) {
-            const p = nextGraph.placements[snapshot.placementId]
-            if (p && !p.omitted && physicalChainSet.has(p.id)) {
-              restoredCount += 1
-            } else {
-              missingSourceCount += 1
-            }
-          }
-
-          const commitId = makeId('vc')
-          const viewCommit: ViewCommit = {
-            id: commitId,
-            parentId: activeView.effectiveViewVersionId,
-            commitTipPlacementId: tipPlacementId,
-            kind: 'unfold',
-            foldId: fold.id,
-            createdAt: now,
-          }
-          nextGraph.viewCommits = { ...(nextGraph.viewCommits ?? {}), [commitId]: viewCommit }
-          nextGraph.branchHeads = {
-            ...(nextGraph.branchHeads ?? {}),
-            [tipPlacementId]: {
-              tipPlacementId,
-              viewVersionId: commitId,
-              updatedAt: now,
-            },
-          }
-          nextGraph.activeCursor = {
-            kind: 'placement',
-            placementId: tipPlacementId,
-            viewVersionId: commitId,
-          }
-
-          createdId = commitId
-          meta = {
-            restoredCount,
-            missingSourceCount,
-            unfoldedFoldId: fold.id,
-          }
-          break
-        }
-
-        // Legacy summary placement unfold compatibility
-        const summaryPlacement = nextGraph.placements[targetId]
-        if (!summaryPlacement) throw new Error(`Fold or summary placement "${targetId}" not found`)
-        const folded = summaryPlacement.foldedPlacementIds
-        if (!folded || folded.length === 0) {
-          throw new Error(`Placement "${targetId}" is not a folded range`)
-        }
-        const origPlacements: Placement[] = []
-        for (const pid of folded) {
-          const orig = nextGraph.placements[pid]
-          if (!orig) {
-            throw new Error(`Original folded placement "${pid}" no longer exists`)
-          }
-          origPlacements.push(orig)
-        }
-        const origFirst = origPlacements[0]!
-        const lastFoldedId = origPlacements[origPlacements.length - 1]!.id
-
-        const isDirectInPlaceFold =
-          origFirst.parentId === summaryPlacement.parentId
-          && origPlacements.every((p, idx) => idx === 0 || p.parentId === origPlacements[idx - 1]!.id)
-
-        let restoredTailId: string
-        if (isDirectInPlaceFold) {
-          for (const orig of origPlacements) {
-            delete orig.omitted
-          }
-          restoredTailId = lastFoldedId
-        } else {
-          let prev: string | null = summaryPlacement.parentId
-          for (const orig of origPlacements) {
-            const clonedId = makeId('p')
-            nextGraph.placements[clonedId] = {
-              id: clonedId,
-              nodeId: orig.nodeId,
-              parentId: prev,
-              slotId: allocateSlotId(nextGraph),
-              ...(orig.label !== undefined ? { label: orig.label } : {}),
-              ...(orig.foldedPlacementIds !== undefined ? { foldedPlacementIds: [...orig.foldedPlacementIds] } : {}),
-              createdAt: now,
-            }
-            prev = clonedId
-          }
-          restoredTailId = prev!
-        }
-
-        for (const candidate of Object.values(nextGraph.placements)) {
-          if (candidate.parentId === summaryPlacement.id) {
-            candidate.parentId = restoredTailId
-          }
-        }
-        if (
-          nextGraph.activeCursor.kind === 'placement'
-          && nextGraph.activeCursor.placementId === summaryPlacement.id
-        ) {
-          nextGraph.activeCursor = { kind: 'placement', placementId: restoredTailId }
-        }
-        delete nextGraph.placements[summaryPlacement.id]
-        createdId = restoredTailId
-        break
-      }
-
       case 'slice.create': {
+        for (const id of op.nodeIds) assertWritableNode(nextGraph, id)
         const id = op.id ?? makeId('s')
         if (nextGraph.slices[id]) throw new Error(`Slice "${id}" already exists`)
         const itemSlotIds =
@@ -4987,6 +4803,7 @@ export class ContextWorkspaceStore {
       }
 
       case 'slice.setItems': {
+        for (const id of op.nodeIds) assertWritableNode(nextGraph, id)
         const slice = nextGraph.slices[op.sliceId]
         if (!slice) throw new Error(`Slice "${op.sliceId}" not found`)
         const prevNodeIds = [...slice.nodeIds]

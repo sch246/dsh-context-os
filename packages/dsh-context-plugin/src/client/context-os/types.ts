@@ -225,32 +225,6 @@ export interface SiblingOption {
   readonly tipPlacementId: string
 }
 
-export interface FoldCrossedBranchView {
-  readonly forkPlacementId: string
-  readonly forkNodeTitle: string
-  readonly activeSiblingId?: string
-  readonly siblings: readonly SiblingOption[]
-  readonly afterPinnedIndex?: number
-  readonly ownerChildFoldId?: string
-}
-
-export interface FoldBlockView {
-  readonly foldId: string
-  readonly summaryNodeId: string
-  readonly slotId: string
-  readonly commitTipPlacementId: string
-  readonly totalSourceCount: number
-  readonly aliveSourceCount: number
-  readonly missingSourceCount: number
-  readonly changedSourceCount: number
-  readonly stale: boolean
-  readonly crossedBranchCount: number
-  readonly crossedBranches: readonly FoldCrossedBranchView[]
-  readonly pinnedChildren: readonly ChainNodeView[]
-  readonly coveredPlacementIds?: readonly string[]
-  readonly childFoldIds?: readonly string[]
-}
-
 export type CrossBranchDeleteStrategy = 'requireConfirm' | 'forceDelete' | 'branchAndDelete'
 
 export interface RemoveRangePlan {
@@ -261,52 +235,6 @@ export interface RemoveRangePlan {
   readonly crossesBranchPoint: boolean
   readonly branchPointPlacementIds: readonly string[]
   readonly affectedExternalBranches: number
-  readonly affectedFoldIds: readonly string[]
-}
-
-export type FoldPeekItem =
-  | {
-      readonly status: 'alive'
-      readonly index: number
-      readonly placementId: string
-      readonly slotId?: string
-      readonly nodeId: string
-      readonly kind: ContextNodeKind
-      readonly title: string
-      readonly pinned: boolean
-      readonly changed: boolean
-      readonly textPreview: string
-      readonly fullText: string
-      readonly toolPair?: ToolPairBody
-      readonly toolExchange?: ToolExchangeBody
-    }
-  | {
-      readonly status: 'missing'
-      readonly index: number
-      readonly placementId: string
-      readonly slotId?: string
-      readonly nodeId: string
-      readonly kind: ContextNodeKind
-      readonly title: string
-      readonly pinnedAtFold: boolean
-    }
-
-export interface FoldPeekResult {
-  readonly foldId: string
-  readonly summaryNodeId: string
-  readonly summaryTitle: string
-  readonly slotId: string
-  readonly commitTipPlacementId: string
-  readonly stale: boolean
-  readonly totalSourceCount: number
-  readonly aliveSourceCount: number
-  readonly missingSourceCount: number
-  readonly changedSourceCount: number
-  readonly offset: number
-  readonly limit: number
-  readonly hasMore: boolean
-  readonly items: readonly FoldPeekItem[]
-  readonly crossedBranches: readonly FoldCrossedBranchView[]
 }
 
 export interface ChainNodeView {
@@ -325,9 +253,9 @@ export interface ChainNodeView {
   readonly bodyFilePath?: string
   readonly fileRef?: FileRefConfig
   readonly sources?: readonly string[]
-  readonly foldedPlacementIds?: readonly string[]
-  readonly foldId?: string
-  readonly fold?: FoldBlockView
+  readonly compression?: { readonly summarySlotId: string; readonly frozenSlotIds: readonly string[] }
+  readonly affectedBranchCount?: number
+  readonly frozenTokens?: number
   readonly model?: { readonly provider: string; readonly model: string }
   readonly updatedAt: number
   readonly estimatedTokens: number

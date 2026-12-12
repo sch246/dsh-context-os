@@ -1,11 +1,9 @@
-import { walkFoldPins } from './fold-content.ts'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import {
   compileActiveView,
-  hasPinnedRecursiveGraph,
-  type CompiledActiveEntry,
+  effectiveChildren,
   type CompiledActiveView,
 } from './active-view.ts'
 import { computeCompiledAssistantReplayHash } from './step-translator.ts'
@@ -253,8 +251,6 @@ export interface MaterializeOptions {
     runtimeContext?: string
   }
   readNodeBody: (nodeId: string) => LoadedNodeContent | undefined
-  /** Optional zero-disk-read body hash provider passed to compileActiveView for staleness checks. */
-  getBodyHash?: (nodeId: string) => string | undefined
   /** Optional pre-compiled active view (e.g. served directly from SQLite active_view_cache). */
   compiledView?: CompiledActiveView
   /** Workspace root fallback for relative file-ref resolution. */
@@ -476,7 +472,7 @@ function flattenNodeToLeaves(
 
   if (node.kind === 'container') {
     const results: FlattenedLeaf[] = []
-    for (const childId of node.children ?? []) {
+    for (const childId of effectiveChildren(node)) {
       const child = graph.nodes[childId]
       if (!child) throw new Error(`Missing container child "${childId}"`)
       results.push(...flattenNodeToLeaves(graph, child, readNodeBody, placementId, nextVisited))
@@ -927,8 +923,6 @@ function materializeStandaloneLeaf(
     } else {
       effectiveText = `[File Snapshot: ${node.fileRef.path}]\n${rawText}`
     }
-  } else if (node.kind === 'summary') {
-    effectiveText = `[Context Summary: ${node.title}]\n${rawText}`
   }
 
   const hasContentBlocks = Array.isArray(node.contentBlocks) && node.contentBlocks.length > 0
@@ -986,7 +980,7 @@ function materializeStandaloneLeaf(
       ]
     }
   } else {
-    // user, context (user-role), runtime-context, summary, file-ref, note
+    // User-role context and other user-facing content.
     if (effectiveText.length > 0 || ((node.kind === 'user' || node.kind === 'context') && hasContentBlocks)) {
       messages = [
         {
@@ -1064,191 +1058,6 @@ function enforceUniqueChainCallIds(
         }
       }
     }
-  }
-}
-
-function flattenPinnedLeaves(
-  graph: ContextWorkspaceGraph,
-  node: ContextNodeMeta,
-  readNodeBody: (nodeId: string) => LoadedNodeContent | undefined,
-  includeAll: boolean,
-  visited = new Set<string>(),
-): FlattenedLeaf[] {
-  if (visited.has(node.id)) return []
-  const nextVisited = new Set(visited)
-  nextVisited.add(node.id)
-  if (node.kind === 'container') {
-    const inheritAll = includeAll || Boolean(node.pinned)
-    const out: FlattenedLeaf[] = []
-    for (const childId of node.children ?? []) {
-      const child = graph.nodes[childId]
-      if (!child) continue
-      if (inheritAll || hasPinnedRecursiveGraph(graph, childId)) {
-        out.push(...flattenPinnedLeaves(graph, child, readNodeBody, inheritAll, nextVisited))
-      }
-    }
-    return out
-  }
-  return [{ node, body: readNodeBody(node.id) }]
-}
-
-function extractNonTextAttachmentBlocks(blocks: readonly unknown[] | undefined): unknown[] {
-  if (!Array.isArray(blocks) || blocks.length === 0) return []
-  const out: unknown[] = []
-  for (const b of blocks) {
-    if (!b || typeof b !== 'object') {
-      out.push(structuredClone(b))
-      continue
-    }
-    const type = (b as { type?: unknown }).type
-    if (typeof type !== 'string' || !NON_ATTACHMENT_BLOCK_TYPES.has(type)) {
-      out.push(structuredClone(b))
-    }
-  }
-  return out
-}
-
-function formatPinnedLeafForFold(
-  graph: ContextWorkspaceGraph,
-  leaf: FlattenedLeaf,
-  options: MaterializeOptions,
-): { role: string; title: string; text: string; nonTextBlocks: unknown[] } {
-  const { node, body } = leaf
-  const rawText = body?.text ?? node.inlineText ?? ''
-  let role = 'user'
-  let text = rawText
-  let nonTextBlocks: unknown[] = []
-
-  if (node.kind === 'system') {
-    role = 'system'
-    if (node.managed === 'auto' && options.managedOverrides?.system !== undefined) {
-      text = options.managedOverrides.system
-    }
-  } else if (node.kind === 'runtime-context') {
-    role = 'user'
-    if (node.managed === 'auto' && options.managedOverrides?.runtimeContext !== undefined) {
-      text = options.managedOverrides.runtimeContext
-    }
-    nonTextBlocks = extractNonTextAttachmentBlocks(node.contentBlocks)
-  } else if (node.kind === 'context' && node.messageRole === 'developer') {
-    role = 'developer'
-    nonTextBlocks = extractNonTextAttachmentBlocks(node.contentBlocks)
-  } else if (node.kind === 'assistant' || node.kind === 'reasoning') {
-    role = 'assistant'
-  } else if (node.kind === 'tool-pair') {
-    role = 'tool'
-    const pair = body?.toolPair
-    text = pair
-      ? `${pair.call.name}(${pair.call.arguments})\n=> ${pair.result.content}`
-      : rawText
-  } else if (node.kind === 'tool-exchange') {
-    role = 'tool'
-    const ex = body?.toolExchange
-    if (ex) {
-      const parts: string[] = []
-      if (ex.assistantText) parts.push(ex.assistantText)
-      for (const call of ex.calls) {
-        const res = ex.results.find((r) => r.callId === call.callId)
-        parts.push(`${call.name}(${call.arguments})\n=> ${res?.content ?? ''}`)
-      }
-      text = parts.join('\n')
-    }
-  } else if (node.kind === 'file-ref' && node.fileRef) {
-    role = 'user'
-    if (node.fileRef.mode === 'live') {
-      const fileContent = readLiveFile(graph, node.fileRef.path, options)
-      text = `[File: ${node.fileRef.path}]\n${fileContent}`
-    } else {
-      text = `[File Snapshot: ${node.fileRef.path}]\n${rawText}`
-    }
-  } else if (node.kind === 'summary') {
-    role = 'user'
-    text = `[Context Summary: ${node.title}]\n${rawText}`
-  } else {
-    role = 'user'
-    nonTextBlocks = extractNonTextAttachmentBlocks(node.contentBlocks)
-  }
-
-  return { role, title: node.title, text, nonTextBlocks }
-}
-
-function materializeFoldEntry(
-  graph: ContextWorkspaceGraph,
-  entry: Extract<CompiledActiveEntry, { kind: 'fold' }>,
-  readBodyCached: (nodeId: string) => LoadedNodeContent | undefined,
-  options: MaterializeOptions,
-): MaterializedItem {
-  const summaryNode = graph.nodes[entry.summaryNodeId]
-  if (!summaryNode) {
-    throw new Error(`Missing summary node "${entry.summaryNodeId}" for fold "${entry.foldId}"`)
-  }
-  const summaryBody = readBodyCached(summaryNode.id)
-  const summaryText = summaryBody?.text ?? summaryNode.inlineText ?? ''
-
-  const pinnedEntries: Array<{ role: string; title: string; text: string }> = []
-  const collectedContentBlocks: unknown[] = []
-
-  for (const item of walkFoldPins(entry.state)) {
-    if (item.kind === 'fold') {
-      const node = graph.nodes[item.state.summaryNodeId]
-      if (node) pinnedEntries.push({
-        role: 'summary', title: node.title,
-        text: readBodyCached(node.id)?.text ?? node.inlineText ?? '',
-      })
-      continue
-    }
-    const ps = item.source
-    const pinnedNode = graph.nodes[ps.nodeId]
-    if (!pinnedNode) continue
-    const leaves = flattenPinnedLeaves(graph, pinnedNode, readBodyCached, Boolean(pinnedNode.pinned))
-    for (const leaf of leaves) {
-      const formatted = formatPinnedLeafForFold(graph, leaf, options)
-      pinnedEntries.push({
-        role: formatted.role,
-        title: formatted.title,
-        text: formatted.text,
-      })
-      if (formatted.nonTextBlocks.length > 0) {
-        collectedContentBlocks.push(...formatted.nonTextBlocks)
-      }
-    }
-  }
-
-  const content =
-    pinnedEntries.length === 0
-      ? `[Context Summary: ${summaryNode.title}]\n\n${summaryText}`
-      : JSON.stringify({
-          type: 'historical_compression',
-          title: summaryNode.title,
-          summary: summaryText,
-          pinned: pinnedEntries,
-        })
-
-  const contentHash = hashContent(
-    collectedContentBlocks.length > 0
-      ? `fold:${entry.foldId}:${content}:${JSON.stringify(collectedContentBlocks)}`
-      : `fold:${entry.foldId}:${content}`,
-  )
-
-  return {
-    nodeId: summaryNode.id,
-    kind: 'summary',
-    title: summaryNode.title,
-    pinned: pinnedEntries.length > 0 || Boolean(summaryNode.pinned),
-    contentHash,
-    estimatedTokens:
-      estimateTokens(content) + computeBlocksAttachmentTokens(collectedContentBlocks, content),
-    messages: [
-      {
-        role: 'user',
-        content,
-        ...(collectedContentBlocks.length > 0 ? { contentBlocks: collectedContentBlocks } : {}),
-        nodeId: summaryNode.id,
-      },
-    ],
-    foldId: entry.foldId,
-    pinnedSourceCount: [...walkFoldPins(entry.state)].length,
-    stale: entry.state.stale,
   }
 }
 
@@ -1334,29 +1143,12 @@ export function materializeGraph(
     return body
   }
 
-  // Phase 1 & 2: Compile active view (handling branch-tail folds) and materialize visible entries
-  // while preserving A1 container flattening + adjacent same-stepId assistant merging.
-  const compiledView =
-    options.compiledView
-    ?? compileActiveView(graph, cursor, {
-      ...(options.getBodyHash !== undefined ? { getBodyHash: options.getBodyHash } : {}),
-      readNodeBody: readBodyCached,
-    })
-
+  const compiledView = options.compiledView ?? compileActiveView(graph, cursor)
   const items: MaterializedItem[] = []
   const emittedCallIds = new Set<string>()
-  const pendingLeaves: FlattenedLeaf[] = []
+  const leaves: FlattenedLeaf[] = []
 
   for (const entry of compiledView.entries) {
-    if (entry.kind === 'fold') {
-      if (pendingLeaves.length > 0) {
-        flushFlattenedLeaves(graph, pendingLeaves, options, emittedCallIds, items)
-        pendingLeaves.length = 0
-      }
-      items.push(materializeFoldEntry(graph, entry, readBodyCached, options))
-      continue
-    }
-
     const node = graph.nodes[entry.nodeId]
     if (!node) {
       throw new Error(
@@ -1366,14 +1158,12 @@ export function materializeGraph(
       )
     }
     const placementId = entry.kind === 'placement' ? entry.placementId : undefined
-    pendingLeaves.push(...flattenNodeToLeaves(graph, node, readBodyCached, placementId))
+    leaves.push(...flattenNodeToLeaves(graph, node, readBodyCached, placementId))
   }
 
-  if (pendingLeaves.length > 0) {
-    flushFlattenedLeaves(graph, pendingLeaves, options, emittedCallIds, items)
-  }
+  flushFlattenedLeaves(graph, leaves, options, emittedCallIds, items)
 
-  // Phase 3: Emit canonical message stream, per-message token estimates, & cumulative KV prefix hashes.
+  // Emit canonical messages with per-message token estimates and cumulative KV prefix hashes.
   const messages: CanonicalMessage[] = []
   const prefixHashes: string[] = []
   const messageEstimatedTokens: number[] = []

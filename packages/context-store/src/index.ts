@@ -1,4 +1,3 @@
-export { normalizeFoldTargetId, orderedFoldPins, walkFoldPins, type RetainedFoldItem } from './fold-content.ts'
 export * from './types.ts'
 export {
   MAX_SAFE_SLOT_SEQ,
@@ -25,31 +24,17 @@ export {
 } from './step-translator.ts'
 export {
   CrossBranchDeleteConfirmError,
-  canInheritViewVersion,
-  isFoldCoveredByChain,
-  collectFoldSnapshotEntries,
   compileActiveView,
-  computeNodeSnapshotHash,
   findBranchTipInGraph,
-  findInheritablePrefixViewVersion,
   hasPinnedRecursiveGraph,
   makeActiveViewCacheKey,
   planRemoveRangeInGraph,
-  resolveActiveFoldIds,
-  resolveEffectiveViewVersionId,
+  effectiveChildren,
+  planCompressionInGraph,
+  retainForCompression,
   serializeNodeBodyContent,
-  type CompileActiveViewOptions,
   type CompiledActiveEntry,
   type CompiledActiveView,
-  type CompiledFoldState,
-  type CompiledPinnedOrderItem,
-  type CompiledPinnedSource,
-  type CrossedBranchPoint,
-  type FlattenedFoldSnapshotEntry,
-  type FoldPeekAliveItem,
-  type FoldPeekItem,
-  type FoldPeekMissingItem,
-  type FoldPeekResult,
 } from './active-view.ts'
 export {
   MAX_LIVE_FILE_BYTES,

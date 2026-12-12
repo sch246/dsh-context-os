@@ -14,8 +14,6 @@ import { ContextFlow } from '../../src/client/context-os/ContextFlow.tsx'
 import { extractVisibleScrollOrder, reconcileContextFlowItems, type ReconciledFlowItem } from '../../src/client/context-os/reconcile-step.ts'
 import type {
   ChainNodeView,
-  FoldBlockView,
-  FoldPeekResult,
   RemoveRangePlan,
   WorkspaceViewState,
 } from '../../src/client/context-os/types.ts'
@@ -183,44 +181,9 @@ function jsonResponse(body: unknown, status = 200): Response {
   })
 }
 
-function makeFoldBlockView(overrides: Partial<FoldBlockView> = {}): FoldBlockView {
-  return {
-    foldId: 'fold-1',
-    summaryNodeId: 'n-sum-1',
-    slotId: 'c_010',
-    commitTipPlacementId: 'pl-tip',
-    totalSourceCount: 5,
-    aliveSourceCount: 4,
-    missingSourceCount: 1,
-    changedSourceCount: 1,
-    stale: true,
-    crossedBranchCount: 2,
-    crossedBranches: [
-      {
-        forkPlacementId: 'pl-fork-1',
-        forkNodeTitle: '选择数据库方案',
-        activeSiblingId: 'sib-a',
-        siblings: [
-          { id: 'sib-a', nodeId: 'n-a', label: 'SQLite 方案', title: 'SQLite 方案', tipPlacementId: 'pl-tip-a' },
-          { id: 'sib-b', nodeId: 'n-b', label: 'Postgres 方案', title: 'Postgres 方案', tipPlacementId: 'pl-tip-b' },
-        ],
-      },
-    ],
-    pinnedChildren: [
-      makeChainNode({
-        placementId: 'pl-pin-1',
-        nodeId: 'n-pin-1',
-        kind: 'note',
-        title: '核心架构约束',
-        pinned: true,
-        body: { text: '请勿修改线上生产配置' },
-      }),
-    ],
-    ...overrides,
-  }
-}
 
-describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal & Pinned-Preserving Summarize', () => {
+
+describe('ContextOS R3 Phase ④: Cross-Branch Delete', () => {
   describe('1. Cross-branch delete planning & 3-button confirmation modal', () => {
     it('deletes immediately with forceDelete without modal when plan.crossesBranchPoint is false', async () => {
       const n1 = makeChainNode({ placementId: 'pl-1', nodeId: 'n-1', kind: 'note', title: '备注一', body: { text: 'A' } })
@@ -237,7 +200,6 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
             crossesBranchPoint: false,
             branchPointPlacementIds: [],
             affectedExternalBranches: 0,
-            affectedFoldIds: [],
           }
           return jsonResponse({ ok: true, plan })
         }
@@ -284,7 +246,6 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
         crossesBranchPoint: true,
         branchPointPlacementIds: ['pl-1'],
         affectedExternalBranches: 2,
-        affectedFoldIds: ['fold-x'],
       }
 
       const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -311,7 +272,7 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
       expect(screen.getByText('跨分支点删除确认')).toBeTruthy()
       expect(screen.getByText('你正在尝试跨分支点删除内容，这将影响可见范围外的其他分支。')).toBeTruthy()
       expect(screen.getByText(/1 个分支点、2 条可见范围外的其他分支/)).toBeTruthy()
-      expect(screen.getByText(/同时会使 1 个压缩块标记为来源有变/)).toBeTruthy()
+      expect(screen.queryByText(/来源有变/)).toBeNull()
 
       fireEvent.click(screen.getByRole('button', { name: '取消' }))
       await waitFor(() => {
@@ -365,7 +326,6 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
         crossesBranchPoint: true,
         branchPointPlacementIds: ['pl-1'],
         affectedExternalBranches: 3,
-        affectedFoldIds: [],
       }
 
       const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -411,7 +371,6 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
         crossesBranchPoint: true,
         branchPointPlacementIds: ['pl-1'],
         affectedExternalBranches: 1,
-        affectedFoldIds: [],
       }
 
       const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -466,302 +425,6 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete, Fold Blocks, Peek Modal &
     })
   })
 
-  describe('2. New fold block rendering, inline editing, branch switching, unfold & peek modal', () => {
-    it('renders group-like expandable fold block with summary + pinned children, stale badge, branch switcher, inline edit & unfold', async () => {
-      const foldView = makeFoldBlockView()
-      const foldNode = makeChainNode({
-        placementId: undefined,
-        foldId: 'fold-1',
-        fold: foldView,
-        nodeId: 'n-sum-1',
-        kind: 'summary',
-        title: '第一阶段架构讨论摘要',
-        estimatedTokens: 180,
-        body: { text: '结论：采用方案 A 并保留文件正文。' },
-      })
-
-      const unfoldedState = makeWorkspaceState([
-        makeChainNode({ placementId: 'pl-restored', nodeId: 'n-restored', kind: 'user', body: { text: '已恢复' } }),
-      ], 6)
-
-      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input)
-        if (url.includes('context-os.op')) {
-          const body = JSON.parse(String(init?.body ?? '{}'))
-          if (body.op?.type === 'range.unfold') {
-            return jsonResponse({
-              ok: true,
-              restoredCount: 4,
-              missingSourceCount: 1,
-              state: unfoldedState,
-            })
-          }
-          if (body.op?.type === 'node.edit' || body.op?.type === 'cursor.set') {
-            return jsonResponse({ ok: true, state: makeWorkspaceState([foldNode], 6) })
-          }
-        }
-        return jsonResponse({}, 404)
-      })
-      vi.stubGlobal('fetch', fetchMock)
-
-      const onSetState = vi.fn()
-      const { container } = renderFlow([foldNode], onSetState, 5)
-
-      const foldBlock = container.querySelector('[data-fold-block="fold-1"]') as HTMLElement
-      expect(foldBlock).toBeTruthy()
-      expect(foldBlock.getAttribute('data-fold-stale')).toBe('true')
-
-      // Header displays meta, non-blocking stale badge, compact peek/unfold icon buttons (Phase 5 retires N处分支 dropdown)
-      expect(foldBlock.textContent).toContain('第一阶段架构讨论摘要')
-      expect(foldBlock.textContent).toContain('覆盖 5 项')
-      expect(foldBlock.textContent).toContain('含 1 项钉住')
-      expect(foldBlock.querySelector('[data-fold-branch-badge="true"]')).toBeNull()
-      expect(foldBlock.textContent).toContain('缺 1 项')
-
-      // Collapsed fold stacks crossed branch dot rows below the horizontal rule (P5-7)
-      const stackedBranches = foldBlock.querySelector('[data-fold-stacked-branches="fold-1"]') as HTMLElement
-      expect(stackedBranches).toBeTruthy()
-      expect(stackedBranches.querySelectorAll('[data-inline-branch-row="true"]').length).toBe(2)
-
-      // Clicking header expands collapsible summary injection block + pinned children even when stale
-      const toggleBtn = foldBlock.querySelector('button[aria-expanded]') as HTMLButtonElement
-      expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
-      fireEvent.click(toggleBtn)
-      expect(toggleBtn.getAttribute('aria-expanded')).toBe('true')
-      expect(foldBlock.querySelector('[data-fold-stacked-branches="fold-1"]')).toBeNull()
-
-      // P5-8: Summary starts collapsed as a compact context-injection row so pinned sub-region stays visible
-      const summaryBody = foldBlock.querySelector('[data-fold-summary-body="true"]') as HTMLElement
-      expect(summaryBody.getAttribute('data-fold-summary-open')).toBe('false')
-      const summaryToggle = summaryBody.querySelector('button[aria-expanded]') as HTMLButtonElement
-      fireEvent.click(summaryToggle)
-      expect(summaryBody.getAttribute('data-fold-summary-open')).toBe('true')
-      expect(summaryBody.textContent).toContain('采用方案 A 并保留文件正文')
-
-      const pinnedList = foldBlock.querySelector('[data-fold-pinned-list="true"]') as HTMLElement
-      expect(pinnedList).toBeTruthy()
-      expect(pinnedList.textContent).toContain('核心架构约束')
-
-      // Clicking green pin indicator inside fold explains unfold-first rule
-      const pinBtn = pinnedList.querySelector('button[aria-label*="已钉住项"]') as HTMLButtonElement
-      fireEvent.click(pinBtn)
-      expect(screen.getByText('当前分支需先解压压缩块后才可取消钉住')).toBeTruthy()
-
-      // Clicking a sibling dot in the migrated inline branch row switches branch without unfolding
-      const pgDot = foldBlock.querySelector('button[aria-label*="Postgres 方案"]') as HTMLButtonElement
-      expect(pgDot).toBeTruthy()
-      fireEvent.click(pgDot)
-
-      await waitFor(() => {
-        const switchCall = fetchMock.mock.calls.find((c) => {
-          if (!String(c[0]).includes('context-os.op')) return false
-          const body = JSON.parse(String(c[1]?.body ?? '{}'))
-          return body.op?.type === 'cursor.set'
-        })
-        expect(switchCall).toBeTruthy()
-        expect(JSON.parse(String(switchCall?.[1]?.body)).op).toEqual({
-          type: 'cursor.set',
-          cursor: { kind: 'placement', placementId: 'pl-tip-b' },
-        })
-      })
-
-      // Inline summary edit saves via node.edit without touching fold topology
-      const editBtn = foldBlock.querySelector('button[aria-label="编辑摘要"]') as HTMLButtonElement
-      fireEvent.click(editBtn)
-      const titleInput = foldBlock.querySelector('input[aria-label="摘要标题"]') as HTMLInputElement
-      const textInput = foldBlock.querySelector('textarea[aria-label="摘要正文"]') as HTMLTextAreaElement
-      expect(titleInput.value).toBe('第一阶段架构讨论摘要')
-      fireEvent.change(titleInput, { target: { value: '更新后的摘要标题' } })
-      fireEvent.change(textInput, { target: { value: '更新后的 Markdown 正文' } })
-      fireEvent.click(foldBlock.querySelector('[data-fold-summary-editor="true"] button:last-child') as HTMLButtonElement)
-
-      await waitFor(() => {
-        const editCall = fetchMock.mock.calls.find((c) => {
-          if (!String(c[0]).includes('context-os.op')) return false
-          const body = JSON.parse(String(c[1]?.body ?? '{}'))
-          return body.op?.type === 'node.edit'
-        })
-        expect(editCall).toBeTruthy()
-        expect(JSON.parse(String(editCall?.[1]?.body)).op).toEqual({
-          type: 'node.edit',
-          nodeId: 'n-sum-1',
-          title: '更新后的摘要标题',
-          text: '更新后的 Markdown 正文',
-        })
-      })
-
-      // Clicking 解压 sends range.unfold({ foldId }) and toasts missing count
-      const unfoldBtn = foldBlock.querySelector('button[aria-label="解压"]') as HTMLButtonElement
-      fireEvent.click(unfoldBtn)
-
-      await waitFor(() => {
-        const unfoldCall = fetchMock.mock.calls.find((c) => {
-          if (!String(c[0]).includes('context-os.op')) return false
-          const body = JSON.parse(String(c[1]?.body ?? '{}'))
-          return body.op?.type === 'range.unfold'
-        })
-        expect(unfoldCall).toBeTruthy()
-        expect(JSON.parse(String(unfoldCall?.[1]?.body)).op).toEqual({
-          type: 'range.unfold',
-          foldId: 'fold-1',
-        })
-      })
-      expect(screen.getByText('已恢复 4 项（另有 1 项已被删除）')).toBeTruthy()
-    })
-
-    it('opens read-only FoldPeekModal rendering alive items, missing items, branch shortcuts, and unfold action', async () => {
-      const foldNode = makeChainNode({
-        placementId: undefined,
-        foldId: 'fold-peek-1',
-        fold: makeFoldBlockView({ foldId: 'fold-peek-1', pinnedChildren: [] }),
-        nodeId: 'n-sum-peek',
-        kind: 'summary',
-        title: '调试排查摘要',
-        body: { text: '排查了数据库锁问题。' },
-      })
-
-      const peekPage1: FoldPeekResult = {
-        foldId: 'fold-peek-1',
-        summaryNodeId: 'n-sum-peek',
-        summaryTitle: '调试排查摘要',
-        slotId: 'c_010',
-        commitTipPlacementId: 'pl-tip',
-        stale: true,
-        totalSourceCount: 2,
-        aliveSourceCount: 1,
-        missingSourceCount: 1,
-        changedSourceCount: 1,
-        offset: 0,
-        limit: 30,
-        hasMore: false,
-        items: [
-          {
-            status: 'alive',
-            index: 0,
-            placementId: 'pl-src-1',
-            slotId: 'c_001',
-            nodeId: 'n-src-1',
-            kind: 'tool-pair',
-            title: '读取配置文件',
-            pinned: true,
-            changed: true,
-            textPreview: '简短预览内容',
-            fullText: '完整的长正文内容，包含详细配置说明。',
-            toolPair: {
-              call: { callId: 'call-1', name: 'read_file', arguments: '{"path":"config.yaml"}' },
-              result: { callId: 'call-1', name: 'read_file', content: 'port: 8080' },
-            },
-          },
-          {
-            status: 'missing',
-            index: 1,
-            placementId: 'pl-src-2',
-            slotId: 'c_002',
-            nodeId: 'n-src-2',
-            kind: 'user',
-            title: '被删除的用户追问',
-            pinnedAtFold: true,
-          },
-        ],
-        crossedBranches: foldNode.fold!.crossedBranches,
-      }
-
-      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input)
-        if (url.includes('context-os.fold-peek')) {
-          return jsonResponse({ ok: true, result: peekPage1 })
-        }
-        if (url.includes('context-os.op')) {
-          const body = JSON.parse(String(init?.body ?? '{}'))
-          if (body.op?.type === 'range.unfold') {
-            return jsonResponse({ ok: true, restoredCount: 1, missingSourceCount: 1, state: makeWorkspaceState([], 6) })
-          }
-        }
-        return jsonResponse({}, 404)
-      })
-      vi.stubGlobal('fetch', fetchMock)
-
-      const { container } = renderFlow([foldNode], vi.fn(), 5)
-      const peekBtn = container.querySelector('button[aria-label="查看原文"]') as HTMLButtonElement
-      fireEvent.click(peekBtn)
-
-      await waitFor(() => {
-        expect(screen.getByText(/查看原文 · 调试排查摘要/)).toBeTruthy()
-      })
-
-      // Alive item shows slotId, pinned, changed, and expands fullText + toolPair
-      const aliveCard = document.body.querySelector('[data-peek-status="alive"]') as HTMLElement
-      expect(aliveCard).toBeTruthy()
-      expect(aliveCard.textContent).toContain('c_001')
-      expect(aliveCard.textContent).toContain('已钉住')
-      expect(aliveCard.textContent).toContain('已修改')
-      expect(aliveCard.textContent).toContain('简短预览内容')
-
-      fireEvent.click(screen.getByRole('button', { name: /展开全文/ }))
-      expect(aliveCard.textContent).toContain('完整的长正文内容')
-      expect(aliveCard.textContent).toContain('read_file')
-      expect(aliveCard.textContent).toContain('port: 8080')
-
-      // Missing item renders dashed card with explicit notice
-      const missingCard = document.body.querySelector('[data-peek-status="missing"]') as HTMLElement
-      expect(missingCard).toBeTruthy()
-      expect(missingCard.textContent).toContain('被删除的用户追问')
-      expect(missingCard.textContent).toContain('压缩时已钉住')
-      expect(missingCard.textContent).toContain('该原文已在其他分支被删除')
-
-      // Unfold from modal footer triggers range.unfold
-      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '解压' }))
-      await waitFor(() => {
-        const unfoldCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('context-os.op'))
-        expect(unfoldCall).toBeTruthy()
-        expect(JSON.parse(String(unfoldCall?.[1]?.body)).op).toEqual({
-          type: 'range.unfold',
-          foldId: 'fold-peek-1',
-        })
-      })
-    })
-  })
-
-})
-
-
-describe('P5R4 natural fold recursion', () => {
-  it('offers pin only and preserves the pinned fold in a larger compression draft', async () => {
-    const fold = makeChainNode({ placementId: undefined, nodeId: 'n-inner', kind: 'summary', title: '内层摘要', pinned: true,
-      foldId: 'inner', fold: makeFoldBlockView({ foldId: 'inner', summaryNodeId: 'n-inner', crossedBranches: [] }), body: { text: 'INNER_SUMMARY' } })
-    const tail = makeChainNode({ placementId: 'tail', nodeId: 'n-tail', kind: 'assistant', title: '尾部消息' })
-    const requests: Array<{ url: string; body: Record<string, unknown> }> = []
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests.push({ url: String(input), body: JSON.parse(String(init?.body ?? '{}')) })
-      if (String(input).includes('summarize-model')) return jsonResponse({ ok: true, provider: 'p', model: 'm' })
-      return jsonResponse({ ok: true, suggestedTitle: '外层摘要', summaryText: 'OUTER_SUMMARY', targetCount: 2, state: makeWorkspaceState([fold, tail]) })
-    }))
-    const { container } = renderFlow([fold, tail])
-    const block = container.querySelector('[data-context-node="n-inner"]') as HTMLElement
-    const handle = block.querySelector('[aria-label*="上下文把手"]') as HTMLButtonElement
-    fireEvent.contextMenu(handle)
-    expect(screen.getByRole('menuitem', { name: /取消钉住/ })).toBeTruthy()
-    expect(screen.queryByRole('menuitem', { name: /解压|二次压缩/ })).toBeNull()
-    expect(block.querySelector('button[aria-label="解压"]')).toBeTruthy()
-    fireEvent.keyDown(document, { key: 'Escape' })
-    fireEvent.click(block)
-    fireEvent.click(container.querySelector('[data-context-node="n-tail"]')!, { shiftKey: true })
-    fireEvent.click(container.querySelector('[data-temp-selection-rail="true"] button')!)
-    fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
-    const draft = container.querySelector('[data-inline-compress-editor="true"]') as HTMLElement
-    expect(draft).toBeTruthy()
-    expect(draft.textContent).toContain('内层摘要')
-    expect(draft.textContent).toContain('核心架构约束')
-    fireEvent.click(screen.getByRole('button', { name: /AI 生成摘要/ }))
-    await waitFor(() => expect(requests.some((request) => request.url.includes('context-os.summarize') && !request.url.includes('summarize-model'))).toBe(true))
-    const summary = requests.find((request) => request.url.includes('context-os.summarize') && !request.url.includes('summarize-model'))!
-    expect(summary.body.targetIds).toEqual(['inner', 'tail'])
-    await waitFor(() => expect(screen.getByDisplayValue('OUTER_SUMMARY')).toBeTruthy())
-    fireEvent.click(screen.getByRole('button', { name: '确认压缩' }))
-    await waitFor(() => expect(requests.some((request) => request.url.includes('context-os.op'))).toBe(true))
-    const op = requests.find((request) => request.url.includes('context-os.op'))!.body.op as { targetIds: string[] }
-    expect(op.targetIds).toEqual(['inner', 'tail'])
-  })
 })
 
 describe('P4-1 streaming handoff without blank frames', () => {
@@ -846,8 +509,10 @@ describe('P4-1 streaming handoff without blank frames', () => {
   })
 
   it('expires settling on timeout, branch switches and a new run', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(hookState())))
-    const { result, rerender } = renderHook(({ running }) => useContextState({ sessionId: 'sess-p4', running, latestTurn: 2 }),
+    const isolatedId = 'settling-isolated'
+    const isolatedState = (...args: Parameters<typeof hookState>) => ({ ...hookState(...args), sessionId: isolatedId })
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(isolatedState())))
+    const { result, rerender } = renderHook(({ running }) => useContextState({ sessionId: isolatedId, running, latestTurn: 2 }),
       { initialProps: { running: true } })
     await waitFor(() => expect(result.current.state).not.toBeNull())
     vi.useFakeTimers()
@@ -858,9 +523,10 @@ describe('P4-1 streaming handoff without blank frames', () => {
     rerender({ running: true })
     rerender({ running: false })
     expect(result.current.settlingTurn).toBe(2)
-    act(() => { result.current.setState(hookState(5, 'sibling', 'foreign')) })
+    act(() => { result.current.setState(isolatedState(5, 'sibling', 'foreign')) })
+    expect(result.current.state?.rawProjection?.cursorId).toBe('sibling')
     expect(result.current.settlingTurn).toBeNull()
-    act(() => { result.current.setState(hookState()) })
+    act(() => { result.current.setState(isolatedState()) })
     rerender({ running: true })
     expect(result.current.settlingTurn).toBeNull()
   })

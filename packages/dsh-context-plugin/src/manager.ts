@@ -3,9 +3,8 @@ import { existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   canonicalMessageHashPayload,
-  normalizeFoldTargetId,
-  orderedFoldPins,
-  walkFoldPins,
+  effectiveChildren, planCompressionInGraph, retainForCompression,
+  type ChildStepRef,
   ContextConflictError,
   ContextWorkspaceStore,
   SQLITE_DB_FILENAME,
@@ -22,9 +21,7 @@ import {
   resolvePlacementChain,
   type AutoGroupMeta,
   type CanonicalMessage,
-  type CompiledActiveEntry,
   type CompiledActiveView,
-  type CompiledFoldState,
   type ContextCursor,
   type ContextNodeKind,
   type ContextNodeOrigin,
@@ -33,9 +30,6 @@ import {
   type ContextSearchOccurrence,
   type ContextSearchOptions,
   type ContextWorkspaceGraph,
-  type CrossedBranchPoint,
-  type FoldPeekItem,
-  type FoldRecord,
   type KvPrefixDiff,
   type LoadedNodeContent,
   type MaterializedContext,
@@ -799,7 +793,7 @@ export class DshContextManager {
     this.compactKeepRecentTurns = turns
   }
 
-  /** Fold older active conversation entries into a reversible branch-tail summary. */
+  /** Compress older active entries without modifying shared history. */
   async compactSession(input: ContextCompactSessionInput): Promise<ContextCompactSessionOutput | null> {
     input.signal.throwIfAborted()
     const { sessionId, trigger } = input
@@ -810,7 +804,6 @@ export class DshContextManager {
     const materialized = store.materialize()
     const graph = store.getGraph()
     if (graph.activeCursor.kind !== 'placement') return null
-    // The store compiler supplies SQLite body hashes for fold staleness checks.
     const { entries } = store.getCompiledActiveView()
     if (entries.length === 0) return null
     const expectedRevision = graph.revision ?? 0
@@ -835,14 +828,19 @@ export class DshContextManager {
     if (targetEntries.length === 0) return null
     if (targetEntries.length === 1) {
       const entry = targetEntries[0]!
-      if (entry.kind === 'fold' || hasPinnedRecursive(graph, entry.nodeId)) return null
+      if (graph.nodes[entry.nodeId]?.compression || retainForCompression(graph, entry.nodeId)) return null
     }
     const placementIds = targetEntries.flatMap((entry) => entry.kind === 'placement' ? [entry.placementId] : [])
-    const foldIds = targetEntries.flatMap((entry) => entry.kind === 'fold' ? [entry.foldId] : [])
-    const targetIds = targetEntries.map((entry) => entry.kind === 'fold' ? entry.foldId : entry.kind === 'placement' ? entry.placementId : '')
-    const targetSet = new Set(targetIds)
+    if (placementIds.length !== targetEntries.length) return null
+    if (placementIds.some((id,i) => i && graph.placements[id]?.parentId !== placementIds[i-1])) return null
+    const plan = planCompressionInGraph(graph, placementIds)
+    if (!plan.frozenCount || plan.branchImpact.kind !== 'none') {
+      console.info('[dsh-context-os] compaction skipped:', plan.frozenCount ? 'shared branch' : 'all pinned')
+      return null
+    }
+    const targetSet = new Set(plan.frozenPlacementIds)
     const beforeTokens = materialized.items.reduce((sum, item) =>
-      targetSet.has(item.foldId ?? item.placementId ?? '') ? sum + item.estimatedTokens : sum, 0)
+      targetSet.has(item.placementId ?? '') ? sum + item.estimatedTokens : sum, 0)
 
     const runtime = this.runtimeBridge
     if (!runtime?.streamLlm) {
@@ -854,7 +852,7 @@ export class DshContextManager {
       runtime.getDefaultModel?.(),
     ].find(isValidModelSelection)
     if (!selection) throw new ContextSummarizeError('No model available for context compaction; select a session model first', 'NO_MODEL_AVAILABLE')
-    const built = this.buildSummarizeMessages(sessionId, { placementIds, foldIds, targetIds })
+    const built = this.buildSummarizeMessages(sessionId, { placementIds, expectedRevision })
     input.signal.throwIfAborted()
     const collected = await collectLlmTextStream(runtime.streamLlm({
       ...selection,
@@ -874,10 +872,10 @@ export class DshContextManager {
     }
     const summary = parsed.summaryText.trim()
     store.applyOp({
-      type: 'range.fold', placementIds, foldIds, targetIds,
+      type: 'group.compress', placementIds,
       summaryTitle: parsed.suggestedTitle, summaryText: summary,
     }, { expectedRevision })
-    return { foldedCount: targetEntries.length, freedTokens: Math.max(0, beforeTokens - estimateTokens(summary)), summary }
+    return { foldedCount: plan.frozenCount, freedTokens: Math.max(0, beforeTokens - estimateTokens(summary)), summary }
   }
 
   setHostInspector(inspector: HostSessionInspector): void {
@@ -1161,7 +1159,7 @@ export class DshContextManager {
       const node = store.getNodeMeta(nodeId)
       if (!node) return undefined
       if (node.kind === 'container') {
-        const children = node.children ?? []
+        const children = effectiveChildren(node)
         for (let i = children.length - 1; i >= 0; i -= 1) {
           const hit = scanNode(children[i]!, visited)
           if (hit !== undefined) return hit
@@ -1179,13 +1177,7 @@ export class DshContextManager {
 
     for (let i = compiledView.entries.length - 1; i >= 0; i -= 1) {
       const entry = compiledView.entries[i]!
-      if (entry.kind === 'fold') {
-        for (let j = entry.state.pinnedSources.length - 1; j >= 0; j -= 1) {
-          const hit = scanNode(entry.state.pinnedSources[j]!.nodeId)
-          if (hit !== undefined) return hit
-        }
-        continue
-      }
+
       const hit = scanNode(entry.nodeId)
       if (hit !== undefined) return hit
     }
@@ -1202,16 +1194,12 @@ export class DshContextManager {
       if (!node) return false
       if (node.origin?.messageId === messageId) return true
       if (node.kind === 'container') {
-        return (node.children ?? []).some((cid) => checkNode(cid, visited))
+        return effectiveChildren(node).some((cid) => checkNode(cid, visited))
       }
       return false
     }
     for (const entry of compiledView.entries) {
-      if (entry.kind === 'fold') {
-        if (entry.state.pinnedSources.some((ps) => checkNode(ps.nodeId))) return true
-        if (entry.fold.sources.some((s) => checkNode(s.nodeId))) return true
-        continue
-      }
+
       if (checkNode(entry.nodeId)) return true
     }
     return false
@@ -2455,15 +2443,11 @@ export class DshContextManager {
 
     // Build topology guards so auto-solidification NEVER creates a new sibling branch
     const childrenByParent = new Map<string, string[]>()
-    const foldedRefPids = new Set<string>()
     for (const pl of Object.values(graph.placements)) {
       if (pl.parentId !== null) {
         const list = childrenByParent.get(pl.parentId) ?? []
         list.push(pl.id)
         childrenByParent.set(pl.parentId, list)
-      }
-      if (pl.foldedPlacementIds) {
-        for (const fpid of pl.foldedPlacementIds) foldedRefPids.add(fpid)
       }
     }
 
@@ -2496,7 +2480,6 @@ export class DshContextManager {
         || Boolean(node.trigger)
         || p.id === otherActiveCursorPid
         || otherRunCursorPids.has(p.id)
-        || foldedRefPids.has(p.id)
         || hasExternalChild
 
       if (isBoundary) {
@@ -2579,6 +2562,8 @@ export class DshContextManager {
       depth: number
       childPath: string[]
       childIndexPath: number[]
+      frozen: boolean
+      childSlotPath: string[]
       parentSlotId?: string
       parentContainerId?: string
       parentContainerTitle?: string
@@ -2606,7 +2591,9 @@ export class DshContextManager {
       ...(nested?.parentContainerTitle !== undefined ? { parentContainerTitle: nested.parentContainerTitle } : {}),
       omitted: root.omitted,
       ...(root.label !== undefined ? { label: root.label } : {}),
-      visible: root.visible,
+      visible: root.visible && !root.omitted && !nested?.frozen,
+      onActivePath: root.visible,
+      ...(nested ? { frozen: nested.frozen, childSlotPath: nested.childSlotPath } : {}),
     }
 
     const children: ProjectedOccurrenceNode[] = []
@@ -2634,6 +2621,8 @@ export class DshContextManager {
             depth: depth + 1,
             childPath: [...basePath, cid],
             childIndexPath: [...baseIdxPath, idx],
+            frozen: Boolean(nested?.frozen || childSlotId && node.compression?.frozenSlotIds.includes(childSlotId)),
+            childSlotPath: [...(nested?.childSlotPath ?? []), ...(childSlotId ? [childSlotId] : [])],
             ...(root.slotId !== undefined ? { parentSlotId: root.slotId } : {}),
             parentContainerId: node.id,
             parentContainerTitle: node.title,
@@ -2662,10 +2651,6 @@ export class DshContextManager {
     for (const entry of compiledView.entries) {
       if (entry.kind === 'placement') {
         activePlacementIds.add(entry.placementId)
-      } else if (entry.kind === 'fold') {
-        for (const ps of entry.state.pinnedSources) {
-          activePlacementIds.add(ps.placementId)
-        }
       }
     }
     const activeSliceId = effectiveCursor.kind === 'slice' ? effectiveCursor.sliceId : undefined
@@ -2739,10 +2724,6 @@ export class DshContextManager {
     const nonImplicitMatItems = implicitRuntime
       ? mat.items.filter((item) => item !== implicitRuntime.item)
       : mat.items
-    const matItemByFoldId = new Map<string, MaterializedItem>()
-    for (const item of nonImplicitMatItems) {
-      if (item.foldId) matItemByFoldId.set(item.foldId, item)
-    }
 
     let omittedCount = 0
     interface MapRow {
@@ -2804,6 +2785,7 @@ export class DshContextManager {
         let rollup = 0
         const resolvedChildren: ResolvedTreeTokens[] = []
         for (const child of tree.children) {
+          if (child.occurrence.frozen) continue
           const resolvedChild = resolveTreeTokens(child)
           rollup += resolvedChild.tokens
           resolvedChildren.push(resolvedChild)
@@ -2832,6 +2814,11 @@ export class DshContextManager {
       const tok = resolved.tokens
 
       const flags: string[] = []
+      const compression = node.compression && occ.visible && occ.placementId ? {
+        frozenCount: node.compression.frozenSlotIds.length, summarySlotId: node.compression.summarySlotId,
+        target: { placementId: occ.placementId, childSlotPath: occ.childSlotPath ?? [] },
+      } : undefined
+      if (compression) flags.push(`frozen:${compression.frozenCount} | context_read_frozen placementId=${compression.target.placementId} childSlotPath=${JSON.stringify(compression.target.childSlotPath)}`)
       if (occ.sliceId !== undefined && occ.depth === 0) flags.push('slice')
       if (node.pinned) flags.push('pin')
       if (occ.omitted) flags.push('omitted')
@@ -2881,6 +2868,8 @@ export class DshContextManager {
         + (toolInfo?.suffix ?? '')
 
       const rowData: Record<string, unknown> = {
+        ...(compression ? { compression } : {}),
+        ...(occ.childSlotPath ? { childSlotPath: occ.childSlotPath } : {}),
         ...(occ.depth === 0 && occ.placementId !== undefined ? { placementId: occ.placementId } : {}),
         ...(occ.ownerPlacementId !== undefined ? { ownerPlacementId: occ.ownerPlacementId } : {}),
         ...(occ.sliceIndex !== undefined ? { sliceIndex: occ.sliceIndex } : {}),
@@ -2907,72 +2896,13 @@ export class DshContextManager {
       }
     }
 
-    const emitFoldEntry = (entry: Extract<CompiledActiveEntry, { kind: 'fold' }>): void => {
-      const summaryNode = graph.nodes[entry.summaryNodeId]
-      const matItem =
-        (matCursor < nonImplicitMatItems.length && nonImplicitMatItems[matCursor]?.foldId === entry.foldId
-          ? nonImplicitMatItems[matCursor++]
-          : matItemByFoldId.get(entry.foldId))
-      const tok =
-        matItem?.estimatedTokens
-        ?? estimateTokens(store.getNodeBody(entry.summaryNodeId)?.text ?? summaryNode?.inlineText ?? '')
-
-      const flags: string[] = [
-        'fold',
-        `src:${entry.state.aliveSourceCount}/${entry.state.totalSourceCount}`,
-      ]
-      if (entry.state.pinnedSources.length > 0) {
-        flags.push(`pin:${entry.state.pinnedSources.length}`)
-      }
-      if (entry.state.stale) {
-        flags.push('stale')
-      }
-      if (entry.state.crossedBranchPoints.length > 0) {
-        flags.push(`branches:${entry.state.crossedBranchPoints.length}`)
-      }
-
-      const relFile = summaryNode?.bodyFile
-      const slotTag = entry.slotId ? `[${entry.slotId}] ` : ''
-      const title = summaryNode?.title ?? entry.foldId
-      const line =
-        `${slotTag}fold:${entry.foldId} | ${entry.summaryNodeId} | summary | ~${tok}t`
-        + ` | [${flags.join(',')}]`
-        + (relFile ? ` | ${relFile}` : '')
-        + ` | ${title}`
-
-      const rowData: Record<string, unknown> = {
-        foldId: entry.foldId,
-        slotId: entry.slotId,
-        nodeId: entry.summaryNodeId,
-        kind: 'summary',
-        tokens: tok,
-        depth: 0,
-        visible: true,
-        totalSourceCount: entry.state.totalSourceCount,
-        aliveSourceCount: entry.state.aliveSourceCount,
-        missingSourceCount: entry.state.missingSourceCount,
-        changedSourceCount: entry.state.changedSourceCount,
-        pinnedCount: entry.state.pinnedSources.length,
-        stale: entry.state.stale,
-        ...(entry.state.crossedBranchPoints.length > 0
-          ? { crossedBranchCount: entry.state.crossedBranchPoints.length }
-          : {}),
-        ...(relFile !== undefined ? { file: relFile } : {}),
-        flags,
-      }
-      allRows.push({ line, tokens: tok, data: rowData })
-    }
-
     if (graph.activeCursor.kind === 'placement') {
       const physicalChain = resolvePlacementChain(graph, graph.activeCursor.placementId)
       const omittedPlacements = physicalChain.filter((p) => p.omitted)
       omittedCount = omittedPlacements.length
 
       for (const entry of compiledView.entries) {
-        if (entry.kind === 'fold') {
-          emitFoldEntry(entry)
-          continue
-        }
+
         if (entry.kind === 'placement') {
           const p = graph.placements[entry.placementId]
           const tree = this.projectOccurrenceTree(graph, entry.nodeId, {
@@ -3142,14 +3072,17 @@ export class DshContextManager {
         ...(occ.parentContainerTitle !== undefined ? { parentContainerTitle: occ.parentContainerTitle } : {}),
         depth: occ.depth,
         omitted: occ.omitted,
+        frozen: Boolean(occ.frozen), onActivePath: Boolean(occ.onActivePath),
+        ...(occ.childSlotPath ? { childSlotPath: occ.childSlotPath } : {}),
         visible: occ.visible,
         ...(occ.label !== undefined ? { label: occ.label } : {}),
       }))
       return {
         ...hit,
+        inActiveView: occurrences.some(o => o.visible),
         occurrences,
       }
-    })
+    }).filter(hit => !activeOnly || hit.inActiveView)
 
     const lines: string[] = []
     if (hits.length === 0) {
@@ -3161,9 +3094,13 @@ export class DshContextManager {
         const slotIds: string[] = []
         const seenSlots = new Set<string>()
         for (const occ of hit.occurrences) {
-          if (occ.slotId && !seenSlots.has(occ.slotId)) {
-            seenSlots.add(occ.slotId)
-            slotIds.push(occ.slotId)
+          if (!occ.slotId) continue
+          const location = occ.frozen
+            ? `${occ.slotId}:frozen@${occ.placementId ?? occ.sliceId}:${occ.onActivePath ? 'current' : 'other'}`
+            : occ.slotId
+          if (!seenSlots.has(location)) {
+            seenSlots.add(location)
+            slotIds.push(location)
           }
         }
         const slotTag = slotIds.length > 0 ? `[${slotIds.join(',')}] ` : ''
@@ -3184,6 +3121,51 @@ export class DshContextManager {
         hits,
       },
     }
+  }
+
+  private selectedChildren(graph: ContextWorkspaceGraph, input: SummarizeTargetInput): string[] | undefined {
+    if (!input.ownerPlacementId) return undefined
+    const owner = graph.placements[input.ownerPlacementId]
+    if (!owner || input.placementIds?.length || !Array.isArray(input.containerPath) || !input.childSteps?.length) {
+      throw new ContextConflictError('组内选区无效，请重新选择')
+    }
+    let parentId = owner.nodeId
+    function child(step: ChildStepRef) {
+      const node = graph.nodes[parentId]
+      const id = node?.children?.[step.index]
+      const slot = node?.childSlotIds?.[step.index]
+      if (!Number.isInteger(step.index) || !id || id !== step.expectedNodeId || !node ||
+          (node.compression && (!slot || node.compression.frozenSlotIds.includes(slot)))) {
+        throw new ContextConflictError('选区已变化或包含冻结原文')
+      }
+      return id
+    }
+    for (const step of input.containerPath) parentId = child(step)
+    const first = input.childSteps[0]!.index
+    return input.childSteps.map((step, i) => {
+      if (step.index !== first + i || graph.nodes[parentId]?.compression && step.index === 0) {
+        throw new ContextConflictError('请选择连续成员，避开本层摘要')
+      }
+      return child(step)
+    })
+  }
+
+  previewCompression(sessionId: string, input: SummarizeTargetInput) {
+    assertValidSessionId(sessionId)
+    if (!this.handlesSession(sessionId) || !this.hasWorkspace(sessionId)) throw new ContextForbiddenError('此会话无法压缩')
+    const store = this.getStore(sessionId)
+    const graph = store.getGraph()
+    const revision = graph.revision ?? 0
+    if (input.expectedRevision !== undefined && input.expectedRevision !== revision) throw new ContextConflictError('上下文已更新，请重新预览')
+    const ids = input.ownerPlacementId ? [input.ownerPlacementId] : [...(input.placementIds ?? [])]
+    const active = new Set(store.getCompiledActiveView(graph.activeCursor).entries.flatMap(e => e.kind === 'placement' ? [e.placementId] : []))
+    if (!ids.length || ids.some(id => !active.has(id))) throw new ContextConflictError('选区已不在当前分支')
+    const { branchImpact, frozenCount, retainedCount, warnings } = planCompressionInGraph(graph, ids)
+    const children = this.selectedChildren(graph, input)
+    if (!children) return { branchImpact, frozenCount, retainedCount, warnings, revision }
+    const frozen = children.filter(id => !retainForCompression(graph, id))
+    return { revision, branchImpact, frozenCount: frozen.length, retainedCount: children.length - frozen.length,
+      warnings: frozen.some(id => hasPinnedRecursive(graph, id)) ? ['选中组内的钉住项也会随组冻结。'] : [] }
   }
 
   /**
@@ -3221,12 +3203,10 @@ export class DshContextManager {
             : {}),
         }
 
-    const rawPlacementIds = input.placementIds ?? []
-    const rawFoldIds = input.foldIds ?? []
-    const rawTargetIds = input.targetIds ?? []
+    const rawPlacementIds = input.ownerPlacementId ? [input.ownerPlacementId] : input.placementIds ?? []
     const effectiveInstruction = input.instruction?.trim() || undefined
 
-    if (rawPlacementIds.length === 0 && rawFoldIds.length === 0 && rawTargetIds.length === 0) {
+    if (rawPlacementIds.length === 0) {
       throw new Error('Missing placementIds')
     }
     assertValidSessionId(sessionId)
@@ -3241,14 +3221,13 @@ export class DshContextManager {
     const graph = store.getGraph()
     const compiledView = store.getCompiledActiveView(graph.activeCursor)
 
+    if (input.expectedRevision !== undefined && input.expectedRevision !== (graph.revision ?? 0)) throw new ContextConflictError('上下文已更新，请重新预览')
+    const selectedChildren = this.selectedChildren(graph, input)
     const placementEntryIdx = new Map<string, number>()
-    const foldEntryIdx = new Map<string, number>()
     for (let i = 0; i < compiledView.entries.length; i += 1) {
       const entry = compiledView.entries[i]!
       if (entry.kind === 'placement') {
         placementEntryIdx.set(entry.placementId, i)
-      } else if (entry.kind === 'fold') {
-        foldEntryIdx.set(entry.foldId, i)
       }
     }
 
@@ -3263,36 +3242,6 @@ export class DshContextManager {
         throw new Error(`Placement "${pid}" not found`)
       }
       throw new ContextConflictError(`Placement "${pid}" is not on the active chain`)
-    }
-
-    for (const fid of rawFoldIds) {
-      const idx = foldEntryIdx.get(fid)
-      if (idx !== undefined) {
-        selectedEntryIndices.add(idx)
-        continue
-      }
-      if (!graph.folds?.[fid]) {
-        throw new Error(`Fold "${fid}" not found`)
-      }
-      throw new ContextConflictError(`Fold "${fid}" is not active on the current branch`)
-    }
-
-    for (const rawTargetId of rawTargetIds) {
-      const tid = normalizeFoldTargetId(rawTargetId)
-      const pIdx = placementEntryIdx.get(tid)
-      if (pIdx !== undefined) {
-        selectedEntryIndices.add(pIdx)
-        continue
-      }
-      const fIdx = foldEntryIdx.get(tid)
-      if (fIdx !== undefined) {
-        selectedEntryIndices.add(fIdx)
-        continue
-      }
-      if (graph.placements[tid] || graph.folds?.[tid]) {
-        throw new ContextConflictError(`Target "${tid}" is not active on the current branch`)
-      }
-      throw new Error(`Target "${tid}" not found`)
     }
 
     const orderedTargetIndices = [...selectedEntryIndices].sort((a, b) => a - b)
@@ -3317,9 +3266,7 @@ export class DshContextManager {
           continue
         }
         const entryIdx =
-          item.foldId !== undefined
-            ? foldEntryIdx.get(item.foldId)
-            : item.placementId !== undefined
+          item.placementId !== undefined
               ? placementEntryIdx.get(item.placementId)
               : undefined
         if (entryIdx !== undefined && entryIdx < firstTargetIdx) {
@@ -3356,7 +3303,7 @@ export class DshContextManager {
       if (!node) return ''
       const indent = '  '.repeat(depth)
       if (node.kind === 'container') {
-        const inner = (node.children ?? [])
+        const inner = effectiveChildren(node)
           .map((cid) => renderNodeRecursive(cid, depth + 1))
           .filter((s) => s.length > 0)
           .join('\n')
@@ -3412,30 +3359,6 @@ export class DshContextManager {
       return lines.join('\n')
     }
 
-    const renderFoldEntryCompact = (
-      entry: Extract<CompiledActiveEntry, { kind: 'fold' }>,
-      annotatePinnedForTarget: boolean,
-    ): string => {
-      const summaryNode = graph.nodes[entry.summaryNodeId]
-      const summaryBody = store.getNodeBody(entry.summaryNodeId)
-      const summaryText = summaryBody?.text ?? summaryNode?.inlineText ?? ''
-      const title = summaryNode?.title ?? entry.foldId
-      const lines: string[] = [
-        `[summary (folded ${entry.slotId}, covers ${entry.state.aliveSourceCount}/${entry.state.totalSourceCount}): ${title}]`,
-      ]
-      if (summaryText.length > 0) lines.push(summaryText)
-      const retained = [...walkFoldPins(entry.state)]
-      if (retained.length > 0) {
-        lines.push('Retained pinned items inside this fold:')
-        for (const item of retained) {
-          const prefix = annotatePinnedForTarget ? '[RETAIN-VERBATIM / PINNED] ' : '[PINNED] '
-          const nodeId = item.kind === 'fold' ? item.state.summaryNodeId : item.source.nodeId
-          lines.push(`${prefix}${renderNodeRecursive(nodeId, 1)}`)
-        }
-      }
-      return lines.join('\n')
-    }
-
     const targetSections: string[] = []
     let pinnedCount = 0
     let targetCount = 0
@@ -3445,36 +3368,18 @@ export class DshContextManager {
 
     for (const idx of orderedTargetIndices) {
       const entry = compiledView.entries[idx]!
-      if (entry.kind === 'fold') {
+      for (const id of selectedChildren ?? [entry.nodeId]) {
+        const node = graph.nodes[id]
+        if (!node) throw new ContextConflictError('选区成员已不存在')
         targetCount += 1
-        nestedSummaryCount += 1
-        const summaryNode = graph.nodes[entry.summaryNodeId]
-        const foldPinnedCount =
-          [...walkFoldPins(entry.state)].length + (summaryNode?.pinned ? 1 : 0)
-        pinnedCount += foldPinnedCount
-        const isFoldSummaryPinned = Boolean(summaryNode?.pinned)
-        if (!isFoldSummaryPinned) replaceCount += 1
-        const tag = isFoldSummaryPinned ? '[RETAIN-VERBATIM / PINNED]' : '[REPLACE]'
-        targetSections.push(`${tag}\n${renderFoldEntryCompact(entry, true)}`)
-        continue
+        if (node.compression) nestedSummaryCount += 1
+        else rawTargetCount += 1
+        const pinned = retainForCompression(graph, id)
+        if (pinned) pinnedCount += 1
+        else replaceCount += 1
+        const tag = pinned ? '[RETAIN-VERBATIM / PINNED]' : '[REPLACE]'
+        targetSections.push(`${tag}\n${renderNodeRecursive(id)}`)
       }
-
-      const node = graph.nodes[entry.nodeId]
-      if (!node) continue
-      targetCount += 1
-      if (node.kind === 'summary') {
-        nestedSummaryCount += 1
-      } else {
-        rawTargetCount += 1
-      }
-      const isPinned = hasPinnedRecursive(graph, node.id)
-      if (isPinned) {
-        pinnedCount += 1
-      } else {
-        replaceCount += 1
-      }
-      const tag = isPinned ? '[RETAIN-VERBATIM / PINNED]' : '[REPLACE]'
-      targetSections.push(`${tag}\n${renderNodeRecursive(node.id)}`)
     }
 
     if (targetCount === 0) {
@@ -3485,9 +3390,7 @@ export class DshContextManager {
     const subsequentSections: string[] = []
     for (let i = lastTargetIdx + 1; i < compiledView.entries.length; i += 1) {
       const entry = compiledView.entries[i]!
-      if (entry.kind === 'fold') {
-        subsequentSections.push(renderFoldEntryCompact(entry, false))
-      } else if (graph.nodes[entry.nodeId]) {
+      if (graph.nodes[entry.nodeId]) {
         subsequentSections.push(renderNodeRecursive(entry.nodeId))
       }
     }
@@ -3518,10 +3421,10 @@ export class DshContextManager {
 
     const itemRoleLines: string[] = []
     if (replaceCount > 0) {
-      itemRoleLines.push('- [REPLACE] 条目在压缩后将移出后续输入，本摘要将成为其唯一记录。')
+      itemRoleLines.push('- [REPLACE] 条目在压缩后将移出后续输入，原文可按需读取，摘要应能独立表达关键信息。')
     }
     if (pinnedCount > 0) {
-      itemRoleLines.push('- [RETAIN-VERBATIM / PINNED] 条目将原样保留在折叠块中，摘要只需一笔带过其主题与上下文衔接，不必重复抄写全文。')
+      itemRoleLines.push('- [RETAIN-VERBATIM / PINNED] 条目将原样保留在组中，摘要只需一笔带过其主题与上下文衔接，不必重复抄写全文。')
     }
 
     const scopeFirewallBlock = [
@@ -3715,7 +3618,7 @@ export class DshContextManager {
       const node = graph.nodes[nodeId]
       if (!node) return
       if (node.kind === 'container') {
-        for (const childId of node.children ?? []) {
+        for (const childId of effectiveChildren(node)) {
           visitNode(childId, visited)
         }
         return
@@ -3841,12 +3744,7 @@ export class DshContextManager {
 
     const activeView = compiledView ?? store.getCompiledActiveView(graph.activeCursor)
     for (const entry of activeView.entries) {
-      if (entry.kind === 'fold') {
-        for (const ps of entry.state.pinnedSources) {
-          visitNode(ps.nodeId)
-        }
-        continue
-      }
+
       visitNode(entry.nodeId)
     }
 
@@ -3882,56 +3780,6 @@ export class DshContextManager {
     }
   }
 
-  private buildFoldCrossedBranches(
-    store: ContextWorkspaceStore,
-    graph: ContextWorkspaceGraph,
-    crossedBranchPoints: readonly CrossedBranchPoint[],
-    activeChainIds?: ReadonlySet<string>,
-  ): FoldCrossedBranchView[] {
-    if (crossedBranchPoints.length === 0) return []
-    const nonOmittedChildrenByParent = new Map<string, Placement[]>()
-    for (const p of Object.values(graph.placements)) {
-      if (p.parentId === null || p.omitted) continue
-      const list = nonOmittedChildrenByParent.get(p.parentId) ?? []
-      list.push(p)
-      nonOmittedChildrenByParent.set(p.parentId, list)
-    }
-
-    const result: FoldCrossedBranchView[] = []
-    for (const cp of crossedBranchPoints) {
-      const forkPlacement = graph.placements[cp.forkPlacementId]
-      const forkNodeTitle =
-        (forkPlacement ? graph.nodes[forkPlacement.nodeId]?.title : undefined)
-        ?? cp.forkPlacementId
-      const directChildren = (nonOmittedChildrenByParent.get(cp.forkPlacementId) ?? []).sort(
-        (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
-      )
-      const siblingPlacements =
-        directChildren.length > 0
-          ? store.listSiblings(directChildren[0]!.id).siblings.filter((s) => !s.omitted)
-          : directChildren
-      const siblings: SiblingOption[] = siblingPlacements.map((s) => ({
-        id: s.id,
-        nodeId: s.nodeId,
-        ...(s.label !== undefined ? { label: s.label } : {}),
-        title: graph.nodes[s.nodeId]?.title ?? s.nodeId,
-        tipPlacementId: store.findBranchTip(s.id),
-      }))
-      const activeSiblingId = activeChainIds
-        ? siblings.find((s) => activeChainIds.has(s.id))?.id
-        : undefined
-      result.push({
-        forkPlacementId: cp.forkPlacementId,
-        forkNodeTitle,
-        ...(activeSiblingId !== undefined ? { activeSiblingId } : {}),
-        siblings,
-        ...(cp.afterPinnedIndex !== undefined ? { afterPinnedIndex: cp.afterPinnedIndex } : {}),
-        ...(cp.ownerChildFoldId !== undefined ? { ownerChildFoldId: cp.ownerChildFoldId } : {}),
-      })
-    }
-    return result
-  }
-
   /**
    * Read-only topological plan for removing a range of placements, reporting whether
    * the deletion crosses any branch point with external branches and which folds are affected.
@@ -3950,60 +3798,6 @@ export class DshContextManager {
     }
     const store = this.getStore(sessionId)
     return store.planRemoveRange(placementIds, options)
-  }
-
-  /**
-   * Read-only paginated inspection of a branch-tail fold's original covered sources
-   * (alive items + deleted gaps) enriched with jumpable crossed-branch sibling options.
-   */
-  peekFold(
-    sessionId: string,
-    foldId: string,
-    options?: { offset?: number; limit?: number },
-  ): EnrichedFoldPeekResult {
-    assertValidSessionId(sessionId)
-    if (!this.hasWorkspace(sessionId)) {
-      throw new Error(`Workspace for session "${sessionId}" not initialized`)
-    }
-    if (typeof foldId !== 'string' || foldId.trim().length === 0) {
-      throw new Error('Missing foldId')
-    }
-    const store = this.getStore(sessionId)
-    const raw = store.peekFold(foldId.trim(), options)
-
-    let crossedBranches: FoldCrossedBranchView[] = []
-    if (raw.crossedBranchPoints.length > 0) {
-      const graph = store.getGraph()
-      const activeChainIds =
-        graph.activeCursor.kind === 'placement'
-          ? new Set(resolvePlacementChain(graph, graph.activeCursor.placementId).map((p) => p.id))
-          : undefined
-      crossedBranches = this.buildFoldCrossedBranches(
-        store,
-        graph,
-        raw.crossedBranchPoints,
-        activeChainIds,
-      )
-    }
-
-    return {
-      foldId: raw.foldId,
-      summaryNodeId: raw.summaryNodeId,
-      summaryTitle: raw.title,
-      summaryText: raw.summaryText,
-      slotId: raw.slotId,
-      commitTipPlacementId: raw.commitTipPlacementId,
-      stale: raw.stale,
-      totalSourceCount: raw.totalSourceCount,
-      aliveSourceCount: raw.aliveSourceCount,
-      missingSourceCount: raw.missingSourceCount,
-      changedSourceCount: raw.changedSourceCount,
-      offset: raw.offset,
-      limit: raw.limit,
-      hasMore: raw.hasMore,
-      items: raw.items,
-      crossedBranches,
-    }
   }
 
   getWorkspaceViewState(sessionId: string, hint?: WorkspaceSessionHint): {
@@ -4194,14 +3988,9 @@ export class DshContextManager {
       string,
       { tokens: number; signatureStripped?: boolean; effectiveText?: string }
     >()
-    const activeByFoldId = new Map<string, MaterializedItem>()
     for (const item of mat.items) {
-      if (item.foldId) {
-        activeByFoldId.set(item.foldId, item)
-      }
       const effectiveText =
-        item.foldId !== undefined
-        || item.kind === 'tool-exchange'
+        item.kind === 'tool-exchange'
         || item.kind === 'tool-pair'
         || item.kind === 'reasoning'
         || item.kind === 'assistant'
@@ -4271,6 +4060,24 @@ export class DshContextManager {
       }
     }
 
+    // Count external tips once for all groups, including omitted continuations.
+    const branchCounts = new Map<string, number>()
+    if (graph.activeCursor.kind === 'placement') {
+      const active = new Set<string>()
+      let id: string | null = graph.activeCursor.placementId
+      while (id && !active.has(id)) {
+        active.add(id)
+        id = graph.placements[id]?.parentId ?? null
+      }
+      const parents = new Set(Object.values(graph.placements).map(p => p.parentId))
+      for (const leaf of Object.values(graph.placements)) {
+        if (parents.has(leaf.id) || active.has(leaf.id)) continue
+        let fork = leaf.parentId
+        while (fork && !active.has(fork)) fork = graph.placements[fork]?.parentId ?? null
+        if (fork) branchCounts.set(fork, (branchCounts.get(fork) ?? 0) + 1)
+      }
+    }
+
     const buildNodeView = (
       nodeId: string,
       opts: {
@@ -4280,7 +4087,6 @@ export class DshContextManager {
         omitted?: boolean
         implicit?: boolean
         effectiveTextOverride?: string
-        foldedPlacementIds?: string[]
       } = {},
       visited = new Set<string>(),
     ): WorkspaceNodeView => {
@@ -4292,11 +4098,13 @@ export class DshContextManager {
         (opts.placementId ? activeByPlacementNode.get(`${opts.placementId}::${nodeId}`) : undefined)
         ?? activeByNode.get(nodeId)
 
+      let frozenTokens = 0
       let children: WorkspaceNodeView[] | undefined
       let estimatedTokens = activeInfo?.tokens ?? 0
 
       if (node.kind === 'container') {
         children = []
+        const frozen = new Set(node.compression?.frozenSlotIds)
         let sumTokens = 0
         const childIds = node.children ?? []
         for (let idx = 0; idx < childIds.length; idx += 1) {
@@ -4315,7 +4123,8 @@ export class DshContextManager {
           // Strip top-level placementId from nested container children so only top-level occurrence carries placementId
           const { placementId: _childPid, siblings: _childSibs, ...nestedChild } = childView
           children.push(nestedChild)
-          sumTokens += childView.estimatedTokens
+          if (childSlotId && frozen.has(childSlotId)) frozenTokens += childView.estimatedTokens
+          else sumTokens += childView.estimatedTokens
         }
         estimatedTokens = sumTokens
       } else if (estimatedTokens === 0) {
@@ -4358,7 +4167,6 @@ export class DshContextManager {
         ...(bodyFilePath !== undefined ? { bodyFilePath } : {}),
         ...(node.fileRef !== undefined ? { fileRef: node.fileRef } : {}),
         ...(node.sources !== undefined ? { sources: node.sources } : {}),
-        ...(opts.foldedPlacementIds !== undefined ? { foldedPlacementIds: opts.foldedPlacementIds } : {}),
         ...(node.model !== undefined ? { model: node.model } : {}),
         ...(node.origin !== undefined ? { origin: node.origin } : {}),
         ...(node.contentBlocks !== undefined ? { contentBlocks: node.contentBlocks } : {}),
@@ -4380,7 +4188,8 @@ export class DshContextManager {
         estimatedTokens,
         ...(activeInfo?.signatureStripped ? { signatureStripped: true } : {}),
         ...(siblings !== undefined ? { siblings } : {}),
-        ...(children !== undefined ? { children } : {}),
+        ...(children !== undefined ? { children, affectedBranchCount: opts.placementId ? branchCounts.get(opts.placementId) ?? 0 : 0 } : {}),
+        ...(node.compression ? { compression: node.compression, frozenTokens } : {}),
         body: formatBody(node.id, loaded),
       }
     }
@@ -4404,7 +4213,6 @@ export class DshContextManager {
                 ? { slotId: p.slotId }
                 : {}),
             omitted: Boolean(p?.omitted),
-            ...(p?.foldedPlacementIds !== undefined ? { foldedPlacementIds: p.foldedPlacementIds } : {}),
           }),
         )
         continue
@@ -4421,100 +4229,6 @@ export class DshContextManager {
         continue
       }
 
-      // entry.kind === 'fold': new branch-tail FoldRecord view (supports recursive pinned child folds)
-      const buildFoldWorkspaceNode = (
-        foldState: CompiledFoldState,
-        foldRec?: FoldRecord,
-        isTopLevel = false,
-      ): WorkspaceNodeView | null => {
-        const summaryNode = graph.nodes[foldState.summaryNodeId]
-        if (!summaryNode) return null
-        const summaryBody = store.getNodeBody(summaryNode.id)
-        const summaryText = summaryBody?.text ?? summaryNode.inlineText ?? ''
-        const matItem = activeByFoldId.get(foldState.foldId)
-        const estimatedTokens = matItem?.estimatedTokens ?? estimateTokens(summaryText)
-        const bodyFilePath = summaryNode.bodyFile ? join(store.dir, summaryNode.bodyFile) : undefined
-
-        const pinnedChildren: WorkspaceNodeView[] = []
-        for (const item of orderedFoldPins(foldState)) {
-          if (item.kind === 'fold') {
-            const nestedNode = buildFoldWorkspaceNode(item.state, graph.folds?.[item.state.foldId], false)
-            if (nestedNode) pinnedChildren.push(nestedNode)
-          } else {
-            const ps = item.source
-            if (!graph.nodes[ps.nodeId]) continue
-            pinnedChildren.push(buildNodeView(ps.nodeId, {
-              placementId: ps.placementId,
-              ...(ps.slotId !== undefined ? { slotId: ps.slotId } : {}),
-              omitted: false,
-            }))
-          }
-        }
-
-        const crossedBranches = this.buildFoldCrossedBranches(
-          store,
-          graph,
-          foldState.crossedBranchPoints,
-          activeChainIds,
-        )
-
-        // P5-7 / P0-2: Inherit entry fork siblings (including virtual root parentId === null)
-        // from the first surviving covered placement so folding never swallows its entry branch row.
-        let entrySiblings: WorkspaceNodeView['siblings']
-        const firstCoveredPid = foldState.coveredPlacementIds?.[0]
-        if (isTopLevel && firstCoveredPid && graph.placements[firstCoveredPid]) {
-          const sib = resolveSiblingsFast(firstCoveredPid)
-          if (sib && sib.total > 1) {
-            entrySiblings = sib
-          }
-        }
-
-        const foldView: FoldBlockView = {
-          foldId: foldState.foldId,
-          summaryNodeId: foldState.summaryNodeId,
-          slotId: foldState.slotId,
-          commitTipPlacementId: foldState.commitTipPlacementId,
-          totalSourceCount: foldState.totalSourceCount,
-          aliveSourceCount: foldState.aliveSourceCount,
-          missingSourceCount: foldState.missingSourceCount,
-          changedSourceCount: foldState.changedSourceCount,
-          stale: foldState.stale,
-          crossedBranchCount: crossedBranches.length,
-          crossedBranches,
-          pinnedChildren,
-          ...(foldState.coveredPlacementIds !== undefined
-            ? { coveredPlacementIds: [...foldState.coveredPlacementIds] }
-            : {}),
-          ...(foldRec?.childFoldIds && foldRec.childFoldIds.length > 0
-            ? { childFoldIds: [...foldRec.childFoldIds] }
-            : {}),
-        }
-
-        return {
-          slotId: foldState.slotId,
-          foldId: foldState.foldId,
-          fold: foldView,
-          nodeId: summaryNode.id,
-          kind: 'summary',
-          title: summaryNode.title,
-          pinned: Boolean(summaryNode.pinned),
-          omitted: false,
-          ...(summaryNode.managed !== undefined ? { managed: summaryNode.managed } : {}),
-          ...(summaryNode.bodyFile !== undefined ? { bodyFile: summaryNode.bodyFile } : {}),
-          ...(bodyFilePath !== undefined ? { bodyFilePath } : {}),
-          ...(summaryNode.sources !== undefined ? { sources: summaryNode.sources } : {}),
-          ...(entrySiblings !== undefined ? { siblings: entrySiblings } : {}),
-          effectiveText: summaryText,
-          updatedAt: summaryNode.updatedAt,
-          estimatedTokens,
-          body: formatBody(summaryNode.id, summaryBody),
-        }
-      }
-
-      const foldNodeView = buildFoldWorkspaceNode(entry.state, entry.fold, true)
-      if (foldNodeView) {
-        chain.push(foldNodeView)
-      }
     }
 
     // Splice implicit n_runtime_context into chain aligned with buildEffectiveMaterialization()
@@ -4992,6 +4706,9 @@ export interface RawBranchProjection {
 }
 
 export interface ProjectedOccurrence {
+  frozen?: boolean
+  childSlotPath?: string[]
+  onActivePath?: boolean
   placementId?: string
   ownerPlacementId?: string
   sliceId?: string
@@ -5017,6 +4734,9 @@ interface ProjectedOccurrenceNode {
 }
 
 export interface ContextSearchOccurrenceWithSlot extends Partial<ContextSearchOccurrence> {
+  frozen?: boolean
+  childSlotPath?: string[]
+  onActivePath?: boolean
   placementId?: string
   ownerPlacementId?: string
   sliceId?: string
@@ -5045,66 +4765,25 @@ export interface SiblingOption {
   tipPlacementId: string
 }
 
-export interface FoldCrossedBranchView {
-  forkPlacementId: string
-  forkNodeTitle: string
-  activeSiblingId?: string
-  siblings: SiblingOption[]
-  afterPinnedIndex?: number
-  ownerChildFoldId?: string
-}
-
-export interface FoldBlockView {
-  foldId: string
-  summaryNodeId: string
-  slotId: string
-  commitTipPlacementId: string
-  totalSourceCount: number
-  aliveSourceCount: number
-  missingSourceCount: number
-  changedSourceCount: number
-  stale: boolean
-  crossedBranchCount: number
-  crossedBranches: FoldCrossedBranchView[]
-  pinnedChildren: WorkspaceNodeView[]
-  coveredPlacementIds?: string[]
-  childFoldIds?: string[]
-}
-
-export interface EnrichedFoldPeekResult {
-  foldId: string
-  summaryNodeId: string
-  summaryTitle: string
-  summaryText: string
-  slotId: string
-  commitTipPlacementId: string
-  stale: boolean
-  totalSourceCount: number
-  aliveSourceCount: number
-  missingSourceCount: number
-  changedSourceCount: number
-  offset: number
-  limit: number
-  hasMore: boolean
-  items: FoldPeekItem[]
-  crossedBranches: FoldCrossedBranchView[]
-}
 
 export interface SummarizeTargetInput {
+  expectedRevision?: number
+  ownerPlacementId?: string
+  containerPath?: readonly ChildStepRef[]
+  childSteps?: readonly ChildStepRef[]
   placementIds?: readonly string[]
-  foldIds?: readonly string[]
-  targetIds?: readonly string[]
   instruction?: string
 }
 
 export type ChainNodeView = WorkspaceNodeView
 
 export interface WorkspaceNodeView {
+  compression?: { summarySlotId: string; frozenSlotIds: string[] }
+  frozenTokens?: number
+  affectedBranchCount?: number
   placementId?: string
   sliceIndex?: number
   slotId?: string
-  foldId?: string
-  fold?: FoldBlockView
   implicit?: boolean
   nodeId: string
   kind: ContextNodeKind
@@ -5117,7 +4796,6 @@ export interface WorkspaceNodeView {
   bodyFilePath?: string
   fileRef?: { path: string; mode: 'live' | 'snapshot' }
   sources?: string[]
-  foldedPlacementIds?: string[]
   model?: { provider: string; model: string }
   origin?: ContextNodeOrigin
   contentBlocks?: unknown[]

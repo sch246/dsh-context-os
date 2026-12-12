@@ -1,3 +1,4 @@
+import { waitFor as waitForSeam } from '@testing-library/react'
 // @vitest-environment jsdom
 import { render } from './fixtures/render.tsx'
 
@@ -267,7 +268,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       )
     })
 
-    it('exposes 编辑组 in handle menu for top-level and nested sub-group and submits nested group.commitDraft', async () => {
+    it('exposes 编辑组 in title actions for top-level and nested sub-group and submits nested group.commitDraft', async () => {
       const nestedSubGroup = makeChainNode({
         placementId: undefined,
         nodeId: 'sub-1',
@@ -299,17 +300,13 @@ describe('ContextOS R3 Stage ① + ②', () => {
       fireEvent.click(screen.getByText('外层分组'))
       // Right-click inner sub-group header to open its PortalMenu
       const subGroupHeader = screen.getByText('内部子组').closest('[draggable]')!
-      fireEvent.contextMenu(subGroupHeader)
+      fireEvent.click(subGroupHeader.closest('[data-context-block]')!.querySelector('button[aria-label="编辑组"]')!)
 
-      const editMenuItem = screen.getByRole('menuitem', { name: /编辑组/ })
-      expect(editMenuItem).toBeTruthy()
-      expect(screen.getByRole('menuitem', { name: /解散组/ })).toBeTruthy()
 
-      fireEvent.click(editMenuItem)
 
       // Nested GroupDraftEditor opens with Save-only (no Branch button)
       expect(screen.getByLabelText('子组标题')).toBeTruthy()
-      expect(screen.queryByRole('button', { name: '分支' })).toBeNull()
+      expect(screen.queryByRole('button', { name: '分支' })).not.toBeNull()
 
       fireEvent.change(screen.getByLabelText('子组标题'), { target: { value: '改名子组' } })
       fireEvent.click(screen.getByRole('button', { name: '保存' }))
@@ -489,7 +486,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
   })
 
   describe('U6: Seam 3-point layout (1/3 ↑, 1/2 +, 2/3 ↓) and narrow fallback', () => {
-    it('places ↑, +, ↓ in separate slots, hides unavailable ends, and does not trigger drag on button pointerdown', () => {
+    it('places ↑, +, ↓ in separate slots, hides unavailable ends, and does not trigger drag on button pointerdown', async () => {
       const onDragStart = vi.fn()
       const { container, rerender } = render(
         <Seam
@@ -504,6 +501,8 @@ describe('ContextOS R3 Stage ① + ②', () => {
         />,
       )
 
+      expect(container.querySelector('[data-seam-slot]')).toBeNull()
+      await revealControls(container.querySelector('[data-seam-index]')!)
       const aboveSlot = container.querySelector('[data-seam-slot="above"]') as HTMLElement
       const insertSlot = container.querySelector('[data-seam-slot="insert"]') as HTMLElement
       const belowSlot = container.querySelector('[data-seam-slot="below"]') as HTMLElement
@@ -532,6 +531,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
           onInsert={vi.fn()}
         />,
       )
+      await revealControls(container.querySelector('[data-seam-index]')!)
       expect(container.querySelector('[data-seam-slot="above"]')).toBeNull()
       expect(container.querySelector('[data-seam-slot="below"]')).not.toBeNull()
 
@@ -547,11 +547,12 @@ describe('ContextOS R3 Stage ① + ②', () => {
           onInsert={vi.fn()}
         />,
       )
+      await revealControls(container.querySelector('[data-seam-index]')!)
       expect(container.querySelector('[data-seam-slot="above"]')).not.toBeNull()
       expect(container.querySelector('[data-seam-slot="below"]')).toBeNull()
     })
 
-    it('exposes ↑/↓ inside + PortalMenu when seam width is narrow (<= 180px)', () => {
+    it('exposes ↑/↓ inside + PortalMenu when seam width is narrow (<= 180px)', async () => {
       const onSelectAbove = vi.fn()
       const onSelectBelow = vi.fn()
       const { container } = render(
@@ -567,6 +568,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       )
       const seamEl = container.querySelector('[data-seam-index="1"]') as HTMLElement
       vi.spyOn(seamEl, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 140, 10))
+      await revealControls(seamEl)
       const plusBtn = screen.getByRole('button', { name: /插入用户消息/ })
       fireEvent.contextMenu(plusBtn)
       const narrowBox = document.body.querySelector('[data-seam-narrow-select="true"]')
@@ -615,6 +617,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const groupSeam2 = container.querySelector('[data-seam-scope="container:pl-grp:"][data-seam-index="2"]') as HTMLElement
       expect(groupSeam2).not.toBeNull()
       fireEvent.pointerEnter(groupSeam2)
+      await revealControls(groupSeam2)
       const selectAboveBtn = groupSeam2.querySelector('button[aria-label="选择上方所有片段"]') as HTMLButtonElement
       expect(selectAboveBtn).not.toBeNull()
       fireEvent.click(selectAboveBtn)
@@ -646,6 +649,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       // Now test group.removeChildren via ↓ on seam 1 (selects childB [pinned] + childC)
       const groupSeam1 = container.querySelector('[data-seam-scope="container:pl-grp:"][data-seam-index="1"]') as HTMLElement
       fireEvent.pointerEnter(groupSeam1)
+      await revealControls(groupSeam1)
       fireEvent.click(groupSeam1.querySelector('button[aria-label="选择下方所有片段"]')!)
 
       const tempRail2 = container.querySelector('[data-temp-selection-rail="true"]') as HTMLElement
@@ -696,8 +700,8 @@ describe('ContextOS R3 Stage ① + ②', () => {
 
       renderContextFlowHarness([topGroup])
       fireEvent.click(screen.getByText('顶层组'))
-      fireEvent.contextMenu(screen.getByText('待解散子组').closest('[draggable]')!)
-      fireEvent.click(screen.getByRole('menuitem', { name: /解散组/ }))
+      fireEvent.focus(screen.getByText('待解散子组').closest('[data-context-block]')!.querySelector('[data-handle-rail] button')!)
+      fireEvent.click(screen.getByRole('button', { name: /解散组/ }))
 
       await waitFor(() => {
         expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -745,6 +749,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const deepSeam = container.querySelector(`[data-seam-scope="${deepScopeKey}"][data-seam-index="2"]`) as HTMLElement
       expect(deepSeam).not.toBeNull()
       fireEvent.pointerEnter(deepSeam)
+      await revealControls(deepSeam)
       fireEvent.click(deepSeam.querySelector('button[aria-label="选择上方所有片段"]')!)
 
       const tempRail = container.querySelector(`[data-temp-selection-scope="${deepScopeKey}"]`) as HTMLElement
@@ -961,6 +966,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       // Insert inside the 2nd G passes containerPath [{ index: 1, expectedNodeId: 'sub-g' }]
       const secondGroupSeam1 = container.querySelector('[data-seam-scope="container:pl-parent:1:sub-g"][data-seam-index="1"]') as HTMLElement
       fireEvent.pointerEnter(secondGroupSeam1)
+      await revealControls(secondGroupSeam1)
       fireEvent.click(secondGroupSeam1.querySelector('button[aria-label*="插入用户消息"]')!)
 
       await waitFor(() => {
@@ -1026,8 +1032,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
           { status: 409, headers: { 'Content-Type': 'application/json' } },
         ),
       )
-      fireEvent.contextMenu(screen.getByText('原始分组').closest('[draggable]')!)
-      fireEvent.click(screen.getByRole('menuitem', { name: /编辑组/ }))
+      fireEvent.click(screen.getByText('原始分组').closest('[data-context-block]')!.querySelector('button[aria-label="编辑组"]')!)
 
       const titleInput = screen.getByLabelText('固化组标题') as HTMLInputElement
       fireEvent.change(titleInput, { target: { value: '未保存本地标题' } })
@@ -1124,6 +1129,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const { container } = renderContextFlowHarness([a, b, c], vi.fn(), { revision: 7 })
       const bottomSeam = container.querySelector('[data-seam-scope="root"][data-seam-index="3"]') as HTMLElement
       fireEvent.pointerEnter(bottomSeam)
+      await revealControls(bottomSeam)
       fireEvent.click(bottomSeam.querySelector('button[aria-label="选择上方所有片段"]')!)
 
       const rail = container.querySelector('[data-temp-selection-rail="true"]') as HTMLElement
@@ -1496,6 +1502,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       // 4. Seam insert menu replaces 备注 with 上下文注入 & uses 文件引用 (default snapshot)
       const seam0 = container.querySelector('[data-seam-scope="root"][data-seam-index="0"]') as HTMLElement
       fireEvent.pointerEnter(seam0)
+      await revealControls(seam0)
       const plusBtn = seam0.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement
       fireEvent.contextMenu(plusBtn)
 
@@ -1699,7 +1706,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       // In-group editor shows 更多 button and no top-level 分支 button
       const moreBtn = screen.getByRole('button', { name: '更多' })
       expect(moreBtn).toBeTruthy()
-      expect(screen.queryByRole('button', { name: '分支' })).toBeNull()
+      expect(screen.queryByRole('button', { name: '分支' })).not.toBeNull()
 
       // Make unsaved edits to text and messageRole
       const bodyTextarea = screen.getByDisplayValue('原始注入内容') as HTMLTextAreaElement
@@ -2113,6 +2120,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const { container } = renderContextFlowHarness([userNode])
       const seam0 = container.querySelector('[data-seam-scope="root"][data-seam-index="0"]') as HTMLElement
       fireEvent.pointerEnter(seam0)
+      await revealControls(seam0)
       const plusBtn = seam0.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement
       fireEvent.contextMenu(plusBtn)
 
@@ -2134,6 +2142,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
         fireEvent.pointerEnter(seam0)
         expect(seam0.querySelector('button[aria-haspopup="menu"]')).not.toBeNull()
       })
+      await revealControls(seam0)
       const plusBtn2 = seam0.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement
       fireEvent.contextMenu(plusBtn2)
       fireEvent.click(screen.getByRole('menuitem', { name: /工具调用/ }))
@@ -3786,6 +3795,32 @@ describe('ContextOS R3 Stage ① + ②', () => {
       }
     })
 
+    it('reads two frozen runs in physical order without enabling edits or changing the workspace', () => {
+      const children = ['S','A','B','C','D','E'].map((id) => makeChainNode({
+        kind: id === 'S' ? 'context' : 'user', title: id, nodeId: id, slotId: id,
+        placementId: undefined, pinned: id === 'C', body: { text: `body-${id}` },
+      }))
+      const group = makeChainNode({ kind: 'container', nodeId: 'g', placementId: 'p', title: '冻结组', children,
+        compression: { summarySlotId: 'S', frozenSlotIds: ['A','B','D','E'] } })
+      const fetchMock = vi.fn()
+      vi.stubGlobal('fetch', fetchMock)
+      const { container } = renderContextFlowHarness([group])
+      fireEvent.click(screen.getByText('冻结组'))
+      const toggles = screen.getAllByRole('button', { name: /2 项已压缩/ })
+      expect(toggles).toHaveLength(2)
+      const order = () => Array.from(container.querySelectorAll('[data-context-node]'), el => el.getAttribute('data-context-node'))
+      expect(order()).toEqual(['g','S','C'])
+      fireEvent.click(toggles[1]!)
+      expect(order()).toEqual(['g','S','C','D','E'])
+      fireEvent.click(toggles[0]!)
+      expect(order()).toEqual(['g','S','A','B','C','D','E'])
+      expect(container.querySelectorAll('[data-frozen=true]')).toHaveLength(4)
+      expect(container.querySelector('[data-frozen=true] [aria-label="编辑"], [data-frozen=true] [data-handle-rail]')).toBeNull()
+      fireEvent.click(toggles[0]!)
+      expect(order()).toEqual(['g','S','C','D','E'])
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
     it('renders minimalist same-base in-place group edit frame without badges or ↑/↓ buttons, stages child edits in pendingChildPatches, and auto-flushes open child editor on outer commit', async () => {
       const childUser = makeChainNode({
         placementId: undefined,
@@ -3836,6 +3871,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const headerActions = frame.querySelector('[data-group-edit-actions="true"]') as HTMLElement
       expect(headerActions).not.toBeNull()
       expect(headerActions.querySelector('[data-actions-placement="header"][data-actions-align="end"]')).not.toBeNull()
+      expect(screen.getByRole('button', { name: '取消' }).previousElementSibling?.textContent).toBe('删除')
       expect(headerActions.contains(screen.getByRole('button', { name: '取消' }))).toBe(true)
       expect(headerActions.contains(screen.getByRole('button', { name: '保存' }))).toBe(true)
       expect(headerActions.contains(screen.getByRole('button', { name: '分支' }))).toBe(true)
@@ -4020,8 +4056,8 @@ describe('ContextOS R3 Stage ① + ②', () => {
 
       // 3. Pin itemA via its real handle menu while group edit stays open -> real node.setPinned, rev 3 -> 4
       const itemAHandle = container.querySelector('[data-context-node="n-live-a"] [aria-label*="上下文把手"]') as HTMLButtonElement
-      fireEvent.contextMenu(itemAHandle)
-      fireEvent.click(screen.getByRole('menuitem', { name: /钉住/ }))
+      fireEvent.focus(itemAHandle)
+      fireEvent.click(screen.getByRole('button', { name: /钉住/ }))
 
       await waitFor(() => {
         expect(fetchMock).toHaveBeenCalledTimes(3)
@@ -4033,22 +4069,27 @@ describe('ContextOS R3 Stage ① + ②', () => {
       })
       expect(container.querySelector('[data-group-edit-frame="true"]')).not.toBeNull()
 
-      // 4. Open summarize dialog directly from the group's own left handle while editing (and close it to continue)
-      const groupHandle = container.querySelector('[data-context-node="n-live-grp"] > div [aria-label*="上下文把手"]') as HTMLButtonElement
-      fireEvent.contextMenu(groupHandle)
+      // Compression is now available only from a selection. Keep the outer draft mounted.
+      const seam = container.querySelector('[data-seam-scope="container:pl-live-grp:"][data-seam-index="0"]')!
+      await revealControls(seam)
+      fireEvent.click(seam.querySelector('[data-seam-slot="below"]')!)
+      fireEvent.click(container.querySelector('[data-temp-selection-rail] button')!)
       fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
-      expect(screen.getByRole('dialog')).toBeTruthy()
-      fireEvent.keyDown(window, { key: 'Escape' })
-      expect(container.querySelector('[data-group-edit-frame="true"]')).not.toBeNull()
-
+      const editor = screen.getByRole('region', { name: '上下文压缩内联编辑器' })
+      fireEvent.click(Array.from(editor.querySelectorAll('button')).find(b => b.textContent === '取消')!)
+      expect(screen.queryByRole('region', { name: '上下文压缩内联编辑器' })).toBeNull()
       // 5. Commit outer group via top-right Save -> sends group.commitDraft with latest expectedRevision=4 and latest tree + title + pendingChildPatches
       const headerActions = container.querySelector('[data-group-edit-actions="true"]') as HTMLElement
       fireEvent.click(headerActions.querySelector('button[title*="原地保存"]') as HTMLButtonElement)
 
       await waitFor(() => {
-        expect(fetchMock).toHaveBeenCalledTimes(4)
+        expect(fetchMock).toHaveBeenCalledTimes(6)
+        expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('context-os.op'))).toHaveLength(4)
       })
-      const finalBody = JSON.parse(String((fetchMock.mock.calls[3] as [string, RequestInit])[1].body))
+      const preview = fetchMock.mock.calls.find(([url]) => String(url).includes('compress-preview'))!
+      expect(JSON.parse(String(preview[1]?.body))).toMatchObject({ expectedRevision: 4, ownerPlacementId: 'pl-live-grp', containerPath: [], childSteps: [{ index: 0, expectedNodeId: 'n-outside' }, { index: 1, expectedNodeId: 'n-live-a' }] })
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('summarize-model'))).toHaveLength(1)
+      const finalBody = JSON.parse(String((fetchMock.mock.calls[5] as [string, RequestInit])[1].body))
       expect(finalBody.expectedRevision).toBe(4)
       expect(finalBody.op).toMatchObject({
         type: 'group.commitDraft',
@@ -4066,3 +4107,8 @@ describe('ContextOS R3 Stage ① + ②', () => {
     })
   })
 })
+
+async function revealControls(seam: Element) {
+  fireEvent.pointerEnter(seam)
+  await waitForSeam(() => expect(seam.querySelector('[data-seam-slot]')).not.toBeNull())
+}

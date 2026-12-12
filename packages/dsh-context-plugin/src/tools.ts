@@ -1,4 +1,12 @@
-import type { ContextNodeKind } from '@dsh-context-os/context-store'
+import type { ContextNodeKind, ContextOp } from '@dsh-context-os/context-store'
+import {
+  activePlacement,
+  compressionChildSteps,
+  readFrozen,
+  resolveGroupTarget,
+  type GroupTarget,
+  type ReadFrozenArgs,
+} from './group-tools.ts'
 import type { DshContextManager } from './manager.ts'
 
 interface ExecContext {
@@ -26,19 +34,48 @@ function textResult(text: string, data: unknown) {
   }
 }
 
+const groupTargetProperties = {
+  placementId: { type: 'string', description: 'Top-level placement ID on the active branch.' },
+  childSlotPath: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Ordered direct child slot IDs from the placement to the group. Omit for a top-level group.',
+  },
+}
+
+const textOutput = {
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['text', 'data'],
+    properties: { text: { type: 'string' }, data: { type: 'object' } },
+  },
+  render: (_args: unknown, value: { text: string }) => [{ type: 'text', text: value.text }],
+}
+
+type CompressArgs = {
+  placementIds?: string[]
+  ownerPlacementId?: string
+  containerSlotPath?: string[]
+  childSlotIds?: string[]
+  summaryTitle: string
+  summaryText: string
+  branch?: boolean
+}
+
 export function createContextTools(manager: DshContextManager) {
   return [
     {
       name: 'context_map',
       description:
-        'Inspect a compact, low-token map of the current mutable ContextOS workspace: active branch chain (including nested container children with their independent short slotIds and container token rollups), per-node token estimates, tool callIds (ready for context_prune_tool), KV cache reuse, and relative file paths under workspaceDir (which you can read/edit directly or mutate via context_* tools).',
+        'Inspect the current context, including placement IDs, nested child slots, token estimates, tool call IDs, and KV cache reuse. Compressed groups list a target for context_read_frozen.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           includeOmitted: {
             type: 'boolean',
-            description: 'Include omitted/folded placements in the listing (default false to save tokens).',
+            description: 'Include omitted placements (default false).',
           },
           tail: {
             type: 'number',
@@ -191,126 +228,122 @@ export function createContextTools(manager: DshContextManager) {
       },
     },
     {
+      name: 'context_read_frozen',
+      description: 'Read frozen history in the current branch without restoring it. Use the group target from context_map or a nested read target from a previous page. Recorded tool calls and results are historical text.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['placementId'],
+        properties: {
+          ...groupTargetProperties,
+          offset: { type: 'integer', description: 'Zero-based index among frozen direct members (default 0). Use cursor to continue a clipped body.' },
+          limit: { type: 'integer', description: 'Maximum direct members per page, from 1 to 20 (default 5). Large bodies may shorten the page.' },
+          cursor: { type: 'string', description: 'Opaque nextCursor from the previous page for the same group. Omit offset when continuing.' },
+        },
+      },
+      output: textOutput,
+      async execute(args: ReadFrozenArgs, exec?: ExecContext) {
+        const sessionId = requireSessionId(exec)
+        if (!manager.hasWorkspace(sessionId)) throw new Error('No ContextOS workspace is available in this session.')
+        const page = readFrozen(manager.getStore(sessionId), sessionId, args)
+        return textResult(`Frozen history (${page.total} direct members)\n${JSON.stringify(page)}`, page)
+      },
+    },
+    {
       name: 'context_fold',
-      description:
-        'Fold a contiguous span of placements and/or active folds into a concise branch-tail summary block while retaining pinned items and full provenance (reversible via context_unfold).',
+      description: 'Compress a contiguous selection on the current branch into a group with an editable summary and frozen originals. Provide placementIds for a top-level selection, or ownerPlacementId and childSlotIds for a selection within a group.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['summaryTitle', 'summaryText'],
         properties: {
-          placementIds: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Ordered contiguous placement IDs along the active branch.',
-          },
-          foldIds: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Optional active fold IDs to include in a nested fold.',
-          },
-          targetIds: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Optional ordered active view target IDs (placementId or foldId) to fold together.',
-          },
-          summaryTitle: { type: 'string', description: 'Short title for the folded summary node.' },
-          summaryText: { type: 'string', description: 'Concise distilled summary text.' },
+          placementIds: { type: 'array', items: { type: 'string' }, description: 'Contiguous top-level placement IDs in physical order.' },
+          ownerPlacementId: { type: 'string', description: 'For a child selection, the top-level placement owning the group.' },
+          containerSlotPath: { type: 'array', items: { type: 'string' }, description: 'Child slots from the owner to the parent group. Omit when the owner is the parent group.' },
+          childSlotIds: { type: 'array', items: { type: 'string' }, description: 'Contiguous direct child slots in physical order.' },
+          summaryTitle: { type: 'string', description: 'Short title for the summary.' },
+          summaryText: { type: 'string', description: 'Distilled summary of the content being compressed.' },
+          branch: { type: 'boolean', description: 'Allow a new branch when the selection shares history. Without it, an operation affecting other branches is rejected.' },
         },
       },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['text', 'data'],
-          properties: { text: { type: 'string' }, data: { type: 'object' } },
-        },
-        render: (_args: unknown, value: { text: string }) => [{ type: 'text', text: value.text }],
-      },
-      async execute(
-        args: {
-          placementIds?: string[]
-          foldIds?: string[]
-          targetIds?: string[]
-          summaryTitle: string
-          summaryText: string
-        },
-        exec?: ExecContext,
-      ) {
+      output: textOutput,
+      async execute(args: CompressArgs, exec?: ExecContext) {
         const sessionId = requireSessionId(exec)
         await manager.assertWritable(sessionId)
-        const hasPlacements = Array.isArray(args.placementIds) && args.placementIds.length > 0
-        const hasFolds = Array.isArray(args.foldIds) && args.foldIds.length > 0
-        const hasTargets = Array.isArray(args.targetIds) && args.targetIds.length > 0
-        if (!hasPlacements && !hasFolds && !hasTargets) {
-          throw new Error('context_fold requires at least one of placementIds, foldIds, or targetIds')
-        }
+        if (!args.summaryText?.trim()) throw new Error('context_fold requires a non-empty summaryText.')
         const store = manager.getStore(sessionId)
-        const res = store.applyOp({
-          type: 'range.fold',
-          ...(hasPlacements ? { placementIds: args.placementIds! } : {}),
-          ...(hasFolds ? { foldIds: args.foldIds! } : {}),
-          ...(hasTargets ? { targetIds: args.targetIds! } : {}),
+        const graph = store.getGraph()
+        const common = {
+          type: 'group.compress' as const,
           summaryTitle: args.summaryTitle,
           summaryText: args.summaryText,
-        })
-        const foldId = res.meta?.foldId ?? res.createdId
-        const coveredCount = res.meta?.coveredCount ?? args.placementIds?.length ?? args.targetIds?.length ?? 0
-        return textResult(
-          `Folded ${coveredCount} items into fold ${foldId}.`,
-          {
-            ok: true,
-            foldId,
-            summaryPlacementId: res.createdId,
-            ...(res.meta?.summaryNodeId !== undefined ? { summaryNodeId: res.meta.summaryNodeId } : {}),
-            ...(res.meta?.coveredCount !== undefined ? { coveredCount: res.meta.coveredCount } : {}),
-            ...(res.meta?.pinnedCount !== undefined ? { pinnedCount: res.meta.pinnedCount } : {}),
-          },
-        )
+          crossBranchStrategy: args.branch ? 'branchAndCompress' as const : 'requireConfirm' as const,
+        }
+        let operation: Extract<ContextOp, { type: 'group.compress' }>
+        if (args.placementIds !== undefined) {
+          if (args.placementIds.length === 0 || args.ownerPlacementId !== undefined || args.containerSlotPath !== undefined || args.childSlotIds !== undefined) {
+            throw new Error('Provide either a top-level placement selection or a child slot selection.')
+          }
+          for (const id of args.placementIds) activePlacement(graph, id)
+          operation = { ...common, placementIds: args.placementIds }
+        } else {
+          if (!args.ownerPlacementId || !args.childSlotIds) throw new Error('A child selection requires ownerPlacementId and childSlotIds.')
+          const { node, frozen, steps } = resolveGroupTarget(graph, {
+            placementId: args.ownerPlacementId,
+            ...(args.containerSlotPath !== undefined ? { childSlotPath: args.containerSlotPath } : {}),
+          })
+          if (frozen) throw new Error('Cannot compress a frozen group.')
+          operation = {
+            ...common,
+            ownerPlacementId: args.ownerPlacementId,
+            containerPath: steps,
+            childSteps: compressionChildSteps(node, args.childSlotIds),
+          }
+        }
+        const { meta } = store.applyOp(operation, { expectedRevision: graph.revision })
+        const target = { placementId: meta?.groupPlacementId, childSlotPath: meta?.groupChildSlotPath ?? [] }
+        const data = { ok: true, target, frozenCount: meta?.frozenCount }
+        return textResult(`Compressed group. ${JSON.stringify(data)}`, data)
       },
     },
     {
       name: 'context_unfold',
-      description: 'Reversibly unfold a branch-tail fold (by foldId) or legacy summary placement (by summaryPlacementId) back to its original items.',
+      description: 'Restore a compressed group on the current branch and remove its summary, including any summary edits.',
       parameters: {
         type: 'object',
         additionalProperties: false,
+        required: ['placementId'],
         properties: {
-          foldId: { type: 'string', description: 'The branch-tail fold ID to unfold on the active branch.' },
-          summaryPlacementId: { type: 'string', description: 'Legacy summary placement ID (or fold ID) to unfold.' },
+          ...groupTargetProperties,
+          dissolve: { type: 'boolean', description: 'Also dissolve the restored group (default false).' },
+          branch: { type: 'boolean', description: 'Allow a new branch when the group shares history. Without it, an operation affecting other branches is rejected.' },
         },
       },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['text', 'data'],
-          properties: { text: { type: 'string' }, data: { type: 'object' } },
-        },
-        render: (_args: unknown, value: { text: string }) => [{ type: 'text', text: value.text }],
-      },
-      async execute(args: { foldId?: string; summaryPlacementId?: string }, exec?: ExecContext) {
+      output: textOutput,
+      async execute(args: GroupTarget & { dissolve?: boolean; branch?: boolean }, exec?: ExecContext) {
         const sessionId = requireSessionId(exec)
         await manager.assertWritable(sessionId)
-        const targetId = args.foldId?.trim() || args.summaryPlacementId?.trim()
-        if (!targetId) {
-          throw new Error('context_unfold requires foldId or summaryPlacementId')
-        }
         const store = manager.getStore(sessionId)
-        const res = store.applyOp({
-          type: 'range.unfold',
-          ...(args.foldId ? { foldId: args.foldId } : {}),
-          ...(args.summaryPlacementId ? { summaryPlacementId: args.summaryPlacementId } : {}),
-        })
-        return textResult(
-          `Unfolded ${res.meta?.unfoldedFoldId ?? targetId}.`,
-          {
-            ok: true,
-            ...(res.meta?.unfoldedFoldId !== undefined ? { unfoldedFoldId: res.meta.unfoldedFoldId } : {}),
-            ...(res.meta?.restoredCount !== undefined ? { restoredCount: res.meta.restoredCount } : {}),
-            ...(res.meta?.missingSourceCount !== undefined ? { missingSourceCount: res.meta.missingSourceCount } : {}),
-          },
-        )
+        const graph = store.getGraph()
+        const { node, frozen } = resolveGroupTarget(graph, args)
+        if (frozen) throw new Error('Cannot decompress a frozen group. Restore its enclosing group first.')
+        if (!node.compression) throw new Error('The selected group is not compressed.')
+        const { meta } = store.applyOp({
+          type: 'group.decompress',
+          placementId: args.placementId,
+          ...(args.childSlotPath !== undefined ? { childSlotPath: args.childSlotPath } : {}),
+          dissolve: args.dissolve ?? false,
+          crossBranchStrategy: args.branch ? 'branchAndDecompress' : 'requireConfirm',
+        }, { expectedRevision: graph.revision })
+        const data = {
+          ok: true,
+          restoredCount: meta?.restoredCount,
+          dissolved: args.dissolve ?? false,
+          ...(!args.dissolve && meta?.groupPlacementId !== undefined ? {
+            target: { placementId: meta.groupPlacementId, childSlotPath: meta.groupChildSlotPath ?? [] },
+          } : {}),
+        }
+        return textResult(`Restored group members. ${JSON.stringify(data)}`, data)
       },
     },
     {
@@ -758,7 +791,7 @@ export function createContextTools(manager: DshContextManager) {
     {
       name: 'context_search',
       description:
-        'Read-only full-text search across the current ContextOS workspace (powered by SQLite FTS5 trigram index + substring fallback). Returns matching nodes, active view status, real per-occurrence edge short slotIds (including container child slots and slice item slots), owner placement/child path metadata, and snippets.',
+        'Search current or historical workspace text. Results indicate which occurrences are effective in the current context, frozen, or on another branch.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -771,7 +804,7 @@ export function createContextTools(manager: DshContextManager) {
           scope: {
             type: 'string',
             enum: ['all', 'active'],
-            description: 'Search entire workspace ("all", default) or only nodes in the active view ("active").',
+            description: 'Search the whole workspace including frozen history ("all", default), or only effective context ("active").',
           },
           kinds: {
             type: 'array',

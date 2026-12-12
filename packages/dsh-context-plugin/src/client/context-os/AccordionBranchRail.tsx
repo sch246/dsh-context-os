@@ -6,14 +6,12 @@
  *   centered on a shared vertical axis.
  * - 3-tier bar hierarchy (no :hover specificity inversion):
  *   off-screen resting (0.6x faint) < in-viewport band (0.76x tertiary) < reading anchor (0.86x secondary)
- *   < direct rail hover or middle-flow linked hover (1.0x crisp primary) < selection / gold fold coverage.
+ *   < direct rail hover or middle-flow linked hover (1.0x crisp primary) < selection.
  * - Viewport-bounded accordion with smooth rAF height/opacity segment transitions (no scroll layout jumps)
  *   and dual-layer scroll caps:
  *   1. Inner expanded zone shares native TurnNavigator's height cap; bars fade under a dynamic mask
  *      while inner branch dots float above the mask and snap flush to top/bottom edges.
  *   2. Outer secondary scroller engages only when outer dots + inner zone exceed the outer cap.
- * - Zero-height horizontal gold seams positioned at each fold/draft's true commit boundary
- *   (`commitTipPlacementId` / post-coverage end), showing at a glance which upstream forks affect it.
  * - Double-clicking any user bar selects its entire highlighted contiguous flow range via `selectFlowRange`.
  * - Monotonic zero-flash branch switch animation driven solely by the shared `BranchSwitchCoordinator`.
  */
@@ -32,7 +30,6 @@ import {
 import {
   EMPTY_VIEWPORT_RANGE,
   useContextHighlight,
-  type DraftFoldHighlight,
   type ViewportVisibleRange,
 } from './highlight.ts'
 import type { TurnRailItem } from './host-kit.tsx'
@@ -80,17 +77,6 @@ interface InnerForkEntry {
   readonly fork: RailForkAtom
   readonly rowIndex: number
   readonly dotIndex: number
-}
-
-interface GoldSeamSpec {
-  readonly key: string
-  readonly kind: 'fold' | 'draft'
-  readonly zone: 'topOuter' | 'inner' | 'bottomOuter' | 'column'
-  readonly naturalY: number
-  readonly topoOrder: number
-  /** For inner seams, DOM reference atom IDs so the seam glides seamlessly during segment accordion animation. */
-  readonly afterAtomId: string | null
-  readonly beforeAtomId: string | null
 }
 
 interface ZoneRange {
@@ -147,7 +133,6 @@ function viewportRangeEquals(a: ViewportVisibleRange, b: ViewportVisibleRange): 
     && setsEqual(a.occurrenceKeys, b.occurrenceKeys)
     && setsEqual(a.placementIds, b.placementIds)
     && setsEqual(a.forkPlacementIds, b.forkPlacementIds)
-    && setsEqual(a.foldIds, b.foldIds)
   )
 }
 
@@ -160,9 +145,6 @@ function isBarInViewport(bar: RailBarAtom, vp: ViewportVisibleRange): boolean {
   for (const pid of bar.span.placementIds) {
     if (vp.placementIds.has(pid)) return true
   }
-  for (const fid of bar.span.foldIds) {
-    if (vp.foldIds.has(fid)) return true
-  }
   return false
 }
 
@@ -174,109 +156,7 @@ function isForkInViewport(fork: RailForkAtom, vp: ViewportVisibleRange): boolean
   for (const pid of fork.span.placementIds) {
     if (vp.placementIds.has(pid)) return true
   }
-  for (const fid of fork.span.foldIds) {
-    if (vp.foldIds.has(fid)) return true
-  }
   return false
-}
-
-/**
- * Resolve draft fold seam to its real branch-tail commit boundary (`commitTipPlacementId` end,
- * or fallback to the trailing end of its covered range) so it matches committed fold gold seams.
- */
-function resolveDraftTopoOrder(
-  draft: DraftFoldHighlight,
-  model: AccordionRailModel,
-): number | null {
-  let maxEndTopo = Number.NEGATIVE_INFINITY
-  if (draft.commitTipPlacementId) {
-    const tipEnd = model.endTopoOrderByPlacementId.get(draft.commitTipPlacementId)
-    if (tipEnd !== undefined) maxEndTopo = tipEnd
-  }
-  for (const occ of draft.coveredOccurrenceKeys) {
-    const t = model.endTopoOrderByOccurrenceKey.get(occ) ?? model.topoOrderByOccurrenceKey.get(occ)
-    if (t !== undefined && t > maxEndTopo) maxEndTopo = t
-  }
-  for (const pid of draft.coveredPlacementIds) {
-    const t = model.endTopoOrderByPlacementId.get(pid) ?? model.topoOrderByPlacementId.get(pid)
-    if (t !== undefined && t > maxEndTopo) maxEndTopo = t
-  }
-  for (const fid of draft.coveredFoldIds) {
-    const t = model.endTopoOrderByFoldId.get(fid) ?? model.topoOrderByFoldId.get(fid)
-    if (t !== undefined && t > maxEndTopo) maxEndTopo = t
-  }
-  return Number.isFinite(maxEndTopo) ? maxEndTopo : null
-}
-
-function locateSeamZoneAndY(
-  seamTopoOrder: number,
-  topOuterForks: readonly RailForkAtom[],
-  innerItems: readonly InnerRailItem[],
-  bottomOuterForks: readonly RailForkAtom[],
-): {
-  readonly zone: GoldSeamSpec['zone']
-  readonly naturalY: number
-  readonly afterAtomId: string | null
-  readonly beforeAtomId: string | null
-} {
-  if (topOuterForks.length === 0 && innerItems.length === 0 && bottomOuterForks.length === 0) {
-    return { zone: 'column', naturalY: 4, afterAtomId: null, beforeAtomId: null }
-  }
-
-  for (let i = 0; i < topOuterForks.length; i += 1) {
-    if (topOuterForks[i]!.topoOrder > seamTopoOrder) {
-      return { zone: 'topOuter', naturalY: i * PITCH_PX, afterAtomId: null, beforeAtomId: null }
-    }
-  }
-
-  if (innerItems.length > 0) {
-    if (seamTopoOrder < innerItems[0]!.atom.topoOrder) {
-      return {
-        zone: 'inner',
-        naturalY: 0,
-        afterAtomId: innerItems[0]!.atom.id,
-        beforeAtomId: null,
-      }
-    }
-    for (let i = 0; i < innerItems.length; i += 1) {
-      if (innerItems[i]!.atom.topoOrder > seamTopoOrder) {
-        return {
-          zone: 'inner',
-          naturalY: i * PITCH_PX,
-          afterAtomId: innerItems[i]!.atom.id,
-          beforeAtomId: i > 0 ? innerItems[i - 1]!.atom.id : null,
-        }
-      }
-    }
-    if (bottomOuterForks.length === 0) {
-      return {
-        zone: 'inner',
-        naturalY: innerItems.length * PITCH_PX,
-        afterAtomId: null,
-        beforeAtomId: innerItems[innerItems.length - 1]!.atom.id,
-      }
-    }
-  } else if (bottomOuterForks.length === 0) {
-    return {
-      zone: 'topOuter',
-      naturalY: topOuterForks.length * PITCH_PX,
-      afterAtomId: null,
-      beforeAtomId: null,
-    }
-  }
-
-  for (let i = 0; i < bottomOuterForks.length; i += 1) {
-    if (bottomOuterForks[i]!.topoOrder > seamTopoOrder) {
-      return { zone: 'bottomOuter', naturalY: i * PITCH_PX, afterAtomId: null, beforeAtomId: null }
-    }
-  }
-
-  return {
-    zone: 'bottomOuter',
-    naturalY: bottomOuterForks.length * PITCH_PX,
-    afterAtomId: null,
-    beforeAtomId: null,
-  }
 }
 
 function scrollChildIntoViewMinimal(
@@ -338,7 +218,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
   const branchZoneLockRef = useRef<ZoneLockSnapshot | null>(null)
   const innerDotSlotRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const innerAtomElRefs = useRef<Map<string, HTMLDivElement>>(new Map())
-  const innerSeamElRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const segmentBandRefs = useRef<Map<number, HTMLDivElement>>(new Map())
 
   // rAF accordion animation state across scroll-driven segment expand/collapse
@@ -360,17 +239,13 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       reconciledItems,
       ...(turnByOccurrenceKey ? { turnByOccurrenceKey } : {}),
       nativeRailItems,
-      expandedFoldIds: highlightState.expandedFoldIds,
-      expandedPinnedPlacementIds: highlightState.expandedPinnedPlacementIds,
-      expandedPinnedGroupFoldIds: highlightState.expandedPinnedGroupFoldIds,
+      visibleUsers: highlightState.visibleUsers,
     }),
     [
       reconciledItems,
       turnByOccurrenceKey,
       nativeRailItems,
-      highlightState.expandedFoldIds,
-      highlightState.expandedPinnedPlacementIds,
-      highlightState.expandedPinnedGroupFoldIds,
+      highlightState.visibleUsers,
     ],
   )
 
@@ -380,7 +255,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     return map
   }, [nativeRailItems])
 
-  // Observe visible middle-flow blocks (incl. Level-2 expanded pinned items) & branch rows
+  // Observe visible middle-flow blocks (including visible group members) & branch rows
   // on the real outer `[data-conversation-scroll]` container so scroll events & viewport bounds are exact.
   useEffect(() => {
     const column = flowColumnRef.current
@@ -414,7 +289,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       const occurrenceKeys = new Set<string>()
       const placementIds = new Set<string>()
       const forkPlacementIds = new Set<string>()
-      const foldIds = new Set<string>()
 
       let anchorOccurrenceKey: string | null = null
       let bestBlockDist = Number.POSITIVE_INFINITY
@@ -424,15 +298,14 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       const blockEls = column.querySelectorAll<HTMLElement>('[data-context-block]')
       for (const el of blockEls) {
         const parentBlock = el.parentElement?.closest('[data-context-block]')
-        const isPinnedInFold = parentBlock !== null && el.closest('[data-fold-pinned-item]') !== null
-        if (parentBlock !== null && !isPinnedInFold) continue
+        if (parentBlock && el.dataset.contextKind !== 'user') continue
         const rect = el.getBoundingClientRect()
         if (rect.height <= 0) continue
         if (rect.bottom <= viewTop + 2 || rect.top >= viewBottom - 2) continue
         const occKey = el.dataset.contextBlock
         if (occKey) {
           occurrenceKeys.add(occKey)
-          if (!isPinnedInFold) {
+          {
             const center = (rect.top + rect.bottom) / 2
             const dist = Math.abs(center - readingCenter)
             if (dist < bestBlockDist) {
@@ -443,8 +316,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         }
         const pid = el.dataset.placementId
         if (pid) placementIds.add(pid)
-        const fid = el.dataset.foldId
-        if (fid) foldIds.add(fid)
       }
 
       const forkEls = column.querySelectorAll<HTMLElement>('[data-fork-placement-id]')
@@ -468,7 +339,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         occurrenceKeys,
         placementIds,
         forkPlacementIds,
-        foldIds,
         anchorOccurrenceKey,
         anchorForkPlacementId,
       }
@@ -501,9 +371,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     reconciledItems,
     model.branchSignature,
     branchSwitch?.phase,
-    highlightState.expandedFoldIds,
-    highlightState.expandedPinnedPlacementIds,
-    highlightState.expandedPinnedGroupFoldIds,
+    highlightState.visibleUsers,
   ])
 
   // Target expanded segment range [startSeg, endSeg]:
@@ -708,61 +576,8 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     return null
   }, [highlightState.viewport.anchorOccurrenceKey, innerItems])
 
-  // Zero-height gold seam anchors (hovered fold block + active inline compression draft)
-  const goldSeams = useMemo<readonly GoldSeamSpec[]>(() => {
-    const result: GoldSeamSpec[] = []
-    const hover = highlightState.linkedHover
-    if (hover && hover.kind === 'fold') {
-      const anchor = model.foldAnchorById.get(hover.foldId)
-      const topo = anchor?.topoOrder ?? model.topoOrderByFoldId.get(hover.foldId)
-      if (topo !== undefined) {
-        const loc = locateSeamZoneAndY(topo, topOuterForks, innerItems, bottomOuterForks)
-        result.push({
-          key: `fold:${hover.foldId}`,
-          kind: 'fold',
-          zone: loc.zone,
-          naturalY: loc.naturalY,
-          topoOrder: topo,
-          afterAtomId: loc.afterAtomId,
-          beforeAtomId: loc.beforeAtomId,
-        })
-      }
-    }
-    const draft = highlightState.draftFold
-    if (draft) {
-      const topo = resolveDraftTopoOrder(draft, model)
-      if (topo !== null) {
-        const loc = locateSeamZoneAndY(topo, topOuterForks, innerItems, bottomOuterForks)
-        result.push({
-          key: 'draft',
-          kind: 'draft',
-          zone: loc.zone,
-          naturalY: loc.naturalY,
-          topoOrder: topo,
-          afterAtomId: loc.afterAtomId,
-          beforeAtomId: loc.beforeAtomId,
-        })
-      }
-    }
-    return result
-  }, [
-    highlightState.linkedHover,
-    highlightState.draftFold,
-    model,
-    topOuterForks,
-    innerItems,
-    bottomOuterForks,
-  ])
-
-  const innerGoldSeams = useMemo(() => goldSeams.filter((s) => s.zone === 'inner'), [goldSeams])
-  const topOuterGoldSeams = useMemo(() => goldSeams.filter((s) => s.zone === 'topOuter'), [goldSeams])
-  const bottomOuterGoldSeams = useMemo(() => goldSeams.filter((s) => s.zone === 'bottomOuter'), [goldSeams])
-  const columnGoldSeams = useMemo(() => goldSeams.filter((s) => s.zone === 'column'), [goldSeams])
-
   const innerForksRef = useRef<readonly InnerForkEntry[]>(innerForks)
   innerForksRef.current = innerForks
-  const innerGoldSeamsRef = useRef<readonly GoldSeamSpec[]>(innerGoldSeams)
-  innerGoldSeamsRef.current = innerGoldSeams
 
   const updateOuterFade = useCallback(() => {
     const el = outerScrollerRef.current
@@ -775,8 +590,8 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     setOuterFade((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }))
   }, [])
 
-  // 0-latency synchronous DOM positioning for unmasked inner fork dots + dynamic bar edge mask + inner gold seams.
-  // Reads real DOM `offsetTop` of each placeholder/atom so dots & gold seams glide in lockstep with rAF segment animations.
+  // 0-latency synchronous DOM positioning for unmasked inner fork dots + dynamic bar edge mask.
+  // Reads real DOM `offsetTop` of each placeholder/atom so dots glide in lockstep with rAF segment animations.
   const syncInnerOverlay = useCallback(() => {
     const scroller = innerScrollerRef.current
     if (!scroller) return
@@ -851,43 +666,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     scroller.style.maskImage = mask
     ;(scroller.style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage = mask
 
-    for (const seam of innerGoldSeamsRef.current) {
-      const seamEl = innerSeamElRefs.current.get(seam.key)
-      if (!seamEl) continue
-
-      let liveNaturalY = seam.naturalY
-      if (contentRect !== null) {
-        const afterEl = seam.afterAtomId ? innerAtomElRefs.current.get(seam.afterAtomId) : undefined
-        const beforeEl = seam.beforeAtomId ? innerAtomElRefs.current.get(seam.beforeAtomId) : undefined
-        if (afterEl) {
-          liveNaturalY = afterEl.getBoundingClientRect().top - contentRect.top
-        } else if (beforeEl) {
-          liveNaturalY = beforeEl.getBoundingClientRect().bottom - contentRect.top
-        }
-      }
-
-      const rawY = liveNaturalY - scrollTop
-      let minSeamY = Math.max(1, topClear)
-      let maxSeamY = Math.max(minSeamY, viewHeight - Math.max(1, bottomClear))
-
-      for (let k = 0; k < topPinned; k += 1) {
-        if (seam.topoOrder < forksList[k]!.fork.topoOrder) {
-          minSeamY = Math.max(1, dotClampedY[k]!)
-          maxSeamY = Math.max(minSeamY, maxSeamY)
-          break
-        }
-      }
-      for (let k = K - bottomPinned; k < K; k += 1) {
-        if (k >= 0 && seam.topoOrder > forksList[k]!.fork.topoOrder) {
-          maxSeamY = Math.min(viewHeight - 1, Math.max(maxSeamY, dotClampedY[k]! + PITCH_PX))
-        }
-      }
-
-      const clampedY = Math.max(minSeamY, Math.min(maxSeamY, rawY))
-      const isClamped = rawY < minSeamY - 1 || rawY > maxSeamY + 1
-      seamEl.style.top = `${clampedY}px`
-      seamEl.classList.toggle(css.goldSeamClamped ?? '', isClamped)
-    }
   }, [])
 
   // Smooth rAF segment accordion transition driver (zero layout jump on cross-fork scrolling)
@@ -1150,11 +928,11 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     updateOuterFade,
   ])
 
-  // Also re-sync overlay when gold seams or outer fork counts change without segment transitions
+  // Also re-sync overlay when outer fork counts change without segment transitions
   useLayoutEffect(() => {
     syncInnerOverlay()
     updateOuterFade()
-  }, [syncInnerOverlay, updateOuterFade, innerGoldSeams, topOuterForks.length, bottomOuterForks.length])
+  }, [syncInnerOverlay, updateOuterFade, topOuterForks.length, bottomOuterForks.length])
 
   useEffect(() => {
     const inner = innerScrollerRef.current
@@ -1303,13 +1081,10 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     return hit ? hit.topoOrder : null
   }, [branchSwitch, model.forks])
 
-  // Hide rail only when trivially single-item with zero forks, zero folds, and no active draft
-  const hasAnyFold = model.foldAnchors.length > 0
+  // Hide rail only when trivially single-item with zero forks, no nested bars
   if (
     model.totalBars < 2
     && model.totalForks === 0
-    && !hasAnyFold
-    && highlightState.draftFold === null
   ) {
     return null
   }
@@ -1319,7 +1094,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
   const railWidthPx = model.totalForks === 0 ? 28 : Math.max(28, (effectiveWing * 2 + 1) * PITCH_PX + 2)
 
   const hover = highlightState.linkedHover
-  const draft = highlightState.draftFold
   const selection = highlightState.selection
   const vp = highlightState.viewport
 
@@ -1343,20 +1117,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     }
 
     const inViewport = isForkInViewport(fork, vp)
-    const inFoldHover =
-      hover !== null
-      && hover.kind === 'fold'
-      && (
-        fork.coveredByFoldIds.includes(hover.foldId)
-        || Boolean(hover.crossedForkIds?.has(fork.forkPlacementId))
-      )
-    const inDraft =
-      draft !== null
-      && (
-        draft.crossedForkIds.has(fork.forkPlacementId)
-        || fork.coveredByFoldIds.some((fid) => draft.coveredFoldIds.has(fid))
-      )
-    const isGold = inFoldHover || inDraft
     const isFlowLinkedHover =
       hover !== null
       && hover.source === 'flow'
@@ -1367,7 +1127,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
           (hover.occurrenceKey !== undefined && fork.span.occurrenceKeys.includes(hover.occurrenceKey))
           || (hover.placementId !== undefined && fork.span.placementIds.includes(hover.placementId))
         ))
-        || inFoldHover
       )
     const isHovered = hoveredForkId === fork.forkPlacementId || isFlowLinkedHover
 
@@ -1381,7 +1140,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         kind: 'range',
         occurrenceKeys: new Set(fork.span.occurrenceKeys),
         placementIds: new Set(fork.span.placementIds),
-        foldIds: new Set(fork.span.foldIds),
         forkPlacementIds: forkIds,
       })
     }
@@ -1393,14 +1151,12 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
           css.forkRow,
           inViewport ? css.forkRowViewport : '',
           isHovered ? css.forkRowHover : '',
-          isGold ? css.forkRowGold : '',
           isSwitchTarget ? css.forkRowSwitching : '',
           subtreeClass,
         ].filter(Boolean).join(' ')}
         data-rail-fork={fork.forkPlacementId}
         data-rail-viewport={inViewport ? 'true' : undefined}
         data-rail-linked-hover={isHovered ? 'true' : undefined}
-        data-rail-gold={isGold ? 'true' : undefined}
         onPointerEnter={(e) => {
           setHoveredForkId(fork.forkPlacementId)
           showPreviewForElement(e.currentTarget, fork.forkTitle || '分叉点', `${fork.items.length} 条分支`)
@@ -1464,7 +1220,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
                     fromIndex: safeActive,
                     toIndex: idx,
                     tipPlacementId: sib.tipPlacementId,
-                    mode: fork.coveredByFoldIds.length > 0 ? 'fold' : 'top',
+                    mode: 'top',
                   })
                 }}
               >
@@ -1480,21 +1236,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
   const renderBarRow = (bar: RailBarAtom): ReactElement => {
     const inViewport = isBarInViewport(bar, vp)
     const isAnchor = anchorBarId === bar.id
-    const inFoldHover =
-      hover !== null
-      && hover.kind === 'fold'
-      && (
-        bar.coveredByFoldIds.includes(hover.foldId)
-        || (bar.placementId !== undefined && Boolean(hover.coveredPlacementIds?.has(bar.placementId)))
-      )
-    const inDraft =
-      draft !== null
-      && (
-        draft.coveredOccurrenceKeys.has(bar.anchorOccurrenceKey)
-        || (bar.placementId !== undefined && draft.coveredPlacementIds.has(bar.placementId))
-        || bar.coveredByFoldIds.some((fid) => draft.coveredFoldIds.has(fid))
-      )
-    const isGold = inFoldHover || inDraft
     const inSelection =
       selection !== null
       && (
@@ -1533,8 +1274,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
 
     // Mutually exclusive tier class (zero :hover specificity inversion)
     let toneClass = ''
-    if (isGold) toneClass = css.barBtnGold ?? ''
-    else if (inSelection) toneClass = css.barBtnSelection ?? ''
+    if (inSelection) toneClass = css.barBtnSelection ?? ''
     else if (isHovered) toneClass = css.barBtnHover ?? ''
     else if (isAnchor) toneClass = css.barBtnAnchor ?? ''
     else if (inViewport) toneClass = css.barBtnViewport ?? ''
@@ -1553,8 +1293,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         data-rail-viewport={inViewport ? 'true' : undefined}
         data-rail-anchor={isAnchor ? 'true' : undefined}
         data-rail-linked-hover={isHovered ? 'true' : undefined}
-        data-rail-gold={isGold ? 'true' : undefined}
-        data-rail-pinned-bar={bar.isPinnedInFold ? 'true' : undefined}
       >
         <button
           type="button"
@@ -1569,7 +1307,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
               kind: 'range',
               occurrenceKeys: new Set(bar.span.occurrenceKeys),
               placementIds: new Set(bar.span.placementIds),
-              foldIds: new Set(bar.span.foldIds),
               forkPlacementIds: new Set(bar.span.forkPlacementIds),
             })
           }}
@@ -1587,30 +1324,10 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
             selectFlowRange({
               occurrenceKeys: bar.span.occurrenceKeys,
               placementIds: bar.span.placementIds,
-              foldIds: bar.span.foldIds,
             })
             scrollToBar(bar)
           }}
         />
-      </div>
-    )
-  }
-
-  const renderStaticSeams = (seams: readonly GoldSeamSpec[]): ReactElement | null => {
-    if (seams.length === 0) return null
-    return (
-      <div className={css.seamLayer} aria-hidden="true">
-        {seams.map((seam) => (
-          <div
-            key={seam.key}
-            className={[
-              css.goldSeam,
-              seam.kind === 'draft' ? css.goldSeamDraft : css.goldSeamSolid,
-            ].join(' ')}
-            style={{ top: `${seam.naturalY}px` }}
-            data-rail-gold-seam={seam.kind}
-          />
-        ))}
       </div>
     )
   }
@@ -1655,7 +1372,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
             {topOuterForks.length > 0 && (
               <div className={css.outerDotsBand} data-rail-zone="top-outer">
                 {topOuterForks.map((fork) => renderForkRow(fork))}
-                {renderStaticSeams(topOuterGoldSeams)}
               </div>
             )}
 
@@ -1733,26 +1449,6 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
                   </div>
                 )}
 
-                {/* Zero-height horizontal gold seams inside inner expanded zone */}
-                {innerGoldSeams.length > 0 && (
-                  <div className={css.seamLayer} aria-hidden="true">
-                    {innerGoldSeams.map((seam) => (
-                      <div
-                        key={seam.key}
-                        ref={(el) => {
-                          if (el) innerSeamElRefs.current.set(seam.key, el)
-                          else innerSeamElRefs.current.delete(seam.key)
-                        }}
-                        className={[
-                          css.goldSeam,
-                          seam.kind === 'draft' ? css.goldSeamDraft : css.goldSeamSolid,
-                        ].join(' ')}
-                        style={{ top: `${seam.naturalY}px` }}
-                        data-rail-gold-seam={seam.kind}
-                      />
-                    ))}
-                  </div>
-                )}
               </div>
             )}
 
@@ -1760,12 +1456,9 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
             {bottomOuterForks.length > 0 && (
               <div className={css.outerDotsBand} data-rail-zone="bottom-outer">
                 {bottomOuterForks.map((fork) => renderForkRow(fork))}
-                {renderStaticSeams(bottomOuterGoldSeams)}
               </div>
             )}
 
-            {/* Fallback gold seam layer when conversation has 0 bars & 0 forks (e.g. single fold only) */}
-            {renderStaticSeams(columnGoldSeams)}
           </div>
         </div>
 
