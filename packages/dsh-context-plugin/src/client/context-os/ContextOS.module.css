@@ -2843,7 +2843,25 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-.portalMenu.handleActions { min-width: 0; width: max-content; padding: 2px; }
+.portalMenu.handleActions {
+  min-width: 0;
+  width: max-content;
+  padding: 2px;
+  overflow: visible;
+  /* Keep fixed tooltips relative to the viewport, not the blurred menu. */
+  backdrop-filter: none;
+  background: transparent;
+}
+.portalMenu.handleActions::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: inherit;
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1));
+  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(12px));
+}
 .handleIcons { display: flex; gap: 2px; }
 .frozenToggle {
   display: inline-flex;
