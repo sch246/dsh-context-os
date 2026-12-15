@@ -133,7 +133,10 @@ interface CordisLikeContext {
 }
 
 type Selection = { provider: string; model: string; reasoningEffort?: string }
-type AcpRoutes = { ownedProviderRoutes(): Promise<{ providers: string[] }> }
+type AcpRoutes = {
+  ownedProviderRoutes(): Promise<{ providers: string[] }>
+  agentSessionSnapshot?(sessionId: string): Promise<{ availableCommands?: { name: string }[] }>
+}
 
 async function savedSelection(ctx: CordisLikeContext, id: string) {
   const query = ctx.get?.('sessionQuery') as {
@@ -236,6 +239,22 @@ function buildHostInspector(ctx: CordisLikeContext) {
   }
 
   return {
+    async resolveCompaction(sessionId: string, provider: string, manual: boolean) {
+      await loadRoutes()
+      if (!routes?.has(provider)) return 'provider' as const
+      if (manual) {
+        const version = generation
+        const acp = getService<AcpRoutes>('dshAcp')
+        // The adapter recognizes /compact by default before command discovery.
+        const snapshot = await acp?.agentSessionSnapshot?.(sessionId)
+        if (version !== generation) return 'unavailable' as const
+        const commands = snapshot?.availableCommands
+        if (commands?.length && !commands.some(c => c.name.trim().replace(/^\/+/, '').toLowerCase() === 'compact')) {
+          return 'unsupported' as const
+        }
+      }
+      return 'external' as const
+    },
     takeStepOwner(sessionId: string) {
       const owner = stepOwners.get(sessionId)
       stepOwners.delete(sessionId)

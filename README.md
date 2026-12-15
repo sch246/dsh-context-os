@@ -20,7 +20,7 @@
   - 范围删除前执行拓扑规划（`planRemoveRange`）：若选区跨越分叉点或被钉住的共享祖先，弹出三键确认（分叉后删除 / 强制影响旁支删除 / 取消），跨压缩块删除时自动展开覆盖源参与校验。
 - **原地两级可逆折叠与 `/compact` 接管**
   - 通过原地 `InlineCompressEditor` 对任意连续区间生成带范围防火墙与二级蒸馏纪律的摘要并折叠为 `fold` 块；一级展开优先展示限高可滚动摘要，二级展开钉住原文并联动右轨黑线，随时可无损还原（`range.unfold`）。
-  - 通过上游最小切口避让原厂破坏性截断，并将 `/compact`（及 overflow 场景）路由为可逆的分支尾部折叠（默认保留最近 2 轮对话，可配置 `compactKeepRecentTurns`）。
+  - ContextOS 管理的会话用 `/compact` 创建可逆压缩组，默认保留最近 2 轮对话，可配置 `compactKeepRecentTurns`。外部 ACP 会话将命令交给代理，完成状态以代理回复为准。
 - **只读执行轨迹 `RunTrace`**（`packages/run-trace`）
   - 独立记录每次真实发给模型的请求快照、前缀哈希、工具清单与 token 用量，供审计和排查而不反向绑架上下文编辑。
 - **薄切口独立插件架构**
@@ -57,12 +57,14 @@ git apply /path/to/dsh-context-os/patches/dsh-0.2.2-rc.5-ui-leading-handle.patch
 
 ./node_modules/.bin/tsc -b \
   packages/core/agent-loop/tsconfig.json \
+  packages/compaction/command-compact/tsconfig.json \
   packages/compaction/compaction-basic/tsconfig.json \
   packages/client/ui-primitives/tsconfig.json \
   packages/client/ui-chat/tsconfig.client.json \
   packages/client/ui-tool/tsconfig.client.json
 pnpm exec tsdown --config-loader native \
   --filter @deepseek-ai/dsh-agent-loop \
+  --filter @deepseek-ai/dsh-command-compact \
   --filter @deepseek-ai/dsh-compaction-basic \
   --filter @deepseek-ai/dsh-client-ui-primitives
 pnpm --filter @deepseek-ai/dsh-client-ui-chat run bundle

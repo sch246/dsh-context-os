@@ -73,6 +73,7 @@ export interface HostSessionMetadata {
 }
 
 export interface HostSessionInspector {
+  resolveCompaction?(sessionId: string, provider: string, manual: boolean): Promise<'provider' | 'external' | 'unsupported' | 'unavailable'>
   takeStepOwner?: (sessionId: string) => boolean | undefined
   /** Fast synchronous lookup for live in-memory sessions/agents. */
   inspectSync?: (sessionId: string) => HostSessionMetadata | undefined
@@ -965,6 +966,14 @@ export class DshContextManager {
       return { ...selection }
     }
     return undefined
+  }
+
+  /** Resolve the selected model independently of the loop's one-shot step decision. */
+  async resolveCompaction(sessionId: string, provider: string, manual: boolean) {
+    if (this.hostInspector?.resolveCompaction) {
+      return this.hostInspector.resolveCompaction(sessionId, provider, manual)
+    }
+    return this.isExternalSession(sessionId) ? 'unsupported' : 'provider'
   }
 
   handlesSession(sessionId: string): boolean {

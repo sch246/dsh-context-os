@@ -1,73 +1,100 @@
 diff --git a/packages/compaction/compaction-basic/README.md b/packages/compaction/compaction-basic/README.md
-index c8d0c6b748e..8ea7bb853c3 100644
+index c8d0c6b..e3d7afe 100644
 --- a/packages/compaction/compaction-basic/README.md
 +++ b/packages/compaction/compaction-basic/README.md
-@@ -93,6 +93,12 @@ The destination must have a registered adapter, declared context capacity, and a
- 
+@@ -93,6 +93,14 @@ The destination must have a registered adapter, declared context capacity, and a
+
  With `dsh-command-compact` mounted, type `/compact` in a chat UI to condense immediately, even below the pressure threshold. The command reports how many history items were condensed and the estimated tokens saved. While the agent is mid-turn or condensation is already running, `/compact` reports that condensation is unavailable; prompts you send while it runs are accepted and start after it finishes.
- 
+
 +### External context ownership
++
++When supplied, `resolveCompaction` takes precedence over `handlesSession`. Automatic pressure, pruning and overflow recovery leave external history alone. An explicit external command queues one user turn after checking the selected model and pending input. Unsupported or unavailable routes leave history intact.
 +
 +The optional global `contextProvider` can claim individual sessions through `handlesSession`. For those sessions, this backend skips native pressure and model-switch compaction, including tool-result pruning. Overflow recovery delegates to `compactSession` with `context-overflow` and retries only after a positive `foldedCount`, within the configured retry limit and while cancellation permits. Missing methods, no progress, and delegated failures preserve the original overflow error. Direct `compactIfNeeded` calls also leave claimed sessions untouched.
 +
 +`compactNow` reserves idle maintenance and delegates with `manual`. Its successful return maps the provider's fold count, freed tokens, and optional summary for command presentation, using existing native event seqs as read-only anchors. These seqs do not identify native compaction events or replaced items; the mapping appends no events and changes no native surface. Unclaimed sessions retain the standard backend behavior.
 +
  ### Trimming oversized tool outputs
- 
+
  Mount `dsh-compaction-tool-result-pruner` before this package to trim oversized tool results as part of condensation. Trimming makes no model call and can remove the need to summarize at all: when the trimmed conversation fits within the threshold, condensation skips the summary. Trimming only runs after a condensation trigger qualifies — a below-pressure conversation is never touched.
 diff --git a/packages/compaction/compaction-basic/src/index.ts b/packages/compaction/compaction-basic/src/index.ts
-index 096fa72fe46..491e1072af5 100644
+index 096fa72..ce45a54 100644
 --- a/packages/compaction/compaction-basic/src/index.ts
 +++ b/packages/compaction/compaction-basic/src/index.ts
-@@ -4,11 +4,15 @@
+@@ -4,12 +4,16 @@
   * @module @deepseek-ai/dsh-compaction-basic
   */
- 
+
 +import { randomUUID } from 'node:crypto'
  import { Context } from '@deepseek-ai/cordis'
  import z from '@deepseek-ai/schemastery'
 -import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
-+import { CompactionEngine, CompactionId, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
- import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
+-import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 -import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
+-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
++import { CompactionEngine, CompactionId, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
++import type { CompactionResult, CompactionTrigger, ManualCompactionResult } from '@deepseek-ai/dsh-compaction'
 +import { SessionSeq } from '@deepseek-ai/dsh-session'
 +import type { EpochHeader, Session } from '@deepseek-ai/dsh-session'
 +// Type-only: declares the optional global context owner, without loading the loop.
 +import type {} from '@deepseek-ai/dsh-agent-loop'
- import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
++import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
  import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
  import { assertNever } from '@deepseek-ai/dsh-util-values'
-@@ -158,6 +162,11 @@ export class BasicCompactionEngine extends CompactionEngine {
-       { agent, signal },
+ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
+@@ -139,6 +143,17 @@ export class BasicCompactionEngine extends CompactionEngine {
+     if (this.config.auto) this._registerAutomaticCompaction()
+   }
+
++  private async compactionRoute(agent: Agent, provider: string, manual = false) {
++    const cp = this.ctx.get('contextProvider')
++    if (!cp?.resolveCompaction) return cp?.handlesSession(agent.session.id) ? 'provider' : 'native'
++    try {
++      return await cp.resolveCompaction(agent.session.id, provider, manual)
++    } catch (error: unknown) {
++      this.ctx.logger.warn('Compaction routing failed: %s', error instanceof Error ? error.message : String(error))
++      return 'unavailable'
++    }
++  }
++
+   /**
+    * Register between-step pressure, model-switch pressure, and request-overflow
+    * recovery. Pre-step and overflow listeners dispatch through `compactIfNeeded`;
+@@ -155,9 +170,13 @@ export class BasicCompactionEngine extends CompactionEngine {
+     }
+
+     ctx.on('agent/pre-step', async (
+-      { agent, signal },
++      { agent, signal, modelSelection },
        next,
      ): Promise<PreStepDecision> => {
-+      const cp = this.ctx.get('contextProvider')
-+      if (cp?.handlesSession(agent.session.id)) {
++      if (await this.compactionRoute(agent, modelSelection.provider) !== 'native') {
 +        ctx.logger.debug('step pressure compaction handled by external contextProvider')
 +        return next()
 +      }
        if (!signal.aborted) {
          try {
            const result = await this.compactIfNeeded(agent, 'pressure', signal)
-@@ -182,6 +191,11 @@ export class BasicCompactionEngine extends CompactionEngine {
+@@ -182,6 +201,10 @@ export class BasicCompactionEngine extends CompactionEngine {
      // committed header still identifies the model that can summarize the history.
      ctx.on('agent/request', async ({ agent, signal }, next) => {
        const config = await next()
-+      const cp = this.ctx.get('contextProvider')
-+      if (cp?.handlesSession(agent.session.id)) {
++      if (await this.compactionRoute(agent, config.provider) !== 'native') {
 +        ctx.logger.debug('model-switch compaction handled by external contextProvider')
 +        return config
 +      }
        const previous = agent.session.requestHeader()
        if (signal.aborted || previous === undefined || config.provider === '' || config.model === ''
          || (previous.config.provider === config.provider && previous.config.model === config.model)) return config
-@@ -222,6 +236,26 @@ export class BasicCompactionEngine extends CompactionEngine {
+@@ -222,6 +245,28 @@ export class BasicCompactionEngine extends CompactionEngine {
        const retries = this.overflowRetries.get(agent) ?? 0
        if (retries >= policy.maxOverflowRetries) return next()
- 
-+      const cp = this.ctx.get('contextProvider')
-+      if (cp?.handlesSession(agent.session.id)) {
-+        if (cp.compactSession === undefined) return next()
+
++      const route = await this.compactionRoute(agent, target.provider)
++      if (signal.aborted || (route !== 'native' && route !== 'provider')) return next()
++      if (route === 'provider') {
++        const cp = this.ctx.get('contextProvider')
++        if (cp?.compactSession === undefined) return next()
 +        try {
 +          const delegated = await cp.compactSession({
 +            sessionId: agent.session.id, trigger: 'context-overflow', signal,
@@ -88,25 +115,55 @@ index 096fa72fe46..491e1072af5 100644
        const generation = agent.session.surface.replaceGeneration
        let result: CompactionResult | null
        try {
-@@ -294,6 +328,11 @@ export class BasicCompactionEngine extends CompactionEngine {
+@@ -294,6 +339,10 @@ export class BasicCompactionEngine extends CompactionEngine {
      trigger: CompactionTrigger,
      signal: AbortSignal,
    ): Promise<CompactionResult | null> {
-+    const cp = this.ctx.get('contextProvider')
-+    if (cp?.handlesSession(agent.session.id)) {
++    if (await this.compactionRoute(agent, routedTarget(agent.session)?.provider ?? '') !== 'native') {
 +      this.ctx.logger.debug(`${trigger} compaction handled by external contextProvider`)
 +      return null
 +    }
      const header = agent.session.requestHeader()
      if (header === undefined || routedTarget(agent.session) === undefined) return null
      switch (trigger) {
-@@ -415,6 +454,37 @@ export class BasicCompactionEngine extends CompactionEngine {
+@@ -402,19 +451,65 @@ export class BasicCompactionEngine extends CompactionEngine {
+    * @param agent - idle agent whose next-turn admission this call reserves.
+    * @param signal - cancellation scoped to this compaction request.
+    * @param sourceCommandId - initiating command identity for presentation correlation.
+-   * @returns the committed result, or `null` when no safe useful range exists.
++   * @returns a committed result, external admission status, or `null` if no safe useful range exists.
+    */
+   override compactNow(
+     agent: Agent,
+     signal: AbortSignal,
+     sourceCommandId?: CommandId,
+-  ): Promise<CompactionResult | null> {
++  ): Promise<ManualCompactionResult> {
+     signal.throwIfAborted()
+     try {
+-      return agent.runMaintenance(async (agentSignal) => {
++      return agent.runMaintenance<ManualCompactionResult>(async (agentSignal) => {
          const operationSignal = AbortSignal.any([agentSignal, signal])
          try {
            operationSignal.throwIfAborted()
 +          const cp = this.ctx.get('contextProvider')
-+          if (cp?.handlesSession(agent.session.id)) {
-+            if (cp.compactSession === undefined) return null
++          const selected = cp?.resolveCompaction ? agent.model.current() : undefined
++          const route = await this.compactionRoute(agent, selected?.provider ?? '', true)
++          operationSignal.throwIfAborted()
++          const current = cp?.resolveCompaction ? agent.model.current() : undefined
++          if (selected?.provider !== current?.provider || selected?.model !== current?.model
++            || cp !== this.ctx.get('contextProvider')) return { disposition: 'unavailable' }
++          if (route === 'unsupported' || route === 'unavailable') return { disposition: route }
++          if (route === 'external') {
++            if (!selected || !sourceCommandId) return { disposition: 'unavailable' }
++            if (agent.inbox.nextTurn.length || agent.inbox.nextStep.length) {
++              throw new ManualCompactionError('busy', 'pending input would change the external command')
++            }
++            agent.followup(createUserMessage({ content: [{ type: 'text', text: '/compact' }], source: { kind: 'user' } }))
++            return { disposition: 'queued' }
++          }
++          if (route === 'provider') {
++            if (cp?.compactSession === undefined) return null
 +            const delegated = await cp.compactSession({
 +              sessionId: agent.session.id, trigger: 'manual', signal: operationSignal,
 +            })
@@ -139,7 +196,7 @@ index 096fa72fe46..491e1072af5 100644
              agent.session,
              this.ctx.tokenMeter.measure(agent.session),
 diff --git a/packages/compaction/compaction-basic/tsconfig.json b/packages/compaction/compaction-basic/tsconfig.json
-index 8c3bbf0d201..292a80fe4d7 100644
+index 8c3bbf0..292a80f 100644
 --- a/packages/compaction/compaction-basic/tsconfig.json
 +++ b/packages/compaction/compaction-basic/tsconfig.json
 @@ -24,6 +24,9 @@
@@ -153,22 +210,24 @@ index 8c3bbf0d201..292a80fe4d7 100644
        "path": "../../core/agent"
      },
 diff --git a/packages/core/agent-loop/README.md b/packages/core/agent-loop/README.md
-index 30443d6acee..52c8cb870f9 100644
+index 30443d6..a882a44 100644
 --- a/packages/core/agent-loop/README.md
 +++ b/packages/core/agent-loop/README.md
-@@ -56,6 +56,10 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
- 
+@@ -56,6 +56,12 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
+
  A configured resume records the declared route as the Session selection before publication. Programmatic resume preserves the Session choice unless its setup explicitly records another route; initial `agentOptions` alone do not override saved history.
- 
+
 +### External context providers
++
++An optional `resolveCompaction(sessionId, provider, manual)` selects the history owner without consuming the next step decision. Its results are `provider`, `native`, `external`, `unsupported` and `unavailable`.
 +
 +The optional global `contextProvider` service claims sessions through `handlesSession` and supplies their prepared, materialized, and committed working context. Its optional `compactSession` operation accepts a session id, a `manual`, `pressure`, or `context-overflow` trigger, and an `AbortSignal`, returning a fold count with optional freed-token accounting and summary text, or `null` for no progress. Providers persist their own folds without replacing the native session surface; compaction consumers read this optional service through `ctx.get('contextProvider')`.
 +
  ### Create or resume agents programmatically
- 
+
  Plugins and hosts create agents through `ctx.agents.create()` and resume persisted sessions through `ctx.agents.resume()`; both return an `AgentHandle` whose `dispose()` owns exact teardown. The loop runs each created agent to completion — the handle is only needed when the caller must tear the agent down itself.
 diff --git a/packages/core/agent-loop/src/agent.ts b/packages/core/agent-loop/src/agent.ts
-index 7ec43dd1323..e68c2a9f8c6 100644
+index 7ec43dd..e68c2a9 100644
 --- a/packages/core/agent-loop/src/agent.ts
 +++ b/packages/core/agent-loop/src/agent.ts
 @@ -19,7 +19,7 @@ import type {
@@ -191,7 +250,7 @@ index 7ec43dd1323..e68c2a9f8c6 100644
  import { AssistantStreamAttempt } from './assistant-stream.ts'
  import { SystemPromptProjection } from './runtime-context.ts'
 +import type { ContextMaterializeOutput, ContextToolEventMeta } from './context-provider.ts'
- 
+
  /** Projected facts consumed by this driver; registration stays with the factory. */
  interface LoopProjections {
 @@ -72,6 +74,8 @@ type PreparedStep =
@@ -201,7 +260,7 @@ index 7ec43dd1323..e68c2a9f8c6 100644
 +    /** Non-human inbox message IDs claimed to wake Step 1 (native turn-trigger classification). */
 +    wakingMessageIds: readonly string[]
    }
- 
+
  /** Remove adapter-derived values before plugins propose the next request config. */
 @@ -291,6 +295,10 @@ export class ReactLoopAgent implements Agent {
      if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
@@ -275,7 +334,7 @@ index 7ec43dd1323..e68c2a9f8c6 100644
 @@ -438,7 +470,11 @@ export class ReactLoopAgent implements Agent {
      return true
    }
- 
+
 -  private async step(decision: Extract<PreparedStep, { kind: 'enter' }>): Promise<StepEndReason | null> {
 +  private async step(
 +    decision: Extract<PreparedStep, { kind: 'enter' }>,
@@ -286,7 +345,7 @@ index 7ec43dd1323..e68c2a9f8c6 100644
      if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": step outside running phase`)
      const { turn, step, abort: { signal } } = this.phase
 @@ -446,8 +482,14 @@ export class ReactLoopAgent implements Agent {
- 
+
      const { assembly } = decision
      const renderedPrompt = renderPrompt(assembly)
 +    const rawContextProvider = this.loopCtx.get('contextProvider')
@@ -541,7 +600,7 @@ index 7ec43dd1323..e68c2a9f8c6 100644
 +            ...(nextCursorId !== undefined ? { nextCursorId } : {}),
 +          }
 +        }
- 
+
          const toolCalls = message.content.filter(block => block.type === 'tool-call')
 -        if (toolCalls.length === 0) return { kind: 'completed' }
 +        if (toolCalls.length === 0) {
@@ -624,7 +683,7 @@ index 7ec43dd1323..e68c2a9f8c6 100644
      const { session } = this
      const surfaceGeneration = session.surface.contentGeneration
 @@ -731,7 +972,7 @@ export class ReactLoopAgent implements Agent {
- 
+
      // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
      deepFreeze(header)
 -    const boundaryMessages = session.deriveMessages()
@@ -633,13 +692,13 @@ index 7ec43dd1323..e68c2a9f8c6 100644
        if (this.frozenMessages.has(message)) continue
        deepFreeze(message)
 diff --git a/packages/core/agent-loop/src/index.ts b/packages/core/agent-loop/src/index.ts
-index bda53c3b567..8cd484ddf88 100644
+index bda53c3..8cd484d 100644
 --- a/packages/core/agent-loop/src/index.ts
 +++ b/packages/core/agent-loop/src/index.ts
 @@ -835,4 +835,19 @@ export class AgentLoop extends Service implements AgentFactory {
    }
  }
- 
+
 +export type {
 +  ContextCompactionTrigger,
 +  ContextCompactSessionInput,
@@ -658,10 +717,10 @@ index bda53c3b567..8cd484ddf88 100644
  export default AgentLoop
 diff --git a/packages/core/agent-loop/src/context-provider.ts b/packages/core/agent-loop/src/context-provider.ts
 new file mode 100644
-index 00000000000..a9d9ea484e8
+index 0000000..94a3761
 --- /dev/null
 +++ b/packages/core/agent-loop/src/context-provider.ts
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,167 @@
 +import type {
 +  AssistantMessage,
 +  Message,
@@ -806,6 +865,10 @@ index 00000000000..a9d9ea484e8
 + */
 +export interface ContextProvider {
 +  handlesSession(sessionId: SessionId): boolean
++  /** Select the history owner independently of step admission. Only manual calls may forward a command. */
++  resolveCompaction?(
++    sessionId: SessionId, provider: string, manual: boolean,
++  ): Promise<'provider' | 'native' | 'external' | 'unsupported' | 'unavailable'>
 +  /**
 +   * Reduce provider-owned history without replacing the native session surface.
 +   * @param input - session, trigger, and operation cancellation signal.
@@ -827,7 +890,7 @@ index 00000000000..a9d9ea484e8
 +}
 diff --git a/packages/core/agent-loop/tests/context-provider-r2.spec.ts b/packages/core/agent-loop/tests/context-provider-r2.spec.ts
 new file mode 100644
-index 00000000000..fa2ef5d6060
+index 0000000..fa2ef5d
 --- /dev/null
 +++ b/packages/core/agent-loop/tests/context-provider-r2.spec.ts
 @@ -0,0 +1,239 @@
@@ -1072,10 +1135,10 @@ index 00000000000..fa2ef5d6060
 +})
 diff --git a/packages/compaction/compaction-basic/tests/context-provider.spec.ts b/packages/compaction/compaction-basic/tests/context-provider.spec.ts
 new file mode 100644
-index 00000000000..66f6dc38e7b
+index 0000000..f91606f
 --- /dev/null
 +++ b/packages/compaction/compaction-basic/tests/context-provider.spec.ts
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,226 @@
 +import { describe, expect, it, onTestFinished, vi } from 'vitest'
 +import { Context } from '@deepseek-ai/cordis'
 +import AgentLoop from '@deepseek-ai/dsh-agent-loop'
@@ -1224,6 +1287,7 @@ index 00000000000..66f6dc38e7b
 +    expect(maintenance).toHaveBeenCalledOnce()
 +    expect(delegate).toHaveBeenCalledOnce()
 +    expect(delegate).toHaveBeenCalledWith(expect.objectContaining({ sessionId: agent.session.id, trigger: 'manual' }))
++    if (result && 'disposition' in result) throw new Error('expected a local fold')
 +    expect(result?.shadowedSeqs).toHaveLength(20)
 +    expect(result?.shadowedTokenCount).toBe(124)
 +    expect(result?.summarySeq).toBe(before.at(-1)?.seq)
@@ -1259,4 +1323,218 @@ index 00000000000..66f6dc38e7b
 +    await preStep(ctx, agent)
 +    expect(automatic).toHaveBeenCalledWith(expect.objectContaining({ session: agent.session }), 'pressure', SIGNAL)
 +  })
++
++  it('admits one plain command for an external route without local summary or automatic recovery', async () => {
++    const delegate = vi.fn(() => ({ foldedCount: 1 }))
++    const { ctx, cp, agent, compact, prune, region } = await harness(false, delegate)
++    cp.resolveCompaction = async () => 'external'
++    const sent = vi.spyOn(agent, 'followup').mockImplementation(() => {})
++    const before = agent.session.snapshotEvents()
++    await preStep(ctx, agent)
++    await expect(recover(ctx, agent).result).resolves.toBeUndefined()
++    await expect(compact.compactIfNeeded(agent, 'context-overflow', SIGNAL)).resolves.toBeNull()
++    expect(sent).not.toHaveBeenCalled()
++    await expect(compact.compactNow(agent, SIGNAL, CommandId('forward'))).resolves.toEqual({ disposition: 'queued' })
++    expect(sent).toHaveBeenCalledOnce()
++    expect(sent).toHaveBeenCalledWith(expect.objectContaining({
++      source: { kind: 'user' }, content: [{ type: 'text', text: '/compact' }],
++    }))
++    expect(delegate).not.toHaveBeenCalled()
++    expect(prune).not.toHaveBeenCalled()
++    expect(region).not.toHaveBeenCalled()
++    expect(agent.session.snapshotEvents()).toEqual(before)
++  })
++
++  it('never falls back to native history on denial, failed lookup, cancellation or a concurrent model change', async () => {
++    const { cp, agent, compact } = await harness(false)
++    const sent = vi.spyOn(agent, 'followup').mockImplementation(() => {})
++    const id = CommandId('refused')
++    cp.resolveCompaction = async () => 'unsupported'
++    await expect(compact.compactNow(agent, SIGNAL, id)).resolves.toEqual({ disposition: 'unsupported' })
++    cp.resolveCompaction = async () => { throw new Error('discovery failed') }
++    await expect(compact.compactNow(agent, SIGNAL, id)).resolves.toEqual({ disposition: 'unavailable' })
++    const controller = new AbortController()
++    cp.resolveCompaction = async () => { controller.abort('stop'); return 'external' }
++    await expect(compact.compactNow(agent, controller.signal, id)).rejects.toBe('stop')
++    cp.resolveCompaction = async () => {
++      agent.model.select({ provider: 'other', model: 'm' })
++      return 'external'
++    }
++    await expect(compact.compactNow(agent, SIGNAL, id)).resolves.toEqual({ disposition: 'unavailable' })
++    expect(sent).not.toHaveBeenCalled()
++    expect(agent.session.snapshotEvents().some(e => e.type === 'compaction/start')).toBe(false)
++  })
++})
+diff --git a/packages/compaction/command-compact/README.md b/packages/compaction/command-compact/README.md
+index a893943..4aa0804 100644
+--- a/packages/compaction/command-compact/README.md
++++ b/packages/compaction/command-compact/README.md
+@@ -25,6 +25,8 @@ English | [中文](README.zh.md)
+ <a id="use-this-package"></a>
+ ## Use this package
+
++For an external agent that supports `/compact`, the backend queues the command as a user turn. Read the external reply to confirm completion. An unsupported command or failed capability lookup leaves history intact.
++
+ Type `/compact` in a chat UI when the conversation has grown long and you want to condense it immediately. The shipped `dsh` base mounts the command next to the default backend, so it is usually already available.
+
+ ### Using the command
+diff --git a/packages/compaction/command-compact/src/index.ts b/packages/compaction/command-compact/src/index.ts
+index 2e95de4..ddd63a3 100644
+--- a/packages/compaction/command-compact/src/index.ts
++++ b/packages/compaction/command-compact/src/index.ts
+@@ -66,6 +66,13 @@ async function executeCompact(
+   try {
+     const result = await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId)
+     if (result === null) return { kind: 'success', text: 'No compactable history yet.' }
++    if ('disposition' in result) {
++      switch (result.disposition) {
++        case 'queued': return { kind: 'success', text: '已将 /compact 加入外部代理的队列，请查看代理回复确认结果。' }
++        case 'unsupported': return { kind: 'error', text: '当前外部代理不支持 /compact。' }
++        case 'unavailable': return { kind: 'error', text: '无法确认当前模型的压缩能力，请确认模型后重试。' }
++      }
++    }
+     return {
+       kind: 'success',
+       text: `Compacted ${result.shadowedSeqs.length} history items (~${result.shadowedTokenCount} tokens).`,
+diff --git a/packages/compaction/command-compact/tests/command-compact.spec.ts b/packages/compaction/command-compact/tests/command-compact.spec.ts
+index 73f0cf9..f05580f 100644
+--- a/packages/compaction/command-compact/tests/command-compact.spec.ts
++++ b/packages/compaction/command-compact/tests/command-compact.spec.ts
+@@ -11,6 +11,7 @@ import {
+   type CompactionResult,
+   type CompactionTrigger,
+   type ManualCompactAgentContext,
++  type ManualCompactionResult,
+ } from '@deepseek-ai/dsh-compaction'
+ import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+ import * as commandCompact from '@deepseek-ai/dsh-command-compact'
+@@ -31,7 +32,7 @@ const RESULT: CompactionResult = {
+ class StubCompactionEngine extends CompactionEngine {
+   result: CompactionResult | null = RESULT
+   failure: unknown
+-  operation: (() => Promise<CompactionResult | null>) | undefined
++  operation: (() => Promise<ManualCompactionResult>) | undefined
+   calls: { agent: ManualCompactAgentContext; signal: AbortSignal }[] = []
+
+   override compactIfNeeded(
+@@ -50,7 +51,7 @@ class StubCompactionEngine extends CompactionEngine {
+     agent: ManualCompactAgentContext,
+     signal: AbortSignal,
+     sourceCommandId?: Parameters<CompactionEngine['compactNow']>[2],
+-  ): Promise<CompactionResult | null> {
++  ): Promise<ManualCompactionResult> {
+     this.calls.push({ agent, signal })
+     if (this.operation !== undefined) return this.operation()
+     return this.failure === undefined
+@@ -279,3 +280,13 @@ describe('/compact human command', () => {
+     expect(disposed).toBe(true)
+   })
+ })
++
++it.each(['queued', 'unsupported', 'unavailable'] as const)('reports external %s without claiming a local summary', async disposition => {
++  const test = await harness()
++  test.compact.operation = async () => ({ disposition })
++  const { result } = await run(test)
++  expect(result.kind).toBe(disposition === 'queued' ? 'success' : 'error')
++  expect(result.text).toContain(disposition === 'queued' ? '队列' : disposition === 'unsupported' ? '不支持' : '无法确认')
++  expectLastLifecycle(test, '', result)
++  await test.ctx.fiber.dispose()
++})
+diff --git a/packages/compaction/compaction/README.md b/packages/compaction/compaction/README.md
+index b8de223..9da97ed 100644
+--- a/packages/compaction/compaction/README.md
++++ b/packages/compaction/compaction/README.md
+@@ -75,6 +75,8 @@ The seam is built on one split and three commitments:
+
+ ### Service API
+
++For externally owned history, `compactNow` may return a disposition of `queued`, `unsupported` or `unavailable`. Queued admission does not confirm completion.
++
+ The contract is three abstract operations a backend implements: `compactIfNeeded` for automatic `pressure` or `context-overflow` triggers, `compactNow` for one explicit on-demand reduction, and `compactRegion` for a caller-selected surface range. Reusable request measurement is a separate service, `ctx.tokenMeter`. The exhaustive per-operation semantics live in the [compaction subsystem reference](../../../docs/subsystems/compaction.md); the exact signatures are in [`src/index.ts`](src/index.ts).
+
+ A backend that summarizes through `ctx.llm.stream()` must forward the abort signal into the call's `GenerateOptions.signal`, so an abort or fiber dispose tears down the in-flight summarization. Automatic and explicit-region brackets recover their numeric owner from the open turn; manual brackets require no open turn and stamp `turn: null`.
+diff --git a/packages/compaction/compaction/src/index.ts b/packages/compaction/compaction/src/index.ts
+index c6dee6f..9c9bacf 100644
+--- a/packages/compaction/compaction/src/index.ts
++++ b/packages/compaction/compaction/src/index.ts
+@@ -31,6 +31,12 @@ declare module '@deepseek-ai/dsh-llm' {
+ /** Why automatic policy is asking a backend to consider compaction. */
+ export type CompactionTrigger = 'pressure' | 'context-overflow'
+
++// A queued command has no local summary or replacement span.
++/** Outcome of manual compaction, including an external agent's admission status. */
++export type ManualCompactionResult = CompactionResult | null | {
++  readonly disposition: 'queued' | 'unsupported' | 'unavailable'
++}
++
+ /** Expected failure classes for an explicit idle-session compaction request. */
+ export type ManualCompactionErrorCode =
+   | 'busy'
+@@ -153,7 +159,7 @@ export abstract class CompactionEngine extends Service {
+    * @param agent - idle agent whose durable history should be compacted.
+    * @param signal - cancellation scoped to this compaction request.
+    * @param sourceCommandId - initiating command identity for a manual compaction.
+-   * @returns the compaction result, or `null` when no safe useful range exists.
++   * @returns a local result, external admission status, or `null` when no safe useful range exists.
+    * @throws {@link ManualCompactionError} for expected busy, agent-cancellation,
+    * changed-span, summarization/shrink, commit-stage, or persistence failures;
+    * an aborted request preserves its exact abort reason. Failed attempts remain
+@@ -163,7 +169,7 @@ export abstract class CompactionEngine extends Service {
+     agent: ManualCompactAgentContext,
+     signal: AbortSignal,
+     sourceCommandId?: CommandId,
+-  ): Promise<CompactionResult | null>
++  ): Promise<ManualCompactionResult>
+
+   /**
+    * Forcibly compact a range of surface nodes into a single summary node.
+diff --git a/packages/compaction/compaction-basic/tests/manual-compaction.spec.ts b/packages/compaction/compaction-basic/tests/manual-compaction.spec.ts
+index 189df10..4d5495f 100644
+--- a/packages/compaction/compaction-basic/tests/manual-compaction.spec.ts
++++ b/packages/compaction/compaction-basic/tests/manual-compaction.spec.ts
+@@ -428,6 +428,7 @@ describe('compactNow transaction and failure classification', () => {
+     const result = await compact.compactNow(agent, SIGNAL, commandId)
+
+     expect(result).not.toBeNull()
++    if (result && 'disposition' in result) throw new Error('expected a local summary')
+     expect(result?.sourceCommandId).toBe(commandId)
+     expect(flushes()).toBe(1)
+     expect(session.snapshotEvents().filter(event => event.type === 'turn/start').at(-1)?.data.turn).toBe(7)
+@@ -732,6 +733,7 @@ describe('compactNow transaction and failure classification', () => {
+     const result = await compact.compactNow(agent, SIGNAL)
+
+     expect(result).not.toBeNull()
++    if (result && 'disposition' in result) throw new Error('expected a local summary')
+     expect(session.snapshotEvents().some(event => event.type === 'turn/start')).toBe(false)
+     expect(session.snapshotEvents().find(event => event.type === 'compaction/start')?.data)
+       .toEqual({ compactionId: result?.compactionId, turn: null })
+@@ -939,3 +941,29 @@ describe('compactNow transaction and failure classification', () => {
+     await expect(region).resolves.toMatchObject({ shadowedSeqs: nodes.slice(0, 2) })
+   })
+ })
++
++it('runs an external compact command as a separate user turn and accepts the next normal prompt', async () => {
++  const { ctx, agent, compact, adapter } = await loopHarness()
++  try {
++    ctx.provide('contextProvider', {
++      handlesSession: () => false,
++      resolveCompaction: async () => 'external',
++      prepareStep: () => undefined,
++      materialize: () => { throw new Error('unexpected projection') },
++      onStepCommitted: () => undefined,
++    })
++    await seedHistory({ ctx, agent, compact, adapter, log: [] })
++    const outcome = await compact.compactNow(agent, SIGNAL, CommandId('forward'))
++    expect(outcome).toEqual({ disposition: 'queued' })
++    await agent.whenIdle()
++    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }))
++    await agent.whenIdle()
++    expect(adapter.requests).toHaveLength(3)
++    expect(adapter.requests[1]?.at(-1)).toMatchObject({ role: 'user', content: [{ type: 'text', text: '/compact' }] })
++    expect(adapter.requests[2]?.at(-1)).toMatchObject({ role: 'user', content: [{ type: 'text', text: 'hello' }] })
++    expect(agent.session.snapshotEvents().filter(e => e.type === 'assistant/message')).toHaveLength(3)
++    expect(compact.calls).toHaveLength(0)
++  } finally {
++    await ctx.fiber.dispose()
++  }
 +})

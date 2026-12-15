@@ -93,3 +93,24 @@ it('uses the step selection even if another model is already queued for the foll
   assert.equal(manager.handlesSession('s'), false)
   assert.equal(await step(), true)
 })
+
+it('routes cold manual compaction by selection without consuming a different in-flight step', async t => {
+  const { services, hooks, manager } = host(t)
+  const acp = services.get('dshAcp') as { agentSessionSnapshot?: () => Promise<unknown> }
+  let reads = 0
+  let availableCommands: { name: string }[] | undefined
+  acp.agentSessionSnapshot = async () => { reads++; return { availableCommands } }
+  assert.equal(await manager.resolveCompaction('s', 'remote', true), 'external')
+  availableCommands = [{ name: 'plan' }]
+  assert.equal(await manager.resolveCompaction('s', 'remote', true), 'unsupported')
+  availableCommands = [{ name: '/Compact' }]
+  assert.equal(await manager.resolveCompaction('s', 'remote', true), 'external')
+  await hooks.get('agent/pre-step')({ agent: { session: { id: 's' } }, modelSelection: { provider: 'local' } },
+    async () => ({ kind: 'enter' }))
+  assert.equal(await manager.resolveCompaction('s', 'remote', false), 'external')
+  assert.equal(manager.handlesSession('s'), true)
+  assert.equal(await manager.resolveCompaction('s', 'acp-local', true), 'provider')
+  assert.equal(reads, 3)
+  acp.agentSessionSnapshot = async () => { hooks.get('llm/adapters-updated')(); return {} }
+  assert.equal(await manager.resolveCompaction('s', 'remote', true), 'unavailable')
+})

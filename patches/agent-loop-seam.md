@@ -6,14 +6,17 @@
 
 | 补丁文件 | 覆盖包 | 职责 |
 |---|---|---|
-| [`dsh-0.2.2-rc.5-agent-loop.patch`](./dsh-0.2.2-rc.5-agent-loop.patch) | `packages/core/agent-loop`<br>`packages/compaction/compaction-basic` | 新增可选 Cordis 服务 `ctx.contextProvider`（`handlesSession` / `materialize` / `onStepCommitted` / `compactSession`），以及 `compaction-basic` 在接管会话上的避让与 `/compact` 委派。 |
+| [`dsh-0.2.2-rc.5-agent-loop.patch`](./dsh-0.2.2-rc.5-agent-loop.patch) | `packages/core/agent-loop`<br>`packages/compaction/{compaction,compaction-basic,command-compact}` | 新增可选 Cordis 服务 `ctx.contextProvider`（`handlesSession` / `materialize` / `onStepCommitted` / `compactSession`），以及 `compaction-basic` 在接管会话上的避让与 `/compact` 委派。 |
 | [`dsh-0.2.2-rc.5-ui-chat.patch`](./dsh-0.2.2-rc.5-ui-chat.patch) | `packages/client/ui-chat` | 新增纯通用 Cordis 服务 `ctx.uiChatExtensions`（`ChatExtensionRegistry` + `ChatExtensionHostKit` + `ChatViewExtension`），允许外部插件以 render-prop Wrapper 形式挂载顶部浮动控制栏、自定义上下文流、自定义右侧导航轨（`renderNavigator`）、原始视图过滤与尾随滚动释放（`releaseFollowToken`）。 |
 
 ## 1. 后端切口（`agent-loop` + `compaction-basic`）
 
 - **喂料接管**：当 `ctx.get('contextProvider')?.handlesSession(sessionId)` 为真时，模型请求前的消息列表由 `contextProvider.materialize(...)` 编译产出，不再受限于只追加线性会话日志。
 - **步级提交**：每一步模型输出与工具结果结算后，回调 `contextProvider.onStepCommitted(...)`，将新内容追加到当前活跃光标并写入只读 `RunTrace`；宿主会话仍保留流式推送、权限审批、子代理与工具调度能力。
-- **压缩避让与 `/compact` 委派**：`compaction-basic` 在 `agent/pre-step`、切模型、context-overflow 与手动 `compactNow` 入口检查 `contextProvider.handlesSession(sessionId)`。被接管会话跳过原厂破坏性截断，手动 `/compact` 与 overflow 委派给 `contextProvider.compactSession(...)` 执行可逆 `range.fold`；未接管会话（如 ACP 或普通会话）保持 100% 原厂行为。
+- **压缩分流**。宿主按本次选定的模型调用 `contextProvider.resolveCompaction(sessionId, provider, manual)`。旧插件缺少这个方法时沿用 `handlesSession`。
+  - `provider` 由插件处理手动压缩和溢出恢复，`native` 沿用宿主摘要。
+  - `external` 跳过宿主自动压缩和裁剪。手动命令只在模型未变且队列空闲时提交一条 `/compact`，由代理回复执行结果。
+  - `unsupported` 和 `unavailable` 分别提示命令不支持和能力无法确认。ACP 明确给出非空命令列表时检查其中的 `compact`，列表缺失或为空时沿用适配器的默认命令识别。查询失败时停止。
 
 ## 2. 前端切口（`ui-chat` 通用扩展注册表）
 
@@ -35,10 +38,12 @@ git apply /path/to/dsh-context-os/patches/dsh-0.2.2-rc.5-ui-chat.patch
 # 2. 编译对应 Host 与 Client 包
 ./node_modules/.bin/tsc -b \
   packages/core/agent-loop/tsconfig.json \
+  packages/compaction/command-compact/tsconfig.json \
   packages/compaction/compaction-basic/tsconfig.json \
   packages/client/ui-chat/tsconfig.client.json
 pnpm exec tsdown --config-loader native \
   --filter @deepseek-ai/dsh-agent-loop \
+  --filter @deepseek-ai/dsh-command-compact \
   --filter @deepseek-ai/dsh-compaction-basic
 pnpm --filter @deepseek-ai/dsh-client-ui-chat run bundle
 ```
