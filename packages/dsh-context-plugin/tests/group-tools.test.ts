@@ -177,7 +177,7 @@ it('blocks writes and new branch or slice mounts of frozen originals', async (t)
   assert.match(JSON.stringify(store.materialize().messages), /Edited live summary/)
 })
 
-it('uses physical group compression and restores the original members in place', async (t) => {
+it('folds known slots without a prior map and restores the original members in place', async (t) => {
   const { manager, execute } = fixture(t)
   const store = manager.getStore(sessionId)
   store.applyOps([
@@ -186,7 +186,6 @@ it('uses physical group compression and restores the original members in place',
     { type: 'placement.append', id: 'original-position', nodeId: 'original' },
     { type: 'placement.append', id: 'pinned-position', nodeId: 'pinned' },
   ])
-  await execute('context_map', {})
   const positions = store.getGraph().placements
   const folded = await execute('context_fold', {
     start: positions['original-position']!.slotId, end: positions['pinned-position']!.slotId, summaryTitle: 'Summary', summaryText: 'Summary marker',
@@ -282,8 +281,8 @@ it('folds both endpoints and every intervening occurrence in physical order desp
   ])
   const { first, last } = store.getGraph().placements
   const input = { start: first!.slotId, end: last!.slotId, summaryTitle: 'Test', summaryText: 'Both ends' }
-  await assert.rejects(execute('context_fold', input), /context_map/)
   await execute('context_map', {})
+  await execute('context_map', { tail: 1 })
   store.applyOp({ type: 'placement.append', id: 'tail', nodeId: 'gap' })
   const before = store.getGraph()
   await assert.rejects(execute('context_fold', { ...input, start: input.end, end: input.start }), /order/)
@@ -293,6 +292,34 @@ it('folds both endpoints and every intervening occurrence in physical order desp
   const page = (await execute('context_read_frozen', target)).data as ReadPage
   assert.deepEqual(page.rows.map(row => row.text), ['Repeated', 'Middle', 'Repeated'])
   assert.match(JSON.stringify(store.materialize().messages), /Both ends.+Middle/)
+})
+
+it('folds a filtered range including short rows and detects edits to them', async (t) => {
+  const { manager, execute } = fixture(t)
+  const store = manager.getStore(sessionId)
+  store.applyOps([
+    { type: 'node.create', id: 'long', kind: 'assistant', title: 'Long', text: 'large '.repeat(4000) },
+    { type: 'node.create', id: 'short', kind: 'assistant', title: 'Short', text: 'Short message' },
+    { type: 'placement.append', id: 'first', nodeId: 'long' },
+    { type: 'placement.append', id: 'middle', nodeId: 'short' },
+    { type: 'placement.append', id: 'last', nodeId: 'long' },
+  ])
+  const filters = { includeOmitted: false, minTokens: 2000, tail: 35 }
+  const { rows } = (await execute('context_map', filters)).data as { rows: Array<{ slotId: string }> }
+  assert.equal(rows.length, 2)
+  const input = { start: rows[0]!.slotId, end: rows[1]!.slotId, summaryTitle: 'Test', summaryText: 'All three' }
+  await execute('context_edit', { nodeId: 'short', text: 'Edited middle' })
+  const changed = store.getGraph()
+  await assert.rejects(execute('context_fold', input), /range changed/)
+  assert.deepEqual(store.getGraph(), changed)
+  await execute('context_map', filters)
+  const result = (await execute('context_fold', input)).data as { frozenCount: number; target: object }
+  assert.equal(result.frozenCount, 3)
+  const active = JSON.stringify(store.materialize().messages)
+  assert.match(active, /All three/)
+  assert.doesNotMatch(active, /Edited middle|large /)
+  await execute('context_unfold', result.target)
+  assert.match(JSON.stringify(store.materialize().messages), /large .+Edited middle.+large /)
 })
 
 it('rejects changed or hidden interiors without touching the workspace', async (t) => {

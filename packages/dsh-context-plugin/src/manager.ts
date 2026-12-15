@@ -44,7 +44,9 @@ import {
   type ToolCallEntry,
   type ToolResultEntry,
 } from '@dsh-context-os/context-store'
+import { listReadingSessions, readView, type WorkspaceOptions, type ReadOptions } from './reading.ts'
 import { RunTraceStore } from '@dsh-context-os/run-trace'
+import { foldSnapshot, type FoldMapRow, type FoldSnapshot } from './fold-range.ts'
 import { normalizeDefaultPinRules, type DefaultPinRule } from './default-pin-rules.ts'
 import { collectLlmTextStream, isValidModelSelection, parseSummarizeProtocolOutput, type HostRuntimeBridge } from './http.ts'
 
@@ -761,11 +763,32 @@ export class DshContextManager {
   private hostInspector: HostSessionInspector | undefined
   private readonly logger: { warn(msg: string): void } | undefined
 
-  constructor(rootDir: string, hostInspector?: HostSessionInspector, logger?: { warn(msg: string): void }) {
+  private readonly sessionsRoot: string
+
+  constructor(rootDir: string, hostInspector?: HostSessionInspector, logger?: { warn(msg: string): void },
+    reading: { sessionsRoot?: string; readOnly?: boolean } = {}) {
     this.rootDir = resolve(rootDir)
     this.hostInspector = hostInspector
     this.logger = logger
-    mkdirSync(this.rootDir, { recursive: true })
+    this.sessionsRoot = reading.sessionsRoot ?? resolve(rootDir, '../sessions')
+    if (!reading.readOnly) mkdirSync(this.rootDir, { recursive: true })
+  }
+
+  readingProjectRoot(sessionId: string) {
+    const dir = this.getWorkspaceDir(sessionId)
+    return existsSync(join(dir, SQLITE_DB_FILENAME)) ? SqliteContextBackend.describeWorkspace(dir).projectRoot : undefined
+  }
+
+  private readingSource(cwd: string) {
+    return { cwd: resolve(cwd), rootDir: this.rootDir, sessionsRoot: this.sessionsRoot, workspaceDir: (id: string) => this.getWorkspaceDir(id) }
+  }
+
+  listReadingSessions(cwd: string, options: WorkspaceOptions = {}) {
+    return listReadingSessions(this.readingSource(cwd), options)
+  }
+
+  readContextView(cwd: string, options: ReadOptions) {
+    return readView(this.readingSource(cwd), options)
   }
 
   setRuntimeBridge(bridge: HostRuntimeBridge): void {
@@ -2719,7 +2742,7 @@ export class DshContextManager {
   inspectContextMap(
     sessionId: string,
     options: { includeOmitted?: boolean; tail?: number; minTokens?: number } = {},
-  ): { text: string; data: Record<string, unknown> } {
+  ): { text: string; data: Record<string, unknown>; snapshot: FoldSnapshot } {
     const store = this.getStore(sessionId)
     return store.runInReadSnapshot(() => this.readContextMap(store, sessionId, options))
   }
@@ -2754,7 +2777,7 @@ export class DshContextManager {
     interface MapRow {
       line: string
       tokens: number
-      data: Record<string, unknown>
+      data: FoldMapRow
     }
     const allRows: MapRow[] = []
 
@@ -2892,7 +2915,7 @@ export class DshContextManager {
         + ` | ${node.title}`
         + (toolInfo?.suffix ?? '')
 
-      const rowData: Record<string, unknown> = {
+      const rowData: FoldMapRow = {
         ...(compression ? { compression } : {}),
         ...(occ.childSlotPath ? { childSlotPath: occ.childSlotPath } : {}),
         ...(occ.depth === 0 && occ.placementId !== undefined ? { placementId: occ.placementId } : {}),
@@ -3024,6 +3047,8 @@ export class DshContextManager {
 
     const backendKind = store.getBackendKind()
     return {
+      // Filters only affect the tool output. Keep intervening rows for stale range checks.
+      snapshot: foldSnapshot(graph, allRows.map(row => row.data)),
       text: lines.join('\n'),
       data: {
         workspaceDir: store.dir,

@@ -8,6 +8,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -15,6 +16,7 @@ import {
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import { inspectDatabase } from './inspect.ts'
 import YAML from 'yaml'
 import {
   compileActiveView,
@@ -463,9 +465,57 @@ export class SqliteContextBackend implements ContextStorageBackend {
     return existsSync(SqliteContextBackend.getDbPath(workspaceDir, dbFilename))
   }
 
-  /**
-   * Lightweight read of workspace ID from context.sqlite without loading bodies or full graph.
-   */
+  /** Directory lookup without migrations, body reads, or an active view. */
+  static describeWorkspace(dir: string) {
+    return inspectDatabase(join(dir, SQLITE_DB_FILENAME), db => {
+      const row = db.prepare(`SELECT workspace_id, title, project_root, active_cursor_json, lineage_json, updated_at,
+        (SELECT count(*) FROM placements p WHERE NOT EXISTS
+          (SELECT 1 FROM placements child WHERE child.parent_id = p.id)) AS branches
+        FROM workspace_meta WHERE singleton = 1`).get() as SqlRow
+      return {
+        id: asString(row.workspace_id), title: asString(row.title), projectRoot: asOptionalString(row.project_root),
+        active: parseStoredCursor(row.active_cursor_json), branches: asNumber(row.branches), updatedAt: asNumber(row.updated_at),
+        parent: parseOptionalJson<{ parentSessionId?: string }>(row.lineage_json)?.parentSessionId,
+      }
+    })
+  }
+
+  /** Count distinct user messages mounted in the placement tree, including frozen
+   * children. Imported nodes often share a timestamp, so retain placement order
+   * and physical sibling order. Read at most one short body prefix. */
+  static describeUserMessages(dir: string) {
+    return inspectDatabase(join(dir, SQLITE_DB_FILENAME), db => {
+      const row = db.prepare(`WITH RECURSIVE mounted(id, t, pos, path) AS (
+        SELECT node_id, created_at, rowid, '' FROM placements
+        UNION ALL
+        SELECT c.child_id, m.t, m.pos, m.path || printf('/%09d', c.position)
+        FROM mounted m JOIN container_children c ON c.container_id = m.id
+      ), users AS (
+        SELECT n.id, m.t, m.pos, m.path, json_extract(n.origin_json, '$.messageId') AS origin
+        FROM mounted m JOIN nodes n ON n.id = m.id WHERE n.kind = 'user'
+      ) SELECT (SELECT count(*) FROM (SELECT DISTINCT origin, CASE WHEN origin IS NULL THEN id END FROM users)) AS total,
+        n.body_file, substr(n.inline_text, 1, 256) AS preview
+        FROM nodes n WHERE n.id = (SELECT id FROM users ORDER BY t DESC, pos DESC, path DESC LIMIT 1)`).get()
+      if (!row) return { userCount: 0, lastUser: '' }
+      let lastUser = asOptionalString(row.preview) ?? ''
+      if (row.body_file) {
+        const fd = openSync(join(dir, asString(row.body_file)), 'r')
+        try {
+          const buf = Buffer.alloc(1024)
+          lastUser = buf.toString('utf8', 0, readSync(fd, buf, 0, buf.length, 0))
+        } finally { closeSync(fd) }
+      }
+      return { userCount: asNumber(row.total), lastUser }
+    })
+  }
+
+  /** Detached graph. In particular this never reconciles external edits into SQLite. */
+  static inspectGraph(dir: string) {
+    const path = join(dir, SQLITE_DB_FILENAME)
+    return inspectDatabase(path, db => new SqliteContextBackend(dir, path, db).loadGraph())
+  }
+
+  /** Lightweight read of workspace ID without loading bodies or full graph. */
   static readWorkspaceIdFromDisk(workspaceDir: string, dbFilename = SQLITE_DB_FILENAME): string | undefined {
     const dbPath = SqliteContextBackend.getDbPath(workspaceDir, dbFilename)
     if (!existsSync(dbPath)) return undefined

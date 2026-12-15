@@ -1546,10 +1546,13 @@ describe('ContextOS R3 Stage ① + ②', () => {
       expect(screen.queryByRole('menuitem', { name: /活文件引用/ })).toBeNull()
 
       fireEvent.click(screen.getByRole('menuitem', { name: /上下文注入/ }))
+      fireEvent.click(container.querySelector('[data-insertion] button[title^="原地保存"]')!)
       await waitFor(() => {
-        const insertCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('context-os.insert'))
+        const insertCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('context-os.op'))
         expect(insertCall).toBeTruthy()
-        const body = JSON.parse(String((insertCall![1] as RequestInit).body))
+        const [body, insert] = JSON.parse(String((insertCall![1] as RequestInit).body)).ops
+        expect(body.type).toBe('node.create')
+        expect(insert).toMatchObject({ type: 'placement.insertAfter', nodeId: body.id })
         expect(body).toMatchObject({
           kind: 'context',
           title: '上下文注入',
@@ -2185,10 +2188,10 @@ describe('ContextOS R3 Stage ① + ②', () => {
       expect(container.querySelector('[data-context-node="n-tp1"] [data-call-id="call_a1_1"]')).not.toBeNull()
     })
 
-    it('exposes reasoning and tool-pair in Seam insert menu and dispatches context-os.insert with matching kinds', async () => {
+    it('exposes reasoning and tool-pair in Seam insert menu and saves the matching kinds atomically', async () => {
       const userNode = makeChainNode({ placementId: 'pl-u1', nodeId: 'n-u1', kind: 'user', body: { text: 'hi' } })
       const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
-        const req = JSON.parse(String(init?.body ?? '{}'))
+        const req = JSON.parse(String(init?.body ?? '{}')).ops?.[0] ?? {}
         const createdKind = req.kind === 'tool-pair' ? 'tool-pair' : 'reasoning'
         const createdNode = makeChainNode({
           placementId: `pl-new-${createdKind}`,
@@ -2231,11 +2234,14 @@ describe('ContextOS R3 Stage ① + ②', () => {
 
       // Insert reasoning
       fireEvent.click(screen.getByRole('menuitem', { name: /思考过程/ }))
+      fireEvent.click(container.querySelector('[data-insertion] button[title^="原地保存"]')!)
       await waitFor(() => {
-        const insertCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('context-os.insert'))
+        const insertCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('context-os.op'))
         expect(insertCall).toBeTruthy()
-        const body = JSON.parse(String((insertCall![1] as RequestInit).body))
-        expect(body).toMatchObject({ kind: 'reasoning', title: '思考过程' })
+        const [body, insert] = JSON.parse(String((insertCall![1] as RequestInit).body)).ops
+        expect(body.type).toBe('node.create')
+        expect(insert).toMatchObject({ type: 'placement.insertAfter', nodeId: body.id })
+        expect(body).toMatchObject({ kind: 'reasoning', title: '思考' })
       })
 
       // Re-open menu (re-query plusBtn because busy=true temporarily unmounts seam controls during insert) and insert tool-pair
@@ -2247,11 +2253,14 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const plusBtn2 = seam0.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement
       fireEvent.contextMenu(plusBtn2)
       fireEvent.click(screen.getByRole('menuitem', { name: /工具调用/ }))
+      fireEvent.change(screen.getByLabelText('工具名称'), { target: { value: 'read_file' } })
+      fireEvent.click(container.querySelector('[data-insertion] button[title^="原地保存"]')!)
       await waitFor(() => {
-        const insertCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('context-os.insert'))
-        expect(insertCalls.length).toBeGreaterThanOrEqual(2)
-        const body = JSON.parse(String((insertCalls.at(-1)![1] as RequestInit).body))
-        expect(body).toMatchObject({ kind: 'tool-pair', title: '工具调用' })
+        const insertCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('context-os.op'))
+        expect(insertCalls).toHaveLength(2)
+        const [body, insert] = JSON.parse(String((insertCalls.at(-1)![1] as RequestInit).body)).ops
+        expect(body).toMatchObject({ type: 'node.create', kind: 'tool-pair', toolPair: { call: { name: 'read_file' } } })
+        expect(insert).toMatchObject({ type: 'placement.insertAfter', nodeId: body.id })
       })
     })
 
@@ -3968,7 +3977,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const headerActions = frame.querySelector('[data-group-edit-actions="true"]') as HTMLElement
       expect(headerActions).not.toBeNull()
       expect(headerActions.querySelector('[data-actions-placement="header"][data-actions-align="end"]')).not.toBeNull()
-      expect(screen.getByRole('button', { name: '取消' }).previousElementSibling?.textContent).toBe('删除')
+      expect(headerActions.textContent).not.toContain('删除')
       expect(headerActions.contains(screen.getByRole('button', { name: '取消' }))).toBe(true)
       expect(headerActions.contains(screen.getByRole('button', { name: '保存' }))).toBe(true)
       expect(headerActions.contains(screen.getByRole('button', { name: '分支' }))).toBe(true)

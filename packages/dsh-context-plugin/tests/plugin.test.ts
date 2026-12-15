@@ -2302,7 +2302,8 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
       })
       assert.equal(manager.getWorkspaceViewState(sidSeed).chain[1]?.pinned, true)
 
-      // HTTP /api/context-os.op returns removedCount & skippedPinnedCount for placement.removeRange
+      // HTTP /api/context-os.op returns removedCount & skippedPinnedCount when pin protection is enabled.
+      manager.setDeleteSkipsPinned(true)
       const opRoute = routes.get('/api/context-os.op')!
       const curState = manager.getWorkspaceViewState(sid)
       const rangeIds = [curState.chain[1]!.placementId!, curState.chain[2]!.placementId!]

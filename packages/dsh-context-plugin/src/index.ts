@@ -492,7 +492,7 @@ export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig | Resolved
   const dshHome = process.env['DSH_HOME'] || join(homedir(), '.dsh')
   const rootDir = rawConfig.rootDir || join(dshHome, 'context-workspaces')
   const hostInspector = buildHostInspector(ctx)
-  const manager = new DshContextManager(rootDir, hostInspector, ctx.logger)
+  const manager = new DshContextManager(rootDir, hostInspector, ctx.logger, { sessionsRoot: join(dshHome, 'sessions') })
   const runtimeBridge = buildRuntimeBridge(ctx, hostInspector)
   manager.setRuntimeBridge(runtimeBridge)
   manager.setDefaultPinRules(rawConfig.defaultPinRules)

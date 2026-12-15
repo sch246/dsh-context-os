@@ -5,15 +5,24 @@ import {
   type GroupTarget,
   type ReadFrozenArgs,
 } from './group-tools.ts'
-import { foldSnapshot, resolveFoldRange, type FoldSnapshot } from './fold-range.ts'
+import { resolveFoldRange, type FoldSnapshot } from './fold-range.ts'
+import { renderRead, renderSessions, type ReadOptions, type WorkspaceOptions } from './reading.ts'
 import type { DshContextManager } from './manager.ts'
 
 interface ExecContext {
   agent?: {
     session?: {
       id?: string
+      header?: { cwd?: string }
     }
   }
+}
+
+function readingCwd(manager: DshContextManager, exec?: ExecContext): string {
+  const session = exec?.agent?.session
+  const cwd = session?.header?.cwd || (session?.id && manager.readingProjectRoot(session.id))
+  if (!cwd) throw new Error('Reading requires a session working directory.')
+  return cwd
 }
 
 function requireSessionId(exec: ExecContext | undefined): string {
@@ -105,7 +114,7 @@ export function createContextTools(manager: DshContextManager) {
         const store = manager.getStore(sessionId)
         return store.runInReadSnapshot(() => {
           const map = manager.inspectContextMap(sessionId, args)
-          foldMaps.set(store, foldSnapshot(store.getGraph(), map.data))
+          foldMaps.set(store, map.snapshot)
           return textResult(map.text, map.data)
         })
       },
@@ -249,7 +258,7 @@ export function createContextTools(manager: DshContextManager) {
     },
     {
       name: 'context_fold',
-      description: 'Compress an inclusive range from the latest context_map on the active branch. Use the first and last bracketed slot IDs in display order, never numeric order. Both must be top-level or direct siblings in one group. Set start=end for one item. Refresh context_map without filters if the range changed.',
+      description: 'Compress an inclusive range on the active branch. Use known slot IDs directly or look them up with context_map. Filters only affect what the map shows. The range includes intervening rows hidden by filters. Use the first and last bracketed slot IDs in display order, never numeric order. Both must be top-level or direct siblings in one group. Set start=end for one item.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -270,11 +279,11 @@ export function createContextTools(manager: DshContextManager) {
         const store = manager.getStore(sessionId)
         if (typeof args.start !== 'string' || typeof args.end !== 'string' ||
             ['placementIds', 'childSlotIds', 'ownerPlacementId', 'containerSlotPath'].some(key => key in args)) {
-          throw new Error('context_fold requires start and end slot IDs from context_map. ID lists are no longer supported.')
+          throw new Error('context_fold requires start and end slot IDs. ID lists are no longer supported.')
         }
         const { revision, range } = store.runInReadSnapshot(() => {
           const graph = store.getGraph()
-          const current = foldSnapshot(graph, manager.inspectContextMap(sessionId).data)
+          const current = manager.inspectContextMap(sessionId).snapshot
           return {
             revision: graph.revision,
             range: resolveFoldRange(graph, foldMaps.get(store), current, args.start, args.end),
@@ -772,6 +781,46 @@ export function createContextTools(manager: DshContextManager) {
 
         store.applyOp({ type: 'slice.delete', sliceId: args.sliceId })
         return textResult(`Deleted slice ${args.sliceId}.`, { ok: true, sliceId: args.sliceId })
+      },
+    },
+    {
+      name: 'context_sessions',
+      description: 'Browse recent sessions in this working directory, including native history. Use session ids with context_read. Parent and children link related sessions.',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          main: { type: 'boolean', description: 'Only show main sessions.' },
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+          offset: { type: 'integer', minimum: 0 },
+        },
+      },
+      output: textOutput,
+      async execute(args: WorkspaceOptions = {}, exec?: ExecContext) {
+        const page = await manager.listReadingSessions(readingCwd(manager, exec), args)
+        return textResult(renderSessions(page), page)
+      },
+    },
+    {
+      name: 'context_read',
+      description: 'Read or search across sessions without switching context. Supply session ids or exact refs from earlier results. Groups open in physical order including frozen originals. A query alone searches the workspace. Follow previous, next, parent, group and alsoAt refs to explore. Repeat to refresh.',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          main: { type: 'boolean', description: 'Only main sessions. Use with kinds=["user"] to avoid subagent task prompts.' },
+          from: { type: 'array', items: { type: 'string' }, description: 'Session ids, unique short labels or refs. Omit to search the workspace.' },
+          query: { type: 'string', description: 'Case-insensitive substring. Search and surrounding rows show previews. Reopen any ref without query to read its full body.' },
+          kinds: { type: 'array', items: { type: 'string' }, description: 'Filter anchors, e.g. user, summary, assistant, container, tool, tool-pair, tool-exchange, context.' },
+          allBranches: { type: 'boolean', description: 'Include side branches, omitted and slices. Defaults to true for search, false for reading a session.' },
+          around: { type: 'integer', minimum: 0, maximum: 50, description: 'Also show this many neighbouring rows before and after each match.' },
+          limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Rows per page (default 16).' },
+          budget: { type: 'integer', minimum: 2, maximum: 100000, description: 'Body characters per page (default 6000).' },
+          cursor: { type: 'string', description: 'Continue nextCursor with the same main, from, query, kinds, allBranches and around.' },
+        },
+      },
+      output: textOutput,
+      async execute(args: ReadOptions, exec?: ExecContext) {
+        const page = await manager.readContextView(readingCwd(manager, exec), args)
+        return textResult(renderRead(page), page)
       },
     },
     {

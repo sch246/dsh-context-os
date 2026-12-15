@@ -1,7 +1,7 @@
 import type { ContextWorkspaceGraph } from '@dsh-context-os/context-store'
 import { compressionChildSteps, resolveGroupTarget } from './group-tools.ts'
 
-interface MapRow {
+export interface FoldMapRow extends Record<string, unknown> {
   slotId?: string
   placementId?: string
   ownerPlacementId?: string
@@ -13,9 +13,9 @@ interface MapRow {
 
 // Retain occurrence identities and versions only. Tool results appended after a map
 // advance the workspace revision even when the intended range is unchanged.
-export function foldSnapshot(graph: ContextWorkspaceGraph, data: Record<string, unknown>) {
-  if (graph.activeCursor.kind !== 'placement' || data.filteredByTokens) return []
-  return (data.rows as MapRow[]).filter(row => row.visible).map(row => {
+export function foldSnapshot(graph: ContextWorkspaceGraph, rows: FoldMapRow[]) {
+  if (graph.activeCursor.kind !== 'placement') return []
+  return rows.filter(row => row.visible).map(row => {
     const node = graph.nodes[row.nodeId]!
     const path = row.childSlotPath ?? []
     const owner = row.ownerPlacementId
@@ -36,7 +36,7 @@ function selection(rows: FoldSnapshot, start: string, end: string) {
   function locate(slot: string) {
     const i = rows.findIndex(row => row.slot === slot)
     if (!slot || i < 0 || rows.findLastIndex(row => row.slot === slot) !== i) {
-      throw new Error('Missing, frozen or ambiguous slot. Refresh context_map without filters and use unique slot IDs.')
+      throw new Error('Missing, frozen or ambiguous slot. Check the active branch and use unique slot IDs.')
     }
     return i
   }
@@ -58,11 +58,13 @@ export function resolveFoldRange(
   graph: ContextWorkspaceGraph, previous: FoldSnapshot | undefined, current: FoldSnapshot,
   start: string, end: string,
 ) {
-  if (!previous?.length) throw new Error('Read context_map on the active branch without filters before context_fold.')
-  const before = selection(previous, start, end)
+  if (graph.activeCursor.kind !== 'placement') throw new Error('context_fold requires an active branch.')
   const now = selection(current, start, end)
-  if (before.length !== now.length || now.some((row, i) => row.version !== before[i]!.version)) {
-    throw new Error('Compression range changed. Refresh context_map and review the range.')
+  if (previous?.length) {
+    const before = selection(previous, start, end)
+    if (before.length !== now.length || now.some((row, i) => row.version !== before[i]!.version)) {
+      throw new Error('Compression range changed. Refresh context_map and review the range.')
+    }
   }
 
   const first = now[0]!
