@@ -160,6 +160,7 @@ it('blocks writes and new branch or slice mounts of frozen originals', async (t)
   const { manager, execute } = fixture(t)
   const store = seedFrozen(manager)
   const before = store.getGraph()
+  await execute('context_map', {})
   const writes = [
     ['context_edit', { nodeId: 'innerOriginal', text: 'changed' }],
     ['context_edit', { nodeId: 'large', placementId: 'main', text: 'changed' }],
@@ -168,7 +169,7 @@ it('blocks writes and new branch or slice mounts of frozen originals', async (t)
     ['context_branch', { fromPlacementId: 'main', nodeId: 'innerOriginal' }],
     ['context_slice', { action: 'create', title: 'Mount history', nodeIds: ['innerOriginal'] }],
     ['context_unfold', { placementId: 'main', childSlotPath: ['c4'] }],
-    ['context_fold', { ownerPlacementId: 'main', containerSlotPath: ['c4'], childSlotIds: ['c7'], summaryTitle: 'new', summaryText: 'changed' }],
+    ['context_fold', { start: 'c7', end: 'c7', summaryTitle: 'new', summaryText: 'changed' }],
   ] as const
   for (const [name, args] of writes) await assert.rejects(execute(name, args), /frozen/i, name)
   assert.deepEqual(store.getGraph(), before)
@@ -185,8 +186,10 @@ it('uses physical group compression and restores the original members in place',
     { type: 'placement.append', id: 'original-position', nodeId: 'original' },
     { type: 'placement.append', id: 'pinned-position', nodeId: 'pinned' },
   ])
+  await execute('context_map', {})
+  const positions = store.getGraph().placements
   const folded = await execute('context_fold', {
-    placementIds: ['original-position', 'pinned-position'], summaryTitle: 'Summary', summaryText: 'Summary marker',
+    start: positions['original-position']!.slotId, end: positions['pinned-position']!.slotId, summaryTitle: 'Summary', summaryText: 'Summary marker',
   })
   const result = folded.data as { frozenCount: number; target: { placementId: string; childSlotPath: string[] } }
   assert.equal(result.frozenCount, 1)
@@ -217,13 +220,14 @@ it('resolves nested slot selections and returns the exact location for reading a
   ])
   const graph = store.getGraph()
   const input = {
-    ownerPlacementId: 'outer-placement',
-    containerSlotPath: graph.nodes.outer!.childSlotIds!,
-    childSlotIds: graph.nodes.inner!.childSlotIds!,
+    start: graph.nodes.inner!.childSlotIds![0],
+    end: graph.nodes.inner!.childSlotIds![1],
     summaryTitle: 'Summary',
     summaryText: 'Nested summary',
   }
-  await assert.rejects(execute('context_fold', { ...input, childSlotIds: ['stale'] }), /stale or ambiguous/)
+  await execute('context_map', {})
+  await assert.rejects(execute('context_fold', { ...input, end: 'stale' }), /ambiguous/)
+  await assert.rejects(execute('context_fold', { ...input, start: graph.nodes.outer!.childSlotIds![0] }), /same parent/)
   assert.deepEqual(store.getGraph(), graph)
   const result = (await execute('context_fold', input)).data as {
     target: { placementId: string; childSlotPath: string[] }
@@ -250,7 +254,9 @@ it('requires an explicit branching choice when compressing shared history', asyn
     { type: 'placement.append', id: 'active-tail', nodeId: 'tail' },
     { type: 'placement.branch', id: 'other-tail', fromPlacementId: 'middle', nodeId: 'other', moveCursor: false },
   ])
-  const input = { placementIds: ['middle'], summaryTitle: 'Summary', summaryText: 'Branch summary' }
+  await execute('context_map', {})
+  const slot = store.getGraph().placements.middle!.slotId
+  const input = { start: slot, end: slot, summaryTitle: 'Summary', summaryText: 'Branch summary' }
   const graph = store.getGraph()
   await assert.rejects(execute('context_fold', input), /branch/i)
   assert.deepEqual(store.getGraph(), graph)
@@ -262,4 +268,55 @@ it('requires an explicit branching choice when compressing shared history', asyn
   const other = JSON.stringify(store.materialize().messages)
   assert.match(other, /Shared original.+Other tail/)
   assert.doesNotMatch(other, /Branch summary|Active tail/)
+})
+
+it('folds both endpoints and every intervening occurrence in physical order despite later appends', async (t) => {
+  const { manager, execute } = fixture(t)
+  const store = manager.getStore(sessionId)
+  store.applyOps([
+    { type: 'node.create', id: 'item', kind: 'assistant', title: 'Item', text: 'Repeated' },
+    { type: 'node.create', id: 'gap', kind: 'assistant', title: 'Middle', text: 'Middle' },
+    { type: 'placement.append', id: 'first', nodeId: 'item' },
+    { type: 'placement.append', id: 'last', nodeId: 'item' },
+    { type: 'placement.insertAfter', afterPlacementId: 'first', nodeId: 'gap' },
+  ])
+  const { first, last } = store.getGraph().placements
+  const input = { start: first!.slotId, end: last!.slotId, summaryTitle: 'Test', summaryText: 'Both ends' }
+  await assert.rejects(execute('context_fold', input), /context_map/)
+  await execute('context_map', {})
+  store.applyOp({ type: 'placement.append', id: 'tail', nodeId: 'gap' })
+  const before = store.getGraph()
+  await assert.rejects(execute('context_fold', { ...input, start: input.end, end: input.start }), /order/)
+  await assert.rejects(execute('context_fold', { ...input, placementIds: ['first'] }), /ID lists/)
+  assert.deepEqual(store.getGraph(), before)
+  const { target } = (await execute('context_fold', input)).data as { target: object }
+  const page = (await execute('context_read_frozen', target)).data as ReadPage
+  assert.deepEqual(page.rows.map(row => row.text), ['Repeated', 'Middle', 'Repeated'])
+  assert.match(JSON.stringify(store.materialize().messages), /Both ends.+Middle/)
+})
+
+it('rejects changed or hidden interiors without touching the workspace', async (t) => {
+  const { manager, execute } = fixture(t)
+  const store = manager.getStore(sessionId)
+  store.applyOps([
+    { type: 'node.create', id: 'a', kind: 'assistant', title: 'A', text: 'Original' },
+    { type: 'node.create', id: 'b', kind: 'assistant', title: 'B', text: 'Inserted' },
+    { type: 'placement.append', id: 'first', nodeId: 'a' },
+    { type: 'placement.append', id: 'last', nodeId: 'a' },
+  ])
+  const { first, last } = store.getGraph().placements
+  const input = { start: first!.slotId, end: last!.slotId, summaryTitle: 'Test', summaryText: 'Stale' }
+  await execute('context_map', {})
+  const inserted = store.applyOp({ type: 'placement.insertAfter', afterPlacementId: 'first', nodeId: 'b' }).createdId!
+  const changed = store.getGraph()
+  await assert.rejects(execute('context_fold', input), /range changed/)
+  assert.deepEqual(store.getGraph(), changed)
+  await execute('context_map', {})
+  await execute('context_edit', { nodeId: 'b', text: 'Updated body' })
+  await assert.rejects(execute('context_fold', input), /range changed/)
+  await execute('context_omit', { placementId: inserted })
+  await execute('context_map', {})
+  const hidden = store.getGraph()
+  await assert.rejects(execute('context_fold', input), /omitted/)
+  assert.deepEqual(store.getGraph(), hidden)
 })

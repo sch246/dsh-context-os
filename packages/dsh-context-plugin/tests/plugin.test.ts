@@ -6411,8 +6411,9 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
 
         const foldTool = tools.find((tool) => tool.name === 'context_fold')!
         const unfoldTool = tools.find((tool) => tool.name === 'context_unfold')!
+        await tools.find((tool) => tool.name === 'context_map')!.execute({}, exec)
         const folded = await foldTool.execute({
-          placementIds: [chain[1]!.placementId!, chain[2]!.placementId!], summaryTitle: 'Tool Group', summaryText: 'Via tool',
+          start: chain[1]!.slotId!, end: chain[2]!.slotId!, summaryTitle: 'Tool Group', summaryText: 'Via tool',
         }, exec)
         const { target } = folded.data as { target: { placementId: string; childSlotPath: string[] } }
         assert.ok(target.placementId)

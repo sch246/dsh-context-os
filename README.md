@@ -101,6 +101,16 @@ pnpm build
 
 随后在该 profile 目录下执行 `pnpm install` 并重启 DSH Web 实例即可。未挂载该插件时，已打补丁的 DSH 引擎 100% 保持原厂行为。
 
+## 按范围压缩上下文
+
+先调用 `context_map`，再把同一层级、同一父组内首尾两项的方括号短 ID 传给 `context_fold`。顶层也按这个规则选择。按地图显示的先后顺序取闭区间，包含两端和中间全部成员。压缩单项时两端填相同的 ID。
+
+```json
+{"start":"c12","end":"c18","summaryTitle":"讨论结论","summaryText":"保留决定和未解决的问题。"}
+```
+
+新接口不再接受 ID 数组。选区变化、跨组或穿过隐藏成员时会拒绝操作。遇到过期或重复的短 ID，请重新读取未过滤的地图并确认选区。会话末尾追加工具记录不会使原选区失效。可用返回的 `target` 调用 `context_read_frozen` 阅读原文，或用 `context_unfold` 还原。
+
 ## 默认钉住规则
 
 插件配置 `defaultPinRules` 使用规则列表；缺省为 `[{ kind: 'system' }, { kind: 'user' }]`，设为 `[]` 可关闭默认钉住。每条规则目前只支持 `kind`，可选 `system`、`user`、`context`（上下文注入）、`reasoning`（思考）、`assistant`、`tool-pair`（同一节点中的工具调用与结果）。例如，`defaultPinRules: [{ kind: 'system' }, { kind: 'user' }, { kind: 'assistant' }]` 会额外钉住新助手回复。钉住助手或工具内容会增加压缩后保留的原文 token。
