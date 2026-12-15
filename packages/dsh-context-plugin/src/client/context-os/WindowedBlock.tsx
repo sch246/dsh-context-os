@@ -9,6 +9,7 @@ export function shouldWindowBlocks(count: number): boolean {
 
 // Rows have the same list parent. Resolve its scroll container once per list.
 const windows = new WeakMap<Element, {
+  anchor?: { element: Element; scroller: HTMLElement; viewportTop: number }
   observer: IntersectionObserver
   sizes: ResizeObserver
   listeners: Map<Element, VisibilityListener>
@@ -19,11 +20,18 @@ function observeRow(element: HTMLElement, listener: VisibilityListener, height: 
   const key = element.parentElement!
   let group = windows.get(key)
   if (!group) {
-    let root: HTMLElement | null = key
-    while (root && !/^(auto|scroll|overlay)$/.test(getComputedStyle(root).overflowY)) root = root.parentElement
+    let root: HTMLElement | null = key.closest('[data-conversation-scroll]') ?? key
+    while (root && !root.hasAttribute('data-conversation-scroll') && !/^(auto|scroll|overlay)$/.test(getComputedStyle(root).overflowY)) root = root.parentElement
     const listeners = new Map<Element, VisibilityListener>()
     const heights = new Map<Element, { current: number }>()
     const observer = new IntersectionObserver(entries => {
+      // The body's page commit and the subsequent placeholder swaps are separate layouts.
+      // Measure only the residual viewport shift after native scroll anchoring, once per batch.
+      if (root && group && entries.some(entry => entry.isIntersecting && entry.target.hasAttribute('data-window-placeholder'))) {
+        const top = root.getBoundingClientRect().top
+        const anchor = Array.from(key.children).find(row => listeners.has(row) && row.getBoundingClientRect().bottom > top)
+        if (anchor) group.anchor = { element: anchor, scroller: root, viewportTop: anchor.getBoundingClientRect().top }
+      }
       for (const entry of entries) listeners.get(entry.target)?.(entry.isIntersecting)
     }, { root, rootMargin: '600px 0px' })
     const sizes = new ResizeObserver(entries => {
@@ -70,6 +78,15 @@ export function WindowedBlock({ node, occurrenceKey, index, turn, initial, retai
   const mounted = retain || visible
 
   useLayoutEffect(() => observeRow(ref.current!, setVisible, height), [])
+  useLayoutEffect(() => {
+    const group = windows.get(ref.current!.parentElement!)
+    if (!group?.anchor) return
+    const { element, scroller, viewportTop } = group.anchor
+    delete group.anchor
+    if (!element.isConnected) return
+    const delta = element.getBoundingClientRect().top - viewportTop
+    if (Math.abs(delta) >= 0.5) scroller.scrollTop += delta
+  }, [mounted])
 
   return mounted ? <div ref={ref}>{children()}</div> : (
     <div ref={ref} style={{ height: height.current }} data-window-placeholder=""

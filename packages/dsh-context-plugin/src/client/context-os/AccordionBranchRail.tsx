@@ -52,6 +52,7 @@ export interface AccordionBranchRailProps {
   readonly disabled?: boolean
   readonly scrollContainerRef: RefObject<HTMLDivElement | null>
   readonly flowColumnRef: RefObject<HTMLDivElement | null>
+  readonly onNavigatePlacement?: (placementId: string) => void
   readonly onNavigateTurn: (item: TurnRailItem) => void
   readonly onSwitchBranch: (tipPlacementId: string) => void
 }
@@ -194,6 +195,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
   scrollContainerRef,
   flowColumnRef,
   onNavigateTurn,
+  onNavigatePlacement,
 }: AccordionBranchRailProps): ReactElement | null {
   const {
     state: highlightState,
@@ -1026,11 +1028,15 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         return
       }
     }
+    if (bar.placementId && onNavigatePlacement) {
+      onNavigatePlacement(bar.placementId)
+      return
+    }
     if (bar.turn !== undefined) {
       const nativeItem = nativeByTurn.get(bar.turn)
       if (nativeItem) onNavigateTurn(nativeItem)
     }
-  }, [flowColumnRef, nativeByTurn, onNavigateTurn])
+  }, [flowColumnRef, nativeByTurn, onNavigateTurn, onNavigatePlacement])
 
   const scrollToFork = useCallback((fork: RailForkAtom) => {
     const column = flowColumnRef.current
@@ -1040,8 +1046,11 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       ?? column.querySelector<HTMLElement>(`[data-context-block="${CSS.escape(fork.anchorOccurrenceKey)}"]`)
     if (target && typeof target.scrollIntoView === 'function') {
       target.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'center' })
+    } else {
+      const child = fork.items[fork.activeIndex]
+      if (child) onNavigatePlacement?.(child.id)
     }
-  }, [flowColumnRef])
+  }, [flowColumnRef, onNavigatePlacement])
 
   const showPreviewForElement = useCallback((el: HTMLElement, title: string, subtitle?: string) => {
     const navRect = navRef.current?.getBoundingClientRect()

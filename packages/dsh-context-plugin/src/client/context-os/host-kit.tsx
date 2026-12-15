@@ -3,7 +3,7 @@ import { createContext, useContext, useCallback, useEffect, useRef, useState, us
 import type { LeadingHandleOptions } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ComponentType, ReactElement, ReactNode, RefObject } from 'react'
 import type { ChatNode, ToolArgs, ToolCallBlock, RunningToolCall, ProcessActivity, ProcessActivitySummary, RunningProcessActivity, KnownContextForm, ContextProducerView, ChatSnapshot, ChatNodeStore, ChatNodeProcessSource, ChatNodeSource, ChatTurnProcessPresentation, ChatConversationViewNode, TurnNavigationItem, TurnRailItem, ConversationGroupedView, ConversationGroupData, GroupKey, GroupSnapshot, RenderEntry, MessageImageLoader, PendingSubmission, PendingSteeringInput, ConversationLocationDataStore, ConversationTurnDataMap, UserContentData, CompactionSummaryNode, ObservableSnapshot } from './host-data.ts'
-import type { WorkspaceViewState } from './types.ts'
+import type { ChainNodeView, WorkspaceViewState } from './types.ts'
 import type { ReconciledFlowItem } from './reconcile-step.ts'
 export type * from './host-data.ts'
 
@@ -1150,6 +1150,8 @@ export interface ChatFlowContextOsProps {
   readonly loading: boolean
   readonly setState: (next: WorkspaceViewState | null | ((previous: WorkspaceViewState | null) => WorkspaceViewState | null)) => void
   readonly refresh: (force?: boolean) => Promise<WorkspaceViewState | null>
+  readonly loadAll?: () => Promise<WorkspaceViewState>
+  readonly loadDetail?: (placementId: string) => Promise<ChainNodeView>
   readonly pendingScrollPlacementId: string | null
   readonly clearPendingScroll: () => void
   readonly registerFloatingActions?: ((actions: { run: () => void; openTraces: () => void } | null) => void) | undefined

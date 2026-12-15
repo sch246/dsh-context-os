@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ContextToolbar } from './ContextToolbar.tsx'
 import type { ComponentType } from 'react'
 import { AccordionBranchRail } from './AccordionBranchRail.tsx'
-import { applyContextOp } from './api.ts'
+import { applyContextOp, fetchWorkspaceState } from './api.ts'
 import { ContextFlow } from './ContextFlow.tsx'
 import {
   ContextHighlightContext,
@@ -30,18 +30,13 @@ import {
 import { deriveFallbackRawProjection, filterRawChatView } from './raw-projection.ts'
 import { extractVisibleScrollOrder, reconcileContextFlowItems } from './reconcile-step.ts'
 import { useContextState } from './useContextState.ts'
-import type { ChainNodeView, SessionCapabilityHint, WorkspaceViewState } from './types.ts'
+import type { SessionCapabilityHint, WorkspaceViewState } from './types.ts'
+import { containsPlacement, navigationChain, visibleItems } from './chat-window.ts'
+import { branchSignature, capturePosition, createReadingMemory, restorePosition, type ReadingPosition } from './reading-position.ts'
 
 const CLOSE_LATCH_MS = 75
 const ENTER_SETTLE_MS = 195
 const FLIP_EDGE_SETTLE_MS = 250
-
-interface BranchScrollMemoryEntry {
-  readonly scrollTop: number
-  readonly atBottom: boolean
-  readonly anchorKey: string | null
-  readonly anchorOffset: number
-}
 
 interface PendingScrollRestore {
   readonly token: number
@@ -65,23 +60,6 @@ function escapeAttrValue(value: string): string {
     return CSS.escape(value)
   }
   return value.replace(/["\\]/g, '\\$&')
-}
-
-function deriveBranchSignatureFromState(state: WorkspaceViewState | null): string {
-  if (!state) return ''
-  const parts: string[] = []
-  for (const node of state.chain) {
-    if (node.siblings && node.siblings.total > 1) {
-      const fid = node.siblings.parentId ?? '__root__'
-      const activeSib = node.siblings.items[node.siblings.activeIndex]
-      parts.push(`${fid}:${activeSib?.id ?? node.siblings.activeIndex}`)
-    }
-  }
-  if (parts.length > 0) return parts.join('|')
-  const cursor = state.activeCursor ?? state.graph?.activeCursor
-  if (cursor?.kind === 'placement') return `cursor:${cursor.placementId}`
-  if (cursor?.kind === 'slice') return `slice:${cursor.sliceId}`
-  return state.chain.at(-1)?.placementId ?? ''
 }
 
 /** Register one stable wrapper in the generic Chat extension roster. */
@@ -111,16 +89,6 @@ function sessionCapabilityHint(input: ChatViewExtensionWrapperProps['input']): S
 /** Adapt one native Chat view through explicitly supplied host capabilities. */
 export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settings }: ChatViewExtensionWrapperProps & { Settings?: ComponentType | undefined }) {
   const sessionHint = useMemo(() => sessionCapabilityHint(input), [input.sessionRow, input.agentPreset, input.blank])
-  const contextState = useContextState({
-    sessionId: input.sessionId,
-    running: input.running,
-    blank: input.blank,
-    sessionHint,
-    selectedProvider: (input.sessionRow as { projectionValues?: { modelSelection?: { next?: { provider?: string } } } } | undefined)
-      ?.projectionValues?.modelSelection?.next?.provider,
-    latestChatOrderLen: input.order.length,
-    latestTurn: input.chatSnapshot.timeline.turnOrder.at(-1),
-  })
   const floatingActionsRef = useRef<{ run: () => void; openTraces: () => void } | null>(null)
   const [floatingBusy, setFloatingBusy] = useState(false)
   const registerFloatingActions = useCallback((actions: { run: () => void; openTraces: () => void } | null) => {
@@ -136,7 +104,11 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
   const selectFlowRangeHandlerRef = useRef<((target: FlowRangeSelectTarget) => void) | null>(null)
   const hostListRefObjRef = useRef<RefObject<HTMLDivElement | null> | null>(null)
   const hostColumnRefObjRef = useRef<RefObject<HTMLDivElement | null> | null>(null)
-  const branchScrollMemoryRef = useRef<Map<string, BranchScrollMemoryEntry>>(new Map())
+  const [reading] = useState(createReadingMemory)
+  const pagePosition = useRef<ReadingPosition | null>(null)
+  const settlePositionRef = useRef<ReadingPosition | null>(null)
+  const lastJumpReleaseRef = useRef<string | null>(null)
+  const opened = useRef<string | null>(null)
   const pendingScrollRestoreRef = useRef<PendingScrollRestore | null>(null)
   const switchTokenRef = useRef(0)
   const switchTimersRef = useRef<number[]>([])
@@ -182,6 +154,8 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     clearSwitchTimers()
     clearColumnFlip()
     pendingScrollRestoreRef.current = null
+    settlePositionRef.current = null
+    lastJumpReleaseRef.current = null
     setBranchSwitch(null)
     setHighlightState(EMPTY_HIGHLIGHT_STATE)
   }, [input.sessionId, clearSwitchTimers, clearColumnFlip])
@@ -202,44 +176,58 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     return null
   }, [])
 
-  const captureCurrentBranchScroll = useCallback((sessionId: string, branchSig: string): void => {
-    if (!sessionId || !branchSig) return
+  const resolveColumn = useCallback(() => hostColumnRefObjRef.current?.current
+    ?? resolveScrollContainer()?.querySelector<HTMLElement>('[data-context-os-flow]') ?? null, [resolveScrollContainer])
+  const position = useCallback((current: WorkspaceViewState) => {
     const scroller = resolveScrollContainer()
-    const col = hostColumnRefObjRef.current?.current ?? null
-    if (!scroller) return
-    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
-    const atBottom = maxScroll > 0 && (maxScroll - scroller.scrollTop) <= 24
-    let anchorKey: string | null = null
-    let anchorOffset = 0
-    if (col) {
-      const scrollerRect = scroller.getBoundingClientRect()
-      const blocks = col.querySelectorAll<HTMLElement>('[data-context-block]')
-      for (const el of blocks) {
-        if (el.parentElement?.closest('[data-context-block]') !== null) continue
-        const rect = el.getBoundingClientRect()
-        if (rect.height <= 0) continue
-        if (rect.bottom > scrollerRect.top + 8) {
-          anchorKey = el.dataset.contextBlock ?? null
-          anchorOffset = rect.top - scrollerRect.top
-          break
-        }
-      }
-    }
-    branchScrollMemoryRef.current.set(`${sessionId}::${branchSig}`, {
-      scrollTop: scroller.scrollTop,
-      atBottom,
-      anchorKey,
-      anchorOffset,
-    })
-  }, [resolveScrollContainer])
+    const column = resolveColumn()
+    return scroller && column ? capturePosition(current, scroller, column) : null
+  }, [resolveColumn, resolveScrollContainer])
+  const beforePageCommit = useCallback((current: WorkspaceViewState) => {
+    if (pendingScrollRestoreRef.current || !opened.current) return
+    pagePosition.current = position(current)
+    setReleaseFollowToken(n => n + 1)
+  }, [position])
+  const contextState = useContextState({
+    reading, beforePageCommit,
+    sessionId: input.sessionId,
+    running: input.running,
+    blank: input.blank,
+    sessionHint,
+    selectedProvider: (input.sessionRow as { projectionValues?: { modelSelection?: { next?: { provider?: string } } } } | undefined)
+      ?.projectionValues?.modelSelection?.next?.provider,
+    latestChatOrderLen: input.order.length,
+    latestTurn: input.chatSnapshot.timeline.turnOrder.at(-1),
+  })
+  const contextModeActive = contextState.available && contextState.effectiveMode === 'context'
+    && contextState.state?.sessionId === input.sessionId
 
   const registerSelectFlowRange = useCallback((handler: ((target: FlowRangeSelectTarget) => void) | null) => {
     selectFlowRangeHandlerRef.current = handler
   }, [])
 
+  const pendingRange = useRef<{ sessionId: string; revision: number; target: FlowRangeSelectTarget } | null>(null)
   const selectFlowRange = useCallback((target: FlowRangeSelectTarget) => {
+    const current = contextState.state
+    if (current?.chatWindow && target.placementIds.some(id => !current.chain.some(row => row.placementId === id))) {
+      const range = { sessionId: current.sessionId, revision: current.revision, target }
+      pendingRange.current = range
+      void contextState.loadAll().catch(() => {
+        if (pendingRange.current === range) pendingRange.current = null
+      })
+      return
+    }
     selectFlowRangeHandlerRef.current?.(target)
-  }, [])
+  }, [contextState.state, contextState.loadAll])
+  useEffect(() => {
+    const range = pendingRange.current
+    const current = contextState.state
+    if (!range || current?.chatWindow) return
+    pendingRange.current = null
+    if (current?.sessionId === range.sessionId && current.revision === range.revision) {
+      selectFlowRangeHandlerRef.current?.(range.target)
+    }
+  }, [contextState.state])
 
   const setLinkedHover = useCallback((next: LinkedHoverTarget | null) => {
     setHighlightState((prev) => (prev.linkedHover === next ? prev : { ...prev, linkedHover: next }))
@@ -287,9 +275,13 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
 
     clearSwitchTimers()
     clearColumnFlip()
+    settlePositionRef.current = null
 
-    const prevSig = deriveBranchSignatureFromState(currentState)
-    captureCurrentBranchScroll(input.sessionId, prevSig)
+    const previous = position(currentState)
+    if (previous) {
+      reading.save(previous)
+      reading.flush()
+    }
 
     const token = switchTokenRef.current + 1
     switchTokenRef.current = token
@@ -320,7 +312,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       committed = true
 
       const nextState = arrivedState
-      const targetBranchSig = deriveBranchSignatureFromState(nextState)
+      const targetBranchSig = branchSignature(nextState)
 
       pendingScrollRestoreRef.current = {
         token,
@@ -354,13 +346,31 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       switchTimersRef.current.push(closeTimer)
     }
 
+    // The fork row belongs to the selected child (also works for the synthetic root fork).
+    const fork = (currentState.chatWindow?.directory ?? currentState.chain).find(node => node.siblings
+      && (node.siblings.parentId ?? '__root__') === req.forkPlacementId)
+    const forkChild = fork?.siblings?.items[req.toIndex]?.id ?? req.forkPlacementId
+    const remembered = req.source === 'rail' ? reading.read(input.sessionId, undefined, req.tipPlacementId) : undefined
+    const anchorPlacementId = remembered?.atBottom ? undefined : remembered?.anchorPlacementId ?? forkChild
     void applyContextOp(
       input.sessionId,
       { type: 'cursor.set', cursor: { kind: 'placement', placementId: req.tipPlacementId } },
-      { expectedRevision: currentState.revision },
-    ).then((res) => {
+      { expectedRevision: currentState.revision, page: { anchorPlacementId } },
+    ).then(async (res) => {
       if (token !== switchTokenRef.current) return
-      arrivedState = res.state
+      let next = res.state
+      // A different tab may have extended this leaf since it was last visited. The tip is
+      // a request hint only. Verify the actual path before committing the rail transition.
+      if (req.source === 'rail' && next.chatWindow) {
+        const actual = reading.read(input.sessionId, branchSignature(next))
+        const target = actual?.atBottom ? undefined : actual?.anchorPlacementId ?? forkChild
+        if (target !== anchorPlacementId && (target ? !containsPlacement(next, target) : next.chatWindow.end < next.chatWindow.total)) {
+          const page = await fetchWorkspaceState(input.sessionId, sessionHint, undefined, { anchorPlacementId: target })
+          if (token !== switchTokenRef.current || page.revision !== next.revision) throw new Error('分支已变化')
+          next = page
+        }
+      }
+      arrivedState = next
       tryCommit()
     }).catch(() => {
       if (token !== switchTokenRef.current) return
@@ -373,7 +383,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     input.sessionId,
     clearSwitchTimers,
     clearColumnFlip,
-    captureCurrentBranchScroll,
+    position, reading, sessionHint,
     contextState.setState,
     contextState.refresh,
   ])
@@ -381,14 +391,51 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
   // Post-commit scroll authority: runs in parent `useLayoutEffect` strictly AFTER `ChatView`/`useChatScroll`
   // and strictly BEFORE first paint, guaranteeing exact middle pinning (+ smooth edge FLIP) or rail scroll memory.
   useLayoutEffect(() => {
+    if (!contextModeActive || !state) {
+      opened.current = null
+      pagePosition.current = null
+      settlePositionRef.current = null
+      lastJumpReleaseRef.current = null
+      return
+    }
     const pending = pendingScrollRestoreRef.current
-    if (!pending || !state) return
+    const scroller = resolveScrollContainer()
+    const col = resolveColumn()
+    if (!scroller || !col) return
+    const first = opened.current !== input.sessionId
+    opened.current = input.sessionId
+    const saved = pagePosition.current
+    pagePosition.current = null
+    if (contextState.jumping || contextState.pendingScrollPlacementId) {
+      pendingScrollRestoreRef.current = null
+      settlePositionRef.current = null
+      const jumpKey = `${input.sessionId}:${contextState.pendingScrollPlacementId ?? 'jumping'}`
+      if (lastJumpReleaseRef.current !== jumpKey) {
+        lastJumpReleaseRef.current = jumpKey
+        setReleaseFollowToken(n => n + 1)
+      }
+      return
+    }
+    lastJumpReleaseRef.current = null
+    if (!pending) {
+      const settle = settlePositionRef.current
+      if (settle && settle.sessionId === input.sessionId) {
+        settlePositionRef.current = null
+        restorePosition(scroller, col, settle)
+      } else if (first) {
+        const mem = reading.read(input.sessionId, branchSignature(state))
+        restorePosition(scroller, col, mem)
+        if (mem && !mem.atBottom) {
+          settlePositionRef.current = mem
+          setReleaseFollowToken(n => n + 1)
+        }
+      } else if (saved && saved.sessionId === input.sessionId) {
+        restorePosition(scroller, col, saved)
+      }
+      return
+    }
     if (state.revision < pending.expectedRevision) return
     pendingScrollRestoreRef.current = null
-
-    const scroller = resolveScrollContainer()
-    const col = hostColumnRefObjRef.current?.current ?? null
-    if (!scroller || !col) return
 
     clearColumnFlip()
 
@@ -449,24 +496,10 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     }
 
     // source === 'rail': restore remembered scroll position for the target branch
-    const mem = branchScrollMemoryRef.current.get(`${input.sessionId}::${pending.targetBranchSig}`)
+    const mem = reading.read(input.sessionId, pending.targetBranchSig)
     const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
-    if (mem) {
-      if (mem.atBottom) {
-        scroller.scrollTop = maxScroll
-      } else if (mem.anchorKey) {
-        const anchorEl = col.querySelector<HTMLElement>(
-          `[data-context-block="${escapeAttrValue(mem.anchorKey)}"]`,
-        )
-        if (anchorEl) {
-          const curOffset = anchorEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-          scroller.scrollTop = Math.max(0, Math.min(maxScroll, scroller.scrollTop + curOffset - mem.anchorOffset))
-        } else {
-          scroller.scrollTop = Math.max(0, Math.min(maxScroll, mem.scrollTop))
-        }
-      } else {
-        scroller.scrollTop = Math.max(0, Math.min(maxScroll, mem.scrollTop))
-      }
+    if (mem && (!mem.anchorPlacementId || mem.atBottom || containsPlacement(state, mem.anchorPlacementId))) {
+      restorePosition(scroller, col, mem)
       return
     }
 
@@ -479,8 +512,53 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       const curOffset = forkEl.getBoundingClientRect().top - scrollerRect.top
       const desiredOffset = Math.min(220, scrollerRect.height * 0.34)
       scroller.scrollTop = Math.max(0, Math.min(maxScroll, scroller.scrollTop + curOffset - desiredOffset))
+    } else {
+      scroller.scrollTop = maxScroll
     }
-  }, [state, branchSwitch?.token, input.sessionId, resolveScrollContainer, clearColumnFlip])
+  }, [state, branchSwitch?.token, releaseFollowToken, input.sessionId, resolveScrollContainer, resolveColumn, clearColumnFlip,
+    contextModeActive, contextState.jumping, contextState.pendingScrollPlacementId, reading])
+
+  useLayoutEffect(() => {
+    if (!contextModeActive) return
+    const scroller = resolveScrollContainer()
+    if (!scroller) return
+    let writing: number | undefined
+    let paging = false
+    const flush = () => {
+      window.clearTimeout(writing)
+      reading.flush()
+    }
+    const onScroll = () => {
+      const current = stateRef.current
+      if (!current || current.sessionId !== input.sessionId || pendingScrollRestoreRef.current || settlePositionRef.current || contextState.jumping) return
+      const here = position(current)
+      if (here) {
+        reading.save(here)
+        window.clearTimeout(writing)
+        writing = window.setTimeout(flush, 150)
+      }
+      const page = current.chatWindow
+      if (!page || paging || !scroller.clientHeight) return
+      const margin = Math.min(320, scroller.clientHeight / 2)
+      const first = current.chain[0]
+      const last = current.chain.at(-1)
+      const request = first && page.start > 0 && scroller.scrollTop <= margin
+        ? { beforePlacementId: first.placementId ?? first.nodeId }
+        : last && page.end < page.total && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= margin
+          ? { afterPlacementId: last.placementId ?? last.nodeId } : null
+      if (request) {
+        paging = true
+        void contextState.loadPage(request).finally(() => { paging = false })
+      }
+    }
+    scroller.addEventListener('scroll', onScroll, { passive: true })
+    window.addEventListener('pagehide', flush)
+    return () => {
+      scroller.removeEventListener('scroll', onScroll)
+      window.removeEventListener('pagehide', flush)
+      flush()
+    }
+  }, [contextModeActive, input.sessionId, contextState.jumping, contextState.loadPage, position, reading, resolveScrollContainer])
 
   const highlightController = useMemo<ContextHighlightController>(() => ({
     state: highlightState,
@@ -517,12 +595,11 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     && !input.blank
     && !sessionHint.isAcp
     && Boolean(input.sessionId)
-  const contextModeActive = contextState.available && contextState.effectiveMode === 'context' && state !== null
   const showContextFloatingBar =
     bootingContextMode
     || (contextState.available && !input.blank && Boolean(state?.exists) && state?.capabilities?.driver !== 'acp')
-  const reconciledItems = useMemo(() => contextModeActive && state ? reconcileContextFlowItems({
-    chain: state?.chain ?? [],
+  const railItems = useMemo(() => contextModeActive && state ? reconcileContextFlowItems({
+    chain: navigationChain(state),
     chatSnapshot: input.chatSnapshot,
     running: input.running,
     recentCommits: state?.recentCommits,
@@ -530,12 +607,15 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     runningState: state?.rawProjection?.runningState,
     settlingTurn: contextState.settlingTurn,
   }, hostKit.utils) : [], [contextModeActive, state, input.chatSnapshot, input.running, contextState.settlingTurn, hostKit.utils])
+  const reconciledItems = useMemo(() => visibleItems(railItems, state?.chatWindow), [railItems, state?.chatWindow])
   const contextVisibleScroll = useMemo(() => extractVisibleScrollOrder(reconciledItems), [reconciledItems])
+  const navigation = useMemo(() => railItems === reconciledItems ? contextVisibleScroll : extractVisibleScrollOrder(railItems),
+    [railItems, reconciledItems, contextVisibleScroll])
   const filteredRawView = useMemo(() => {
     if (!showContextFloatingBar || contextModeActive || !state) return null
     const cursor = state.activeCursor ?? state.graph?.activeCursor
     const cursorId = cursor?.kind === 'placement' ? cursor.placementId : cursor?.kind === 'slice' ? cursor.sliceId : null
-    const projection = state.rawProjection ?? deriveFallbackRawProjection(state.chain, input.chatSnapshot, input.running, state.revision, cursorId)
+    const projection = state.rawProjection ?? deriveFallbackRawProjection(navigationChain(state), input.chatSnapshot, input.running, state.revision, cursorId)
     return filterRawChatView({
       projection,
       entries: input.entries,
@@ -571,7 +651,9 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       sessionId: input.sessionId,
       state,
       reconciledItems,
-      turnByOccurrenceKey: contextVisibleScroll.turnByOccurrenceKey,
+      turnByOccurrenceKey: navigation.turnByOccurrenceKey,
+      loadDetail: contextState.loadDetail,
+      loadAll: contextState.loadAll,
       error: contextState.error,
       loading: contextState.loading,
       setState: contextState.setState,
@@ -599,8 +681,9 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
         hostColumnRefObjRef.current = navProps.flowColumnRef
         return (
           <AccordionBranchRail
-            reconciledItems={reconciledItems}
-            turnByOccurrenceKey={contextVisibleScroll.turnByOccurrenceKey}
+            reconciledItems={railItems}
+            turnByOccurrenceKey={navigation.turnByOccurrenceKey}
+            onNavigatePlacement={contextState.navigate}
             nativeRailItems={navProps.items}
             activeTurn={navProps.activeTurn}
             busyTurn={navProps.busyTurn}

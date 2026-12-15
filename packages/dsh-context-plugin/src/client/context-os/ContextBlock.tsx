@@ -211,6 +211,8 @@ export interface ContextBlockProps {
   readonly loadImage: ChatFlowSlotProps['loadImage']
   readonly collapsedMap: Readonly<Record<string, boolean>>
   readonly onSetCollapsed: (collapseKey: string, collapsed: boolean) => void
+  /** Fetch the owning top-level placement's full node tree before consuming deferred content. */
+  readonly onLoadDetail?: ((placementId: string) => Promise<ChainNodeView | null>) | undefined
   readonly edits: EditSession
   readonly editKey: string
   readonly onStartEdit: (key: string, node: ChainNodeView, target: EditingTarget) => void
@@ -293,6 +295,26 @@ function splitUserContent(content: readonly unknown[]): UserContentData {
     }
   }
   return { text: texts.join(''), attachments, extraBlocks }
+}
+
+/** True when this view node (or a descendant) is still a read-only detail placeholder. */
+export function hasDeferredDetail(node: ChainNodeView): boolean {
+  if (node.deferred !== undefined) return true
+  return node.kind === 'container' && (node.children?.some(child => hasDeferredDetail(child)) ?? false)
+}
+
+/** Resolve a nested child path inside a fully loaded top-level node. */
+export function resolveChildPathView(
+  node: ChainNodeView,
+  path: readonly ChildStepRef[] | undefined,
+): ChainNodeView | undefined {
+  let current: ChainNodeView | undefined = node
+  for (const step of path ?? []) {
+    const child: ChainNodeView | undefined = current?.children?.[step.index]
+    if (!child || child.nodeId !== step.expectedNodeId) return undefined
+    current = child
+  }
+  return current
 }
 
 export function frozenRuns(node: ChainNodeView) {
@@ -428,7 +450,7 @@ const ControlledReasoningSlot = memo(function ControlledReasoningSlot({
 }: {
   readonly chatNode: ChatNode<'assistant-step'>
   readonly open: boolean
-  readonly onOpenChange: (open: boolean) => void
+  readonly onOpenChange: (open: boolean) => void | boolean
   readonly renderSlot: ChatFlowSlotProps['renderSlot']
   readonly useGroupAction: ChatFlowSlotProps['useGroupAction']
   readonly cwd: ChatFlowSlotProps['cwd']
@@ -455,8 +477,8 @@ const ControlledReasoningSlot = memo(function ControlledReasoningSlot({
   const useDisclosureOverride = useMemo<UseDisclosure>(() => {
     const store = openStoreRef.current!
     return bindControlledDisclosure(EMPTY_DISCLOSURE_RESET, store, (next) => {
+      if (onOpenChangeRef.current(next) === false) return
       store.set(next)
-      onOpenChangeRef.current(next)
     })
   }, [bindControlledDisclosure])
 
@@ -494,7 +516,7 @@ const ControlledToolCallSlot = memo(function ControlledToolCallSlot({
 }: {
   readonly entry: NativeToolNodeEntry
   readonly open: boolean
-  readonly onOpenChange: (open: boolean) => void
+  readonly onOpenChange: (open: boolean) => void | boolean
   readonly renderSlot: ChatFlowSlotProps['renderSlot']
   readonly useGroupAction: ChatFlowSlotProps['useGroupAction']
   readonly cwd: ChatFlowSlotProps['cwd']
@@ -521,8 +543,8 @@ const ControlledToolCallSlot = memo(function ControlledToolCallSlot({
   const useDisclosureOverride = useMemo<UseDisclosure>(() => {
     const store = openStoreRef.current!
     return bindControlledDisclosure(EMPTY_DISCLOSURE_RESET, store, (next) => {
+      if (onOpenChangeRef.current(next) === false) return
       store.set(next)
-      onOpenChangeRef.current(next)
     })
   }, [bindControlledDisclosure])
 
@@ -556,7 +578,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     blockScope, blockIndex,
     editable, busy, hasClipboard, nodeStore, liveNodeIndex, renderSlot, renderFactorySlot, useGroupAction,
     t, cwd, openFile, inspectCall, forkAt, loadImage,
-    collapsedMap, onSetCollapsed, edits, editKey, onStartEdit, onCancelEdit, onCommitEdit,
+    collapsedMap, onSetCollapsed, onLoadDetail, edits, editKey, onStartEdit, onCancelEdit, onCommitEdit,
     selectedPosition = 'none', dragSelecting = false, jumpFlashing = false,
     previewIntent = null,
     activeSelection, hoverPreviewKey, hoverPreviewIntent, selectionLayoutVersion,
@@ -575,6 +597,8 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null)
   const [dragging, setDragging] = useState(false)
   const [handleRetained, setHandleRetained] = useState(false)
+  const [detailPending, setDetailPending] = useState(false)
+  const [detailError, setDetailError] = useState<string | null>(null)
 
   const highlight = useContextHighlight()
   const {
@@ -701,6 +725,56 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const effectiveBlockScope: SelectionScope | undefined = blockScope ?? (!insideGroup ? ROOT_SCOPE : undefined)
   const effectiveBlockIndex: number | undefined = blockIndex ?? (!insideGroup ? topIndex : childIndex)
 
+  const detailOwnerPlacementId = effectiveOwnerPlacementId ?? node.placementId
+  const detailRequired = hasDeferredDetail(node)
+  const detailLoadRef = useRef<Promise<ChainNodeView | null> | null>(null)
+  const loadOwnDetail = useCallback(async (): Promise<ChainNodeView | null> => {
+    if (!detailRequired) return node
+    if (detailLoadRef.current) return detailLoadRef.current
+    if (!detailOwnerPlacementId || !onLoadDetail) {
+      setDetailError('缺少详情加载接口，暂时无法展开')
+      return null
+    }
+    setDetailPending(true)
+    setDetailError(null)
+    const pending = (async () => {
+      try {
+        const top = await onLoadDetail(detailOwnerPlacementId)
+        if (!top) {
+          setDetailError('详情加载失败，请重试')
+          return null
+        }
+        const resolved = insideGroup ? resolveChildPathView(top, childStepPath) : top
+        if (!resolved) {
+          setDetailError('详情与当前片段不一致，请刷新后重试')
+          return null
+        }
+        return resolved
+      } catch (err) {
+        setDetailError(err instanceof Error ? err.message : String(err))
+        return null
+      } finally {
+        setDetailPending(false)
+        detailLoadRef.current = null
+      }
+    })()
+    detailLoadRef.current = pending
+    return pending
+  }, [detailRequired, node, detailOwnerPlacementId, onLoadDetail, insideGroup, childStepPath])
+
+  // Expanding a deferred payload must be preceded by its full detail load; collapsing never needs it.
+  // Returning false lets a controlled native disclosure refuse the optimistic open until detail exists.
+  const applyCollapse = useCallback((key: string, nextCollapsed: boolean): boolean => {
+    if (!nextCollapsed && node.deferred === 'tool') {
+      void loadOwnDetail().then(resolved => {
+        if (resolved) onSetCollapsed(key, nextCollapsed)
+      })
+      return false
+    }
+    onSetCollapsed(key, nextCollapsed)
+    return true
+  }, [node.deferred, loadOwnDetail, onSetCollapsed])
+
   const entry = edits.get(editKey)
   const editingTarget = entry?.before ? entry.target : undefined
   const isEditingThis = Boolean(editingTarget && !editingTarget.isGroup)
@@ -826,30 +900,41 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
 
   const toggleBlockDisclosure = useCallback(() => {
     if (primaryToolCallKey !== null) {
-      onSetCollapsed(primaryToolCallKey, primaryToolOpen)
+      applyCollapse(primaryToolCallKey, primaryToolOpen)
       return
     }
-    onSetCollapsed(collapseKey, !collapsed)
-  }, [primaryToolCallKey, primaryToolOpen, collapseKey, collapsed, onSetCollapsed])
+    applyCollapse(collapseKey, !collapsed)
+  }, [primaryToolCallKey, primaryToolOpen, collapseKey, collapsed, applyCollapse])
 
   const openEditorWithFocus = useCallback((initialToolFocus?: ToolExchangeEditFocus) => {
     if (!editable || busy || node.implicit) return
     closeMenuImmediate()
-    onStartEdit(editKey, node, {
-      occurrenceKey,
-      nodeId: node.nodeId,
-      placementId: insideGroup ? undefined : node.placementId,
-      ownerPlacementId: effectiveOwnerPlacementId,
-      childPath: insideGroup ? currentChildPath : undefined,
-      childStepPath: insideGroup ? childStepPath : undefined,
-      isGroup: node.kind === 'container',
-      baseRevision,
-      ...(initialToolFocus !== undefined ? { initialToolFocus } : {}),
-    })
+    const startEdit = (source: ChainNodeView): void => {
+      onStartEdit(editKey, source, {
+        occurrenceKey,
+        nodeId: source.nodeId,
+        placementId: insideGroup ? undefined : source.placementId,
+        ownerPlacementId: effectiveOwnerPlacementId,
+        childPath: insideGroup ? currentChildPath : undefined,
+        childStepPath: insideGroup ? childStepPath : undefined,
+        isGroup: source.kind === 'container',
+        baseRevision,
+        ...(initialToolFocus !== undefined ? { initialToolFocus } : {}),
+      })
+    }
+    // Editing consumes node content, so a placeholder must be hydrated first (group drafts rebuild children).
+    if (detailRequired) {
+      void loadOwnDetail().then(resolved => {
+        if (resolved) startEdit(resolved)
+      })
+      return
+    }
+    startEdit(node)
   }, [
-    editable, busy, node.implicit, node.nodeId, node.placementId, node.kind,
+    editable, busy, node.implicit, node.kind,
     closeMenuImmediate, onStartEdit, editKey, node, occurrenceKey, insideGroup,
     effectiveOwnerPlacementId, currentChildPath, childStepPath, baseRevision,
+    detailRequired, loadOwnDetail,
   ])
 
   const openEditor = useCallback(() => {
@@ -954,9 +1039,9 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       const flowRoot = (blockRef.current?.closest('[data-context-flow-root]') as HTMLElement | null) ?? blockRef.current
       flipRegistry.snapshot(flowRoot)
     }
-    if (disclosure) onSetCollapsed(disclosure.key, disclosure.open)
+    if (disclosure) applyCollapse(disclosure.key, disclosure.open)
     else toggleBlockDisclosure()
-  }, [clearMenuTimers, closeMenuImmediate, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, node.kind, hasHandleMenuItems, openMenuAt, onBlockClick, onRecordShiftAnchor, onSetCollapsed, toggleBlockDisclosure])
+  }, [clearMenuTimers, closeMenuImmediate, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, node.kind, hasHandleMenuItems, openMenuAt, onBlockClick, onRecordShiftAnchor, applyCollapse, toggleBlockDisclosure])
 
   const hasTypeIconHandle = node.kind === 'system'
     || node.kind === 'runtime-context'
@@ -1079,6 +1164,20 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       onHoverDelete={handleDeleteHover}
     />
   )
+
+  const renderDetailNotice = (): ReactElement | null => {
+    if (node.deferred !== 'tool' || (!detailPending && !detailError)) return null
+    return (
+      <div className={css.summary} role={detailError ? 'alert' : 'status'} data-detail-notice=""
+        onClick={(e) => e.stopPropagation()}>
+        {detailError ?? '正在加载工具详情…'}
+        {detailError && (
+          <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnGhost}`}
+            onClick={() => { void loadOwnDetail() }}>重试</button>
+        )}
+      </div>
+    )
+  }
 
   const renderMessageActionCluster = (
     editLabel: string,
@@ -1436,14 +1535,31 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                   />
                 )}
                 {run && run.start === cIdx && (
-                  <button type="button" className={css.frozenToggle} aria-expanded={revealed}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      flipRegistry.snapshot(blockRef.current?.closest<HTMLElement>('[data-context-flow-root]') ?? blockRef.current)
-                      onSetCollapsed(runKey, revealed)
-                    }}>
-                    <IconChevronDownOutlineRegular size={14} />{run.count} 项已压缩
-                  </button>
+                  <>
+                    <button type="button" className={css.frozenToggle} aria-expanded={revealed}
+                      aria-busy={!revealed && node.deferred === 'frozen' && detailPending ? true : undefined}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        const apply = () => {
+                          flipRegistry.snapshot(blockRef.current?.closest<HTMLElement>('[data-context-flow-root]') ?? blockRef.current)
+                          onSetCollapsed(runKey, revealed)
+                        }
+                        if (!revealed && node.deferred === 'frozen') {
+                          // Frozen children are shape-only shells; hydrate the owning node before revealing them.
+                          void loadOwnDetail().then(resolved => { if (resolved) apply() })
+                          return
+                        }
+                        apply()
+                      }}>
+                      <IconChevronDownOutlineRegular size={14} />{run.count} 项已压缩
+                      {!revealed && node.deferred === 'frozen'
+                        ? (detailPending ? ' · 加载中…' : ' · 点击加载')
+                        : ''}
+                    </button>
+                    {!revealed && node.deferred === 'frozen' && detailError && (
+                      <span className={css.summary} role="alert" data-detail-error="">{detailError}</span>
+                    )}
+                  </>
                 )}
                 {(!frozenHere || revealed) && <ContextBlock
                   {...props}
@@ -1752,7 +1868,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                 leadingHandle={hostLeadingHandle}
                 chatNode={nativeReasoning}
                 open={!collapsed}
-                onOpenChange={(nextOpen) => onSetCollapsed(collapseKey, !nextOpen)}
+                onOpenChange={(nextOpen) => applyCollapse(collapseKey, !nextOpen)}
                 renderSlot={renderSlot}
                 useGroupAction={useGroupAction}
                 cwd={cwd}
@@ -1774,6 +1890,8 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
 
     if (node.kind === 'tool-pair') {
       return (
+        <>
+        {renderDetailNotice()}
         <div
           className={css.compactRowWrap}
           draggable={canDragBlock}
@@ -1786,7 +1904,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                 leadingHandle={hostLeadingHandle}
                 entry={nativeToolPair}
                 open={!collapsed}
-                onOpenChange={(nextOpen) => onSetCollapsed(collapseKey, !nextOpen)}
+                onOpenChange={(nextOpen) => applyCollapse(collapseKey, !nextOpen)}
                 renderSlot={renderSlot}
                 useGroupAction={useGroupAction}
                 cwd={cwd}
@@ -1803,6 +1921,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             {renderFragmentActionCluster('编辑工具')}
           </div>
         </div>
+        </>
       )
     }
 
@@ -1817,13 +1936,14 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
         >
+          {renderDetailNotice()}
           {nativeToolAssistant !== null && (
             <div className={`${css.compactRowWrap} ${css.toolAssistantRow}`}>
               <div className={css.compactRowMain}>
                 <ControlledReasoningSlot
                   chatNode={nativeToolAssistant}
                   open={!collapsed}
-                  onOpenChange={(nextOpen) => onSetCollapsed(collapseKey, !nextOpen)}
+                  onOpenChange={(nextOpen) => applyCollapse(collapseKey, !nextOpen)}
                   leadingHandle={nativeToolHasReasoning && hostLeadingHandle ? {
                     ...hostLeadingHandle,
                     buttonProps: {
@@ -1889,7 +2009,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                         } : undefined}
                         entry={entry}
                         open={callOpen}
-                        onOpenChange={(nextOpen) => onSetCollapsed(callKey, !nextOpen)}
+                        onOpenChange={(nextOpen) => applyCollapse(callKey, !nextOpen)}
                         renderSlot={renderSlot}
                         useGroupAction={useGroupAction}
                         cwd={cwd}

@@ -37,8 +37,10 @@ import {
 import {
   ContextBlock,
   countPinnedRecursiveView,
+  hasDeferredDetail,
   hasPinnedRecursiveView,
   makeBlockCollapseKey,
+  resolveChildPathView,
   type ActiveSelectionView,
   type DragMoveSource,
   type DragMoveTarget,
@@ -178,6 +180,23 @@ function findPrevPlacementId(
   return null
 }
 
+/**
+ * The first visible seam is appending "after" its global predecessor, never at the root.
+ * The directory is the only global skeleton available while the chain is a local window.
+ */
+function windowStartPredecessorId(
+  state: ChatFlowContextOsProps['state'],
+  firstLoadedPlacementId: string | undefined,
+): string | null {
+  const page = state.chatWindow
+  if (!page || page.start <= 0) return null
+  if (firstLoadedPlacementId) {
+    const index = page.directory.findIndex(row => row.placementId === firstLoadedPlacementId)
+    if (index > 0) return page.directory[index - 1]?.placementId ?? null
+  }
+  return page.directory[page.start - 1]?.placementId ?? null
+}
+
 type SelectedIdentity =
   | {
       readonly sessionId: string
@@ -200,6 +219,13 @@ type SelectedIdentity =
       readonly childSteps: readonly ChildStepRef[]
     }
 
+type PendingFullSideOp = {
+  readonly op: 'selectAbove' | 'selectBelow' | 'deleteAbove' | 'deleteBelow'
+  readonly globalSeamIndex: number
+  readonly revision: number
+  readonly sessionId: string
+}
+
 type ShiftAnchorState =
   | {
       readonly sessionId: string
@@ -221,6 +247,7 @@ type ShiftAnchorState =
       }
       readonly scopeKey: string
       readonly expectedNodeId: string
+      readonly expectedSlotId?: string | undefined
       readonly index: number
     }
 
@@ -246,7 +273,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
   const {
     sessionId, state, reconciledItems, turnByOccurrenceKey, error, loading,
-    setState, refresh, pendingScrollPlacementId, clearPendingScroll,
+    setState, refresh, loadDetail, loadAll, pendingScrollPlacementId, clearPendingScroll,
     registerFloatingActions, onFloatingBusyChange,
   } = contextOs
 
@@ -273,6 +300,9 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   const holding = !running && latestTurnOpen && branchOwnsRunning
 
   const editable = state.capabilities?.editable !== false && !running
+  const windowStartAfterPlacementId = windowStartPredecessorId(state, state.chain[0]?.placementId)
+  const windowTruncatedAbove = (state.chatWindow?.start ?? 0) > 0
+  const windowTruncatedBelow = state.chatWindow !== undefined && state.chatWindow.end < state.chatWindow.total
   const rootRef = useRef<HTMLDivElement | null>(null)
   const highlight = useContextHighlight()
 
@@ -311,9 +341,16 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   const [hasClipboard, setHasClipboard] = useState<boolean>(() => hasContextClipboard())
   const [jumpFlashId, setJumpFlashId] = useState<string | null>(null)
   const [seamDrag, setSeamDrag] = useState<ScopedSeamDrag | null>(null)
+  const [pendingFullSideOp, setPendingFullSideOp] = useState<PendingFullSideOp | null>(null)
 
   const dragSourceRef = useRef<DragMoveSource | null>(null)
   const seamDragRef = useRef<ScopedSeamDrag | null>(null)
+  const previousWindowRef = useRef<{
+    readonly sessionId: string
+    readonly revision: number
+    readonly start: number
+    readonly end: number
+  } | null>(null)
   const latestSeamClientYRef = useRef<number | null>(null)
   const rafRef = useRef<number | null>(null)
   const justFinishedDragRef = useRef(false)
@@ -397,6 +434,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         scope,
         scopeKey,
         expectedNodeId: node.nodeId,
+        ...(node.slotId !== undefined ? { expectedSlotId: node.slotId } : {}),
         index,
       }
     },
@@ -419,6 +457,61 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     cancelActiveSeamDrag()
     dragSourceRef.current = null
   }, [sessionId, state.revision, activeCursorKey, cancelActiveSeamDrag])
+
+  // Window paging keeps global items but changes their local indexes. Re-anchor root seams by the
+  // start delta, validate container seams against the new window, and drop anchors across a jump.
+  useEffect(() => {
+    const page = state.chatWindow
+    const next = {
+      sessionId,
+      revision: state.revision,
+      start: page?.start ?? 0,
+      end: page?.end ?? state.chain.length,
+    }
+    const previous = previousWindowRef.current
+    previousWindowRef.current = next
+    if (!previous || previous.sessionId !== next.sessionId || previous.revision !== next.revision) return
+    if (previous.start === next.start && previous.end === next.end) return
+    const overlaps = Math.max(previous.start, next.start) < Math.min(previous.end, next.end)
+    if (!overlaps) {
+      setSeamAnchor(null)
+      setHoveredSeam(null)
+      cancelActiveSeamDrag()
+      return
+    }
+    const delta = previous.start - next.start
+    function relocalize<T extends ScopedSeamRef>(seam: T | null): T | null {
+      if (!seam) return null
+      const scope = seam.scope
+      if (scope.kind === 'root') {
+        const seamIndex = seam.seamIndex + delta
+        if (seamIndex < 0 || seamIndex > committedItems.length) return null
+        return seamIndex === seam.seamIndex ? seam : { ...seam, seamIndex }
+      }
+      return committedItems.some(item => item.node.placementId === scope.ownerPlacementId) ? seam : null
+    }
+    setSeamAnchor(relocalize)
+    setHoveredSeam(relocalize)
+    const activeDrag = seamDragRef.current
+    if (activeDrag) {
+      let updated: ScopedSeamDrag | null = activeDrag
+      const dragScope = activeDrag.scope
+      if (dragScope.kind === 'root') {
+        const startSeam = activeDrag.startSeam + delta
+        const currentSeam = activeDrag.currentSeam + delta
+        updated = startSeam < 0 || currentSeam < 0 || startSeam > committedItems.length || currentSeam > committedItems.length
+          ? null
+          : { ...activeDrag, startSeam, currentSeam }
+      } else if (!committedItems.some(item => item.node.placementId === dragScope.ownerPlacementId)) {
+        updated = null
+      }
+      if (!updated) cancelActiveSeamDrag()
+      else if (updated !== activeDrag) {
+        seamDragRef.current = updated
+        setSeamDrag(updated)
+      }
+    }
+  }, [sessionId, state.revision, state.chatWindow, state.chain.length, committedItems, cancelActiveSeamDrag])
 
   const rangeIdentity = useCallback(
     (scope: SelectionScope, startIdx: number, endIdx: number): SelectedIdentity | undefined => {
@@ -645,6 +738,28 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
   }, [])
 
+  /** Whole-side root actions must never be clipped to the loaded window; run them after the full chain rendered. */
+  const deferSideOpToFullChain = useCallback((op: PendingFullSideOp['op'], seamIndex: number): void => {
+    if (!loadAll) {
+      showToast('当前上下文尚未加载完整，请先滚动加载后再试')
+      return
+    }
+    const expectedSessionId = sessionId
+    const expectedRevision = state.revision
+    const globalSeamIndex = (state.chatWindow?.start ?? 0) + seamIndex
+    void runMutation(async () => {
+      const full = await loadAll()
+      return full.sessionId === expectedSessionId && full.revision === expectedRevision ? full : undefined
+    }).then(full => {
+      if (!full) return
+      if (full.chatWindow && (full.chatWindow.start > 0 || full.chatWindow.end < full.chatWindow.total)) {
+        showToast('上下文过大，未能加载完整链，整侧操作已取消')
+        return
+      }
+      setPendingFullSideOp({ op, globalSeamIndex, revision: expectedRevision, sessionId: expectedSessionId })
+    })
+  }, [loadAll, runMutation, sessionId, showToast, state.chatWindow, state.revision])
+
   const applyOp = useCallback(
     async (op: Record<string, unknown>, options?: { readonly expectedRevision?: number }) => {
       const res = await runMutation(() => applyContextOp(sessionId, op, options))
@@ -653,6 +768,10 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     },
     [runMutation, sessionId, setState],
   )
+
+  const isUnanchoredWindowTop = useCallback((target: DragMoveTarget): boolean =>
+    target.kind === 'topSeam' && target.afterPlacementId === null && windowTruncatedAbove,
+  [windowTruncatedAbove])
 
   const startAgentRun = useCallback(
     async (
@@ -731,6 +850,10 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
   const pasteBlocksAtTarget = useCallback(async (target: DragMoveTarget, blocks: readonly SerializedBlock[]) => {
     if (blocks.length === 0) return
+    if (isUnanchoredWindowTop(target)) {
+      showToast('上方仍有未加载内容，请先滚动到已有片段再插入')
+      return
+    }
     const res = await applyOp(
       target.kind === 'topSeam'
         ? { type: 'placement.paste', afterPlacementId: target.afterPlacementId, blocks }
@@ -744,7 +867,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           },
     )
     if (res) showToast(`已粘贴 ${blocks.length} 个上下文片段`)
-  }, [applyOp, showToast])
+  }, [applyOp, showToast, isUnanchoredWindowTop])
 
   const handlePasteAtSeam = useCallback(async (target: DragMoveTarget) => {
     try {
@@ -765,13 +888,18 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     if (src.kind === 'placement' && src.placementIds.length > 1 && target.kind === 'groupSeam') {
       return false
     }
+    if (isUnanchoredWindowTop(target)) return false
     return true
-  }, [editable])
+  }, [editable, isUnanchoredWindowTop])
 
   const handleDropAtTarget = useCallback(async (target: DragMoveTarget) => {
     const src = dragSourceRef.current
     dragSourceRef.current = null
     if (!src || !editable) return
+    if (isUnanchoredWindowTop(target)) {
+      showToast('上方仍有未加载内容，请先滚动到已有片段再拖入')
+      return
+    }
 
     if (src.kind === 'placement' && src.placementIds.length > 1) {
       if (target.kind === 'topSeam') {
@@ -815,7 +943,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       setSelectedIdentity(null)
       showToast('已移动片段')
     }
-  }, [applyOp, editable, showToast])
+  }, [applyOp, editable, showToast, isUnanchoredWindowTop])
 
   const handleStartEdit = useCallback((key: string, node: ChainNodeView, target: EditingTarget) => {
     const focus = bookmark(document.activeElement) ?? lastFocus.current
@@ -875,6 +1003,10 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     const { target } = entry
     if (target.insertion) {
       const { at, node } = target.insertion
+      if (at.kind === 'topSeam' && at.afterPlacementId === null && windowTruncatedAbove) {
+        showToast('上方仍有未加载内容，请先滚动到已有片段再插入')
+        return
+      }
       if (at.kind === 'groupSeam' && !confirmEdit(at.ownerPlacementId, at.containerPath, action, true)) return
       const nodeId = 'n_' + crypto.randomUUID().slice(0, 8)
       const create = {
@@ -904,6 +1036,24 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       showToast('编辑位置已变化，请重新打开对应片段')
       return
     }
+    if (hasDeferredDetail(node)) {
+      if (!loadDetail) {
+        showToast('当前无法加载片段详情，请刷新后重试')
+        return
+      }
+      try {
+        const top = await loadDetail(pid)
+        const detailed = path.length > 0 ? resolveChildPathView(top, path) : top
+        if (!detailed) {
+          showToast('片段详情与当前窗口不一致，请刷新后重试')
+          return
+        }
+        node = detailed
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err))
+        return
+      }
+    }
     if (!confirmEdit(pid, path, action)) return
     const op = target.isGroup
       ? {
@@ -917,7 +1067,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           ...(payload ?? buildPayloadFromFields(entry.fields.read(), node)),
         }
     return applyOp(op, { expectedRevision: target.isGroup ? state.revision : target.baseRevision })
-  }, [edits, busy, committedItems, confirmEdit, applyOp, state.revision, showToast, sessionId, runMutation, setState])
+  }, [edits, busy, committedItems, confirmEdit, applyOp, state.revision, showToast, sessionId, runMutation, setState, windowTruncatedAbove, loadDetail])
 
   const handleCommitEdit = useCallback(async (key: string, action: EditCommitAction, payload?: BlockEditPayload) => {
     const res = await submitEdit(key, action, payload)
@@ -1451,6 +1601,10 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
   const handleDeleteSide = useCallback((scope: SelectionScope, seamIdx: number, side: 'above' | 'below') => {
     if (!editable || busy || loading) return
+    if (scope.kind === 'root' && (side === 'above' ? windowTruncatedAbove : windowTruncatedBelow)) {
+      deferSideOpToFullChain(side === 'above' ? 'deleteAbove' : 'deleteBelow', seamIdx)
+      return
+    }
     const range = sideRange(scope, seamIdx, side)
     if (!range) return
     const selection = resolveSelection(rangeIdentity(scope, range.start, range.end) ?? null)
@@ -1459,10 +1613,15 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       return
     }
     deleteSelection(selection)
-  }, [editable, busy, loading, sideRange, rangeIdentity, resolveSelection, deleteSelection, showToast])
+  }, [editable, busy, loading, sideRange, rangeIdentity, resolveSelection, deleteSelection, showToast, windowTruncatedAbove, windowTruncatedBelow, deferSideOpToFullChain])
 
   const handleSelectAbove = useCallback((scope: SelectionScope, seamIdx: number) => {
-    if (!editable || seamIdx <= 0) return
+    if (!editable) return
+    if (scope.kind === 'root' && windowTruncatedAbove) {
+      deferSideOpToFullChain('selectAbove', seamIdx)
+      return
+    }
+    if (seamIdx <= 0) return
     const nodes = resolveScopeNodes(committedItems, scope)
     if (!nodes || nodes.length === 0) return
     const range = sideRange(scope, seamIdx, 'above')
@@ -1471,16 +1630,40 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     selectRangeInScope(scope, startIdx, range.end)
     setShiftAnchor(buildShiftAnchor(scope, selectionScopeKey(scope), nodes[startIdx], startIdx))
     setSeamAnchor(null)
-  }, [editable, committedItems, sideRange, selectRangeInScope, buildShiftAnchor])
+  }, [editable, committedItems, sideRange, selectRangeInScope, buildShiftAnchor, windowTruncatedAbove, deferSideOpToFullChain])
 
   const handleSelectBelow = useCallback((scope: SelectionScope, seamIdx: number) => {
     if (!editable) return
+    if (scope.kind === 'root' && windowTruncatedBelow) {
+      deferSideOpToFullChain('selectBelow', seamIdx)
+      return
+    }
     const nodes = resolveScopeNodes(committedItems, scope)
     if (!nodes || seamIdx >= nodes.length) return
     selectRangeInScope(scope, seamIdx, nodes.length - 1)
     setShiftAnchor(buildShiftAnchor(scope, selectionScopeKey(scope), nodes[seamIdx], seamIdx))
     setSeamAnchor(null)
-  }, [editable, committedItems, selectRangeInScope, buildShiftAnchor])
+  }, [editable, committedItems, selectRangeInScope, buildShiftAnchor, windowTruncatedBelow, deferSideOpToFullChain])
+
+  // Run a deferred whole-side action only once the full chain has rendered (never against stale window indexes).
+  useEffect(() => {
+    const pending = pendingFullSideOp
+    if (!pending) return
+    if (pending.sessionId !== sessionId || pending.revision !== state.revision) {
+      setPendingFullSideOp(null)
+      return
+    }
+    if (windowTruncatedAbove || windowTruncatedBelow) return
+    setPendingFullSideOp(null)
+    const root: SelectionScope = { kind: 'root' }
+    const localSeam = pending.globalSeamIndex - (state.chatWindow?.start ?? 0)
+    if (pending.op === 'selectAbove') handleSelectAbove(root, localSeam)
+    else if (pending.op === 'selectBelow') handleSelectBelow(root, localSeam)
+    else handleDeleteSide(root, localSeam, pending.op === 'deleteAbove' ? 'above' : 'below')
+  }, [
+    pendingFullSideOp, sessionId, state.revision, state.chatWindow, windowTruncatedAbove, windowTruncatedBelow,
+    handleSelectAbove, handleSelectBelow, handleDeleteSide,
+  ])
 
   const resolveShiftAnchorIndex = useCallback((scope: SelectionScope): number | null => {
     const sKey = selectionScopeKey(scope)
@@ -1499,14 +1682,17 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       const idx = nodes.findIndex((n) => getRootTargetId(n) === shiftAnchor.targetId)
       return idx >= 0 ? idx : null
     }
-    if (
-      shiftAnchor.index >= 0
-      && shiftAnchor.index < nodes.length
-      && nodes[shiftAnchor.index]?.nodeId === shiftAnchor.expectedNodeId
-    ) {
+    // Prepend shifts indexes; resolve the anchor by stable slot or node identity instead.
+    if (shiftAnchor.expectedSlotId !== undefined) {
+      const bySlot = nodes.findIndex((n) =>
+        n.slotId === shiftAnchor.expectedSlotId && n.nodeId === shiftAnchor.expectedNodeId)
+      if (bySlot >= 0) return bySlot
+    }
+    if (nodes[shiftAnchor.index]?.nodeId === shiftAnchor.expectedNodeId) {
       return shiftAnchor.index
     }
-    return null
+    const byNode = nodes.findIndex((n) => n.nodeId === shiftAnchor.expectedNodeId)
+    return byNode >= 0 ? byNode : null
   }, [committedItems, shiftAnchor, sessionId, activeCursorKey, state.revision])
 
   const handleRecordShiftAnchor = useCallback((scope: SelectionScope, idx: number) => {
@@ -1947,7 +2133,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               ? hoverPreview.intent
               : null
 
-          const afterPid = idx === 0 ? null : findPrevPlacementId(committedItems, idx)
+          const afterPid = idx === 0 ? windowStartAfterPlacementId : findPrevPlacementId(committedItems, idx)
           const itemKey = item.occurrenceKey
 
           const topLevelForkId =
@@ -2003,6 +2189,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               loadImage={loadImage}
               collapsedMap={collapsedMap}
               onSetCollapsed={handleSetCollapsed}
+              onLoadDetail={loadDetail}
               editKey={rootKey(item.node.placementId ?? itemKey)}
               edits={edits}
               onStartEdit={handleStartEdit}
@@ -2067,7 +2254,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           return rowElements
         })}
 
-        {state.continuations && (
+        {state.continuations && !windowTruncatedBelow && (
           <InlineBranchRow
             forkPlacementId={state.continuations.parentId ?? '__root__'}
             items={state.continuations.items}

@@ -714,6 +714,19 @@ function chatToolMeta(meta: Record<string, ToolCallDisplayMeta>): Record<string,
   return result
 }
 
+function previewToolCall(call: { callId: string; name: string; arguments: string }) {
+  if (call.arguments.length <= 2048) return call
+  // Never hand the native argument parser a broken JSON prefix. Keep only bounded display hints.
+  const hints: Record<string, string> = {}
+  try {
+    const args = JSON.parse(call.arguments)
+    for (const key of ['description', 'title', 'path', 'file_path', 'command', 'query', 'pattern', 'url']) {
+      if (typeof args?.[key] === 'string') hints[key] = args[key].slice(0, 180)
+    }
+  } catch { /* Invalid arguments are available verbatim through the detail endpoint. */ }
+  return { ...call, arguments: JSON.stringify(hints) }
+}
+
 function indexSiblings(graph: ContextWorkspaceGraph): Map<string | null, Placement[]> {
   const groups = new Map<string | null, Placement[]>()
   for (const placement of Object.values(graph.placements)) {
@@ -3843,7 +3856,618 @@ export class DshContextManager {
     return store.planRemoveRange(placementIds, { respectPinned: options?.respectPinned ?? this.deleteSkipsPinned })
   }
 
-  getWorkspaceViewState(sessionId: string, hint?: WorkspaceSessionHint, projection: 'full' | 'chat' = 'full'): {
+  /** O(P) sibling lookup shared by full views, chat windows and on-demand detail reads. */
+  private createBranchOptions(graph: ContextWorkspaceGraph): (
+    parentId: string | null,
+    activeId?: string,
+  ) => WorkspaceNodeView['siblings'] {
+    const allSiblingsByParent = indexSiblings(graph)
+    const branchTips = indexBranchTips(graph)
+    return (parentId: string | null, activeId?: string): WorkspaceNodeView['siblings'] => {
+      const sibs = allSiblingsByParent.get(parentId)
+      if (!sibs?.length) return undefined
+      return {
+        parentId,
+        activeIndex: activeId === undefined ? -1 : sibs.findIndex(p => p.id === activeId),
+        total: sibs.length,
+        items: sibs.map((s) => ({
+          id: s.id,
+          nodeId: s.nodeId,
+          ...(s.label !== undefined ? { label: s.label } : {}),
+          title: graph.nodes[s.nodeId]?.title ?? s.nodeId,
+          tipPlacementId: branchTips.get(s.id)?.id ?? s.id,
+        })),
+      }
+    }
+  }
+
+  /** Count external branch tips once per snapshot (independent of the body reads). */
+  private computeBranchCounts(graph: ContextWorkspaceGraph): Map<string, number> {
+    const branchCounts = new Map<string, number>()
+    if (graph.activeCursor.kind === 'placement') {
+      const active = new Set<string>()
+      let id: string | null = graph.activeCursor.placementId
+      while (id && !active.has(id)) {
+        active.add(id)
+        id = graph.placements[id]?.parentId ?? null
+      }
+      const parents = new Set(Object.values(graph.placements).map(p => p.parentId))
+      for (const leaf of Object.values(graph.placements)) {
+        if (parents.has(leaf.id) || active.has(leaf.id)) continue
+        let fork = leaf.parentId
+        while (fork && !active.has(fork)) fork = graph.placements[fork]?.parentId ?? null
+        if (fork) branchCounts.set(fork, (branchCounts.get(fork) ?? 0) + 1)
+      }
+    }
+    return branchCounts
+  }
+
+  /** Index materialized token/effective-text facts by node (and top-level placement occurrence). */
+  private buildActiveTokenIndex(mat: MaterializedContext): {
+    activeByNode: Map<string, ActiveNodeTokenInfo>
+    activeByPlacementNode: Map<string, ActiveNodeTokenInfo>
+  } {
+    const activeByNode = new Map<string, ActiveNodeTokenInfo>()
+    const activeByPlacementNode = new Map<string, ActiveNodeTokenInfo>()
+    for (const item of mat.items) {
+      const effectiveText =
+        item.kind === 'tool-exchange'
+        || item.kind === 'tool-pair'
+        || item.kind === 'reasoning'
+        || item.kind === 'assistant'
+          ? undefined
+          : item.messages[0]?.content
+      const prev = activeByNode.get(item.nodeId)
+      activeByNode.set(item.nodeId, {
+        tokens: (prev?.tokens ?? 0) + item.estimatedTokens,
+        ...(item.signatureStripped || prev?.signatureStripped ? { signatureStripped: true } : {}),
+        ...(effectiveText !== undefined ? { effectiveText } : prev?.effectiveText !== undefined ? { effectiveText: prev.effectiveText } : {}),
+      })
+      if (item.placementId) {
+        const key = `${item.placementId}::${item.nodeId}`
+        const prevP = activeByPlacementNode.get(key)
+        activeByPlacementNode.set(key, {
+          tokens: (prevP?.tokens ?? 0) + item.estimatedTokens,
+          ...(item.signatureStripped || prevP?.signatureStripped ? { signatureStripped: true } : {}),
+          ...(effectiveText !== undefined ? { effectiveText } : prevP?.effectiveText !== undefined ? { effectiveText: prevP.effectiveText } : {}),
+        })
+      }
+    }
+    return { activeByNode, activeByPlacementNode }
+  }
+
+  /**
+   * Build the recursive node view mapper shared by `view=chat`, `view=full` and the detail route.
+   * `slim` only applies to the windowed chat projection: tools keep folded metadata (empty
+   * text placeholders) and frozen direct children keep an order-preserving light shell
+   * without serializing their bodies.
+   */
+  private createNodeViewBuilder(input: {
+    store: ContextWorkspaceStore
+    graph: ContextWorkspaceGraph
+    projection: 'full' | 'chat'
+    activeByNode: Map<string, ActiveNodeTokenInfo>
+    activeByPlacementNode: Map<string, ActiveNodeTokenInfo>
+    branchOptions: (parentId: string | null, activeId?: string) => WorkspaceNodeView['siblings']
+    branchCounts: Map<string, number>
+  }): (
+    nodeId: string,
+    opts?: NodeViewBuildOptions,
+    visited?: Set<string>,
+  ) => WorkspaceNodeView {
+    const { store, graph, projection, activeByNode, activeByPlacementNode, branchOptions, branchCounts } = input
+    const formatBody = (nodeId: string, loaded: LoadedNodeContent | undefined) => {
+      const node = graph.nodes[nodeId]
+      if (node?.kind === 'tool-pair' && loaded?.toolPair) {
+        const pair = loaded.toolPair
+        return {
+          toolPair: {
+            call: {
+              callId: pair.call.callId,
+              name: pair.call.name,
+              arguments: pair.call.arguments,
+            },
+            result: {
+              callId: pair.result.callId,
+              name: pair.result.name || pair.call.name || 'tool',
+              content: pair.result.content,
+              ...(pair.result.isError ? { isError: true } : {}),
+              ...(pair.result.pruned ? { pruned: true } : {}),
+              estimatedTokens: estimateTokens(pair.result.content),
+            },
+          },
+        }
+      }
+      if (node?.kind === 'tool-exchange' && loaded?.toolExchange) {
+        const ex = loaded.toolExchange
+        const callNameById = new Map(ex.calls.map((c) => [c.callId, c.name]))
+        return {
+          toolExchange: {
+            ...(ex.assistantText ? { assistantText: ex.assistantText } : {}),
+            ...(ex.reasoning ? { reasoning: ex.reasoning } : {}),
+            calls: ex.calls,
+            results: ex.results.map((r) => ({
+              callId: r.callId,
+              name: r.name || callNameById.get(r.callId) || 'tool',
+              content: r.content,
+              ...(r.isError ? { isError: true } : {}),
+              ...(r.pruned ? { pruned: true } : {}),
+              estimatedTokens: estimateTokens(r.content),
+            })),
+          },
+        }
+      }
+      return {
+        text: loaded?.text ?? node?.inlineText ?? '',
+        ...(node?.reasoning ? { reasoning: node.reasoning } : {}),
+      }
+    }
+    /**
+     * Token figures must match the legacy full view even for frozen subtrees, which are absent
+     * from the active materialization. This walks the same body-based estimation as the full
+     * builder and returns both the node token total and its own frozen-token total.
+     */
+    const computeNodeTokenInfo = (
+      nodeId: string,
+      placementId: string | undefined,
+      visited: Set<string>,
+    ): { estimatedTokens: number; frozenTokens: number } => {
+      const node = graph.nodes[nodeId]
+      if (!node) return { estimatedTokens: 0, frozenTokens: 0 }
+      const localVisited = new Set(visited)
+      localVisited.add(nodeId)
+      if (node.kind === 'container') {
+        const frozen = new Set(node.compression?.frozenSlotIds)
+        let estimatedTokens = 0
+        let frozenTokens = 0
+        const childIds = node.children ?? []
+        for (let idx = 0; idx < childIds.length; idx += 1) {
+          const cid = childIds[idx]
+          if (!cid || !graph.nodes[cid] || localVisited.has(cid)) continue
+          const child = computeNodeTokenInfo(cid, placementId, localVisited)
+          const slotId = node.childSlotIds?.[idx]
+          if (slotId !== undefined && frozen.has(slotId)) frozenTokens += child.estimatedTokens
+          else estimatedTokens += child.estimatedTokens
+        }
+        return { estimatedTokens, frozenTokens }
+      }
+      const activeInfo = (placementId ? activeByPlacementNode.get(`${placementId}::${nodeId}`) : undefined)
+        ?? activeByNode.get(nodeId)
+      let estimatedTokens = activeInfo?.tokens ?? 0
+      if (estimatedTokens === 0) {
+        const loaded = store.getNodeBody(nodeId)
+        if (node.kind === 'tool-pair' && loaded?.toolPair) {
+          const pair = loaded.toolPair
+          estimatedTokens = estimateTokens(`${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`)
+        } else {
+          const rawText = loaded?.text ?? node.inlineText ?? ''
+          if (rawText) estimatedTokens = estimateTokens(rawText)
+        }
+      }
+      return { estimatedTokens, frozenTokens: 0 }
+    }
+    const toolBodyTextChars = (body: WorkspaceNodeView['body']): number => {
+      let chars = 0
+      if (body.toolPair) {
+        chars += body.toolPair.call.arguments.length + body.toolPair.result.content.length
+      } else if (body.toolExchange) {
+        chars += (body.toolExchange.assistantText?.length ?? 0)
+        chars += (body.toolExchange.reasoning?.length ?? 0)
+        for (const call of body.toolExchange.calls) chars += call.arguments.length
+        for (const result of body.toolExchange.results) chars += result.content.length
+      }
+      return chars
+    }
+
+    const buildNodeView = (
+      nodeId: string,
+      opts: NodeViewBuildOptions = {},
+      visited = new Set<string>(),
+    ): WorkspaceNodeView => {
+      const node = graph.nodes[nodeId]!
+      const nextVisited = new Set(visited)
+      nextVisited.add(nodeId)
+      const slim = opts.slim === true
+
+      if (opts.frozenShell) {
+        // Frozen direct child: keep order/slot identity but no body. Token figures match the
+        // legacy full view so the container's frozenTokens/summary totals do not collapse to 0.
+        const tokens = computeNodeTokenInfo(nodeId, opts.placementId, visited)
+        return {
+          ...(opts.slotId !== undefined ? { slotId: opts.slotId } : {}),
+          nodeId: node.id,
+          kind: node.kind,
+          title: node.title,
+          ...(node.stepId !== undefined ? { stepId: node.stepId } : {}),
+          pinned: Boolean(node.pinned),
+          omitted: Boolean(opts.omitted),
+          ...(node.origin !== undefined ? { origin: node.origin } : {}),
+          ...(node.autoGroup !== undefined ? { autoGroup: node.autoGroup } : {}),
+          ...(node.compression ? { compression: node.compression, frozenTokens: tokens.frozenTokens } : {}),
+          updatedAt: node.updatedAt,
+          estimatedTokens: tokens.estimatedTokens,
+          body: {},
+        }
+      }
+
+      const loaded = store.getNodeBody(nodeId)
+      const activeInfo =
+        (opts.placementId ? activeByPlacementNode.get(`${opts.placementId}::${nodeId}`) : undefined)
+        ?? activeByNode.get(nodeId)
+
+      let frozenTokens = 0
+      let children: WorkspaceNodeView[] | undefined
+      let estimatedTokens = activeInfo?.tokens ?? 0
+
+      if (node.kind === 'container') {
+        children = []
+        const frozen = new Set(node.compression?.frozenSlotIds)
+        let sumTokens = 0
+        const childIds = node.children ?? []
+        for (let idx = 0; idx < childIds.length; idx += 1) {
+          const cid = childIds[idx]!
+          if (!graph.nodes[cid] || nextVisited.has(cid)) continue
+          const childSlotId = node.childSlotIds?.[idx]
+          const frozenChild = childSlotId !== undefined && frozen.has(childSlotId)
+          const childView = buildNodeView(
+            cid,
+            {
+              ...(opts.placementId !== undefined ? { placementId: opts.placementId } : {}),
+              ...(childSlotId !== undefined ? { slotId: childSlotId } : {}),
+              ...(opts.omitted ? { omitted: true } : {}),
+              ...(slim ? { slim: true } : {}),
+              ...(slim && frozenChild ? { frozenShell: true } : {}),
+            },
+            nextVisited,
+          )
+          // Strip top-level placementId from nested container children so only top-level occurrence carries placementId
+          const { placementId: _childPid, siblings: _childSibs, ...nestedChild } = childView
+          children.push(nestedChild)
+          if (childSlotId && frozen.has(childSlotId)) frozenTokens += childView.estimatedTokens
+          else sumTokens += childView.estimatedTokens
+        }
+        estimatedTokens = sumTokens
+      } else if (estimatedTokens === 0) {
+        if (node.kind === 'tool-pair' && loaded?.toolPair) {
+          const pair = loaded.toolPair
+          estimatedTokens = estimateTokens(`${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`)
+        } else {
+          const rawText = opts.effectiveTextOverride ?? loaded?.text ?? node.inlineText ?? ''
+          if (rawText) estimatedTokens = estimateTokens(rawText)
+        }
+      }
+
+      const bodyFilePath = node.bodyFile ? join(store.dir, node.bodyFile) : undefined
+
+      let siblings: WorkspaceNodeView['siblings']
+      if (opts.placementId) {
+        siblings = branchOptions(graph.placements[opts.placementId]!.parentId, opts.placementId)
+      }
+
+      const effectiveText =
+        opts.effectiveTextOverride
+        ?? activeInfo?.effectiveText
+        ?? (node.kind !== 'container' && node.kind !== 'tool-exchange' && node.kind !== 'tool-pair'
+          ? (loaded?.text ?? node.inlineText ?? '')
+          : undefined)
+
+      const view: WorkspaceNodeView = {
+        ...(opts.placementId !== undefined ? { placementId: opts.placementId } : {}),
+        ...(opts.sliceIndex !== undefined ? { sliceIndex: opts.sliceIndex } : {}),
+        ...(opts.slotId !== undefined ? { slotId: opts.slotId } : {}),
+        ...(opts.implicit ? { implicit: true } : {}),
+        nodeId: node.id,
+        kind: node.kind,
+        title: node.title,
+        ...(node.stepId !== undefined ? { stepId: node.stepId } : {}),
+        pinned: Boolean(node.pinned),
+        omitted: Boolean(opts.omitted),
+        ...(node.managed !== undefined ? { managed: node.managed } : {}),
+        ...(node.bodyFile !== undefined ? { bodyFile: node.bodyFile } : {}),
+        ...(bodyFilePath !== undefined ? { bodyFilePath } : {}),
+        ...(node.fileRef !== undefined ? { fileRef: node.fileRef } : {}),
+        ...(node.sources !== undefined ? { sources: node.sources } : {}),
+        ...(node.model !== undefined ? { model: node.model } : {}),
+        ...(node.origin !== undefined ? { origin: node.origin } : {}),
+        ...(node.contentBlocks !== undefined ? { contentBlocks: node.contentBlocks } : {}),
+        ...(node.messageSource !== undefined ? { messageSource: node.messageSource } : {}),
+        ...(node.messageRole !== undefined ? { messageRole: node.messageRole } : {}),
+        ...(node.trigger ? { trigger: true } : {}),
+        ...(node.autoGroup !== undefined ? { autoGroup: node.autoGroup } : {}),
+        ...(() => {
+          const validToolMeta =
+            node.kind === 'tool-exchange'
+              ? filterValidToolMeta(node, loaded?.toolExchange)
+              : node.kind === 'tool-pair'
+                ? filterValidToolMeta(node, loaded?.toolPair)
+                : node.toolMeta
+          return validToolMeta !== undefined ? { toolMeta: projection === 'chat' ? chatToolMeta(validToolMeta) : validToolMeta } : {}
+        })(),
+        ...(effectiveText !== undefined && (projection === 'full' || effectiveText !== loaded?.text) ? { effectiveText } : {}),
+        updatedAt: node.updatedAt,
+        estimatedTokens,
+        ...(activeInfo?.signatureStripped ? { signatureStripped: true } : {}),
+        ...(siblings !== undefined ? { siblings } : {}),
+        ...(children !== undefined ? { children, affectedBranchCount: opts.placementId ? branchCounts.get(opts.placementId) ?? 0 : 0 } : {}),
+        ...(node.compression ? { compression: node.compression, frozenTokens } : {}),
+        body: formatBody(node.id, loaded),
+      }
+
+      if (slim && (node.kind === 'tool-pair' || node.kind === 'tool-exchange')) {
+        // Only large tool payloads are deferred; small tools keep the exact first-screen shape.
+        // Length checks are cheap and short-circuit before serializing rich blocks/metadata.
+        let payloadChars = toolBodyTextChars(view.body)
+        if (payloadChars <= CHAT_DEFER_TOOL_CHARS) {
+          if (node.contentBlocks !== undefined) payloadChars += JSON.stringify(node.contentBlocks).length
+          if (payloadChars <= CHAT_DEFER_TOOL_CHARS && node.toolMeta !== undefined) {
+            payloadChars += JSON.stringify(node.toolMeta).length
+          }
+        }
+        if (payloadChars > CHAT_DEFER_TOOL_CHARS) {
+          const { contentBlocks, toolMeta, effectiveText, ...rest } = view
+          // Native folded cards use the call arguments for their subtitle. Assistant text in an
+          // exchange is visible independently of the tool disclosure and must stay on screen.
+          const pair = view.body.toolPair
+          const exchange = view.body.toolExchange
+          if (pair) return { ...rest, deferred: 'tool', body: { toolPair: {
+            call: previewToolCall(pair.call), result: { ...pair.result, content: '' },
+          } } }
+          if (exchange) return { ...rest, deferred: 'tool', body: { toolExchange: {
+            ...exchange,
+            calls: exchange.calls.map(previewToolCall),
+            results: exchange.results.map(result => ({ ...result, content: '' })),
+          } } }
+        }
+      }
+
+      if (slim && node.kind === 'container' && node.compression) {
+        return { ...view, deferred: 'frozen' }
+      }
+      return view
+    }
+    return buildNodeView
+  }
+
+  /**
+   * Light top-level chain directory for chat windows: no children recursion and no body
+   * reads except a truncated user/assistant preview (identity for rail/selection/anchors).
+   */
+  private buildChainDirectory(
+    graph: ContextWorkspaceGraph,
+    store: ContextWorkspaceStore,
+    plan: readonly ChainPlanEntry[],
+    activeByNode: Map<string, ActiveNodeTokenInfo>,
+    activeByPlacementNode: Map<string, ActiveNodeTokenInfo>,
+    branchOptions: (parentId: string | null, activeId?: string) => WorkspaceNodeView['siblings'],
+  ): WorkspaceNodeView[] {
+    const activeTokens = (nodeId: string, placementId?: string): number => {
+      const node = graph.nodes[nodeId]
+      if (!node) return 0
+      if (node.kind === 'container') {
+        const frozen = new Set(node.compression?.frozenSlotIds)
+        let sum = 0
+        const childIds = node.children ?? []
+        for (let idx = 0; idx < childIds.length; idx += 1) {
+          const cid = childIds[idx]
+          if (!cid || !graph.nodes[cid]) continue
+          const slotId = node.childSlotIds?.[idx]
+          if (slotId !== undefined && frozen.has(slotId)) continue
+          sum += activeTokens(cid, placementId)
+        }
+        return sum
+      }
+      const info = placementId ? activeByPlacementNode.get(`${placementId}::${nodeId}`) : undefined
+      return (info ?? activeByNode.get(nodeId))?.tokens ?? 0
+    }
+    return plan.map((entry) => {
+      const node = graph.nodes[entry.nodeId]!
+      const activeInfo = entry.placementId
+        ? activeByPlacementNode.get(`${entry.placementId}::${node.id}`) ?? activeByNode.get(node.id)
+        : activeByNode.get(node.id)
+      let estimatedTokens = activeTokens(node.id, entry.placementId)
+      if (node.kind !== 'container' && estimatedTokens === 0 && activeInfo === undefined) {
+        // Only omitted / un-materialized top-level entries reach this fallback; matches the full view's token.
+        const loaded = store.getNodeBody(node.id)
+        if (node.kind === 'tool-pair' && loaded?.toolPair) {
+          const pair = loaded.toolPair
+          estimatedTokens = estimateTokens(`${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`)
+        } else {
+          const rawText = loaded?.text ?? node.inlineText ?? ''
+          if (rawText) estimatedTokens = estimateTokens(rawText)
+        }
+      }
+      let body: WorkspaceNodeView['body'] = {}
+      if (node.kind === 'user' || node.kind === 'assistant') {
+        const loaded = node.bodyFile ? store.getNodeBody(node.id) : undefined
+        const raw = loaded?.text ?? node.inlineText ?? ''
+        if (raw) {
+          body = {
+            text: raw.length > CHAT_DIRECTORY_PREVIEW_CHARS
+              ? `${raw.slice(0, CHAT_DIRECTORY_PREVIEW_CHARS)}…`
+              : raw,
+          }
+        }
+      }
+      const siblings = entry.placementId
+        ? branchOptions(graph.placements[entry.placementId]!.parentId, entry.placementId)
+        : undefined
+      return {
+        ...(entry.placementId !== undefined ? { placementId: entry.placementId } : {}),
+        ...(entry.sliceIndex !== undefined ? { sliceIndex: entry.sliceIndex } : {}),
+        ...(entry.slotId !== undefined ? { slotId: entry.slotId } : {}),
+        ...(entry.implicit ? { implicit: true } : {}),
+        nodeId: node.id,
+        kind: node.kind,
+        title: node.title,
+        ...(node.stepId !== undefined ? { stepId: node.stepId } : {}),
+        pinned: Boolean(node.pinned),
+        omitted: Boolean(entry.omitted),
+        ...(node.managed !== undefined ? { managed: node.managed } : {}),
+        ...(node.model !== undefined ? { model: node.model } : {}),
+        ...(node.origin !== undefined ? { origin: node.origin } : {}),
+        ...(siblings !== undefined ? { siblings } : {}),
+        ...(node.compression ? { compression: node.compression } : {}),
+        ...(activeInfo?.signatureStripped ? { signatureStripped: true } : {}),
+        updatedAt: node.updatedAt,
+        estimatedTokens,
+        body,
+      }
+    })
+  }
+
+  /** Resolve the chat window range over the full top-level chain plan. */
+  private resolveChatWindowRange(
+    plan: readonly ChainPlanEntry[],
+    query: ChatWindowQuery,
+  ): { start: number; end: number } {
+    const total = plan.length
+    const size = Math.max(1, Math.min(MAX_CHAT_WINDOW_SIZE, Math.trunc(query.size)))
+    const indexOfAnchor = (id: string | undefined): number => {
+      if (!id) return -1
+      const byPlacement = plan.findIndex(e => e.placementId === id)
+      if (byPlacement >= 0) return byPlacement
+      // Implicit runtime node (no placementId) may be used as an anchor by paging clients.
+      return plan.findIndex(e => e.placementId === undefined && e.nodeId === id && e.implicit === true)
+    }
+    const anchorIdx = indexOfAnchor(query.anchorPlacementId)
+    const beforeIdx = indexOfAnchor(query.beforePlacementId)
+    const afterIdx = indexOfAnchor(query.afterPlacementId)
+    if (query.anchorPlacementId && anchorIdx >= 0) {
+      let start = anchorIdx - Math.floor(size / 2)
+      start = Math.max(0, Math.min(start, total - size))
+      return { start, end: Math.min(total, start + size) }
+    }
+    if (query.beforePlacementId && beforeIdx >= 0) {
+      return { start: Math.max(0, beforeIdx - size), end: Math.min(beforeIdx, total) }
+    }
+    if (query.afterPlacementId && afterIdx >= 0) {
+      const start = afterIdx + 1
+      return { start, end: Math.min(total, start + size) }
+    }
+    return { start: Math.max(0, total - size), end: total }
+  }
+
+  /** Build the top-level chain plan (including the implicit runtime entry) without reading bodies. */
+  private buildChainPlan(
+    graph: ContextWorkspaceGraph,
+    compiledView: CompiledActiveView,
+    implicitRuntime: {
+      effectiveText: string
+      leadingSystemNodeId?: string
+      leadingSystemPlacementId?: string
+    } | undefined,
+  ): ChainPlanEntry[] {
+    const plan: ChainPlanEntry[] = []
+    for (const entry of compiledView.entries) {
+      if (entry.kind === 'placement') {
+        if (!graph.nodes[entry.nodeId]) continue
+        const p = graph.placements[entry.placementId]
+        plan.push({
+          nodeId: entry.nodeId,
+          placementId: entry.placementId,
+          ...(entry.slotId !== undefined
+            ? { slotId: entry.slotId }
+            : p?.slotId !== undefined
+              ? { slotId: p.slotId }
+              : {}),
+          ...(p ? { omitted: Boolean(p.omitted) } : {}),
+        })
+        continue
+      }
+      if (entry.kind === 'slice-item') {
+        if (!graph.nodes[entry.nodeId]) continue
+        plan.push({
+          nodeId: entry.nodeId,
+          sliceIndex: entry.index,
+          ...(entry.slotId !== undefined ? { slotId: entry.slotId } : {}),
+        })
+      }
+    }
+    if (implicitRuntime && graph.nodes[RUNTIME_NODE_ID]) {
+      let insertChainIdx = 0
+      if (implicitRuntime.leadingSystemPlacementId !== undefined) {
+        const ownerIdx = plan.findIndex((c) => c.placementId === implicitRuntime.leadingSystemPlacementId)
+        if (ownerIdx >= 0) insertChainIdx = ownerIdx + 1
+      } else if (implicitRuntime.leadingSystemNodeId !== undefined) {
+        const ownerIdx = plan.findIndex(
+          (c) => !c.omitted && graphNodeContains(graph, c.nodeId, implicitRuntime.leadingSystemNodeId!),
+        )
+        if (ownerIdx >= 0) insertChainIdx = ownerIdx + 1
+      }
+      plan.splice(insertChainIdx, 0, {
+        nodeId: RUNTIME_NODE_ID,
+        implicit: true,
+        effectiveTextOverride: implicitRuntime.effectiveText,
+      })
+    }
+    return plan
+  }
+
+  /**
+   * On-demand full detail for one top-level placement. A revision mismatch is reported so
+   * the client can refresh before retrying; the node keeps its top-level placementId/siblings
+   * and carries recursive children with full bodies/contentBlocks/toolMeta.
+   */
+  getPlacementDetail(sessionId: string, placementId: string, expectedRevision: number):
+    | { ok: true; sessionId: string; revision: number; node: WorkspaceNodeView }
+    | {
+      ok: false
+      code: 'WORKSPACE_NOT_INITIALIZED' | 'PLACEMENT_NOT_FOUND' | 'REVISION_MISMATCH'
+      error: string
+      revision: number
+    } {
+    assertValidSessionId(sessionId)
+    if (!this.hasWorkspace(sessionId)) {
+      return { ok: false, code: 'WORKSPACE_NOT_INITIALIZED', error: 'Workspace not initialized', revision: 0 }
+    }
+    const store = this.getStore(sessionId)
+    return store.runInReadSnapshot(() => {
+      const graph = store.getGraph()
+      const revision = graph.revision ?? 0
+      if (revision !== expectedRevision) {
+        return {
+          ok: false,
+          code: 'REVISION_MISMATCH',
+          error: `Revision mismatch: requested ${expectedRevision}, current ${revision}`,
+          revision,
+        }
+      }
+      const placement = graph.placements[placementId]
+      if (!placement || !graph.nodes[placement.nodeId]) {
+        return {
+          ok: false,
+          code: 'PLACEMENT_NOT_FOUND',
+          error: `Placement "${placementId}" not found`,
+          revision,
+        }
+      }
+      const branchOptions = this.createBranchOptions(graph)
+      const branchCounts = this.computeBranchCounts(graph)
+      const lastModel = this.getLastModelSelection(sessionId)
+      const { mat } = this.buildEffectiveMaterialization(
+        store,
+        lastModel ? { fallbackModel: lastModel } : undefined,
+      )
+      const { activeByNode, activeByPlacementNode } = this.buildActiveTokenIndex(mat)
+      const buildNodeView = this.createNodeViewBuilder({
+        store,
+        graph,
+        projection: 'full',
+        activeByNode,
+        activeByPlacementNode,
+        branchOptions,
+        branchCounts,
+      })
+      const node = buildNodeView(placement.nodeId, {
+        placementId,
+        ...(placement.slotId !== undefined ? { slotId: placement.slotId } : {}),
+        omitted: Boolean(placement.omitted),
+      })
+      return { ok: true, sessionId, revision, node }
+    })
+  }
+
+  getWorkspaceViewState(sessionId: string, hint?: WorkspaceSessionHint, projection: 'full' | 'chat' = 'full', chatWindowQuery?: ChatWindowQuery): {
     sessionId: string
     exists: boolean
     revision: number
@@ -3867,6 +4491,7 @@ export class DshContextManager {
     deleteSkipsPinned?: boolean
     continuations?: WorkspaceNodeView['siblings']
     chain: Array<WorkspaceNodeView>
+    chatWindow?: ChatWindowView
     slices: Array<{
       id: string
       title: string
@@ -3930,24 +4555,7 @@ export class DshContextManager {
     const compiledView = store.getCompiledActiveView(graph.activeCursor)
 
     // Pre-build O(P) sibling & branch-tip index once for the entire view snapshot
-    const allSiblingsByParent = indexSiblings(graph)
-    const branchTips = indexBranchTips(graph)
-    const branchOptions = (parentId: string | null, activeId?: string): WorkspaceNodeView['siblings'] => {
-      const sibs = allSiblingsByParent.get(parentId)
-      if (!sibs?.length) return undefined
-      return {
-        parentId,
-        activeIndex: activeId === undefined ? -1 : sibs.findIndex(p => p.id === activeId),
-        total: sibs.length,
-        items: sibs.map((s) => ({
-          id: s.id,
-          nodeId: s.nodeId,
-          ...(s.label !== undefined ? { label: s.label } : {}),
-          title: graph.nodes[s.nodeId]?.title ?? s.nodeId,
-          tipPlacementId: branchTips.get(s.id)?.id ?? s.id,
-        })),
-      }
-    }
+    const branchOptions = this.createBranchOptions(graph)
     const lastModel = this.getLastModelSelection(sessionId)
     const { mat, implicitRuntime } = this.buildEffectiveMaterialization(
       store,
@@ -3979,269 +4587,53 @@ export class DshContextManager {
       }
     }
 
-    const activeByNode = new Map<
-      string,
-      { tokens: number; signatureStripped?: boolean; effectiveText?: string }
-    >()
-    const activeByPlacementNode = new Map<
-      string,
-      { tokens: number; signatureStripped?: boolean; effectiveText?: string }
-    >()
-    for (const item of mat.items) {
-      const effectiveText =
-        item.kind === 'tool-exchange'
-        || item.kind === 'tool-pair'
-        || item.kind === 'reasoning'
-        || item.kind === 'assistant'
-          ? undefined
-          : item.messages[0]?.content
-      const prev = activeByNode.get(item.nodeId)
-      activeByNode.set(item.nodeId, {
-        tokens: (prev?.tokens ?? 0) + item.estimatedTokens,
-        ...(item.signatureStripped || prev?.signatureStripped ? { signatureStripped: true } : {}),
-        ...(effectiveText !== undefined ? { effectiveText } : prev?.effectiveText !== undefined ? { effectiveText: prev.effectiveText } : {}),
-      })
-      if (item.placementId) {
-        const key = `${item.placementId}::${item.nodeId}`
-        const prevP = activeByPlacementNode.get(key)
-        activeByPlacementNode.set(key, {
-          tokens: (prevP?.tokens ?? 0) + item.estimatedTokens,
-          ...(item.signatureStripped || prevP?.signatureStripped ? { signatureStripped: true } : {}),
-          ...(effectiveText !== undefined ? { effectiveText } : prevP?.effectiveText !== undefined ? { effectiveText: prevP.effectiveText } : {}),
-        })
-      }
-    }
+    const { activeByNode, activeByPlacementNode } = this.buildActiveTokenIndex(mat)
 
-    const formatBody = (nodeId: string, loaded: LoadedNodeContent | undefined) => {
-      const node = graph.nodes[nodeId]
-      if (node?.kind === 'tool-pair' && loaded?.toolPair) {
-        const pair = loaded.toolPair
-        return {
-          toolPair: {
-            call: {
-              callId: pair.call.callId,
-              name: pair.call.name,
-              arguments: pair.call.arguments,
-            },
-            result: {
-              callId: pair.result.callId,
-              name: pair.result.name || pair.call.name || 'tool',
-              content: pair.result.content,
-              ...(pair.result.isError ? { isError: true } : {}),
-              ...(pair.result.pruned ? { pruned: true } : {}),
-              estimatedTokens: estimateTokens(pair.result.content),
-            },
-          },
-        }
-      }
-      if (node?.kind === 'tool-exchange' && loaded?.toolExchange) {
-        const ex = loaded.toolExchange
-        const callNameById = new Map(ex.calls.map((c) => [c.callId, c.name]))
-        return {
-          toolExchange: {
-            ...(ex.assistantText ? { assistantText: ex.assistantText } : {}),
-            ...(ex.reasoning ? { reasoning: ex.reasoning } : {}),
-            calls: ex.calls,
-            results: ex.results.map((r) => ({
-              callId: r.callId,
-              name: r.name || callNameById.get(r.callId) || 'tool',
-              content: r.content,
-              ...(r.isError ? { isError: true } : {}),
-              ...(r.pruned ? { pruned: true } : {}),
-              estimatedTokens: estimateTokens(r.content),
-            })),
-          },
-        }
-      }
-      return {
-        text: loaded?.text ?? node?.inlineText ?? '',
-        ...(node?.reasoning ? { reasoning: node.reasoning } : {}),
-      }
-    }
+    const branchCounts = this.computeBranchCounts(graph)
+    const buildNodeView = this.createNodeViewBuilder({
+      store,
+      graph,
+      projection,
+      activeByNode,
+      activeByPlacementNode,
+      branchOptions,
+      branchCounts,
+    })
 
-    // Count external tips once for all groups, including omitted continuations.
-    const branchCounts = new Map<string, number>()
-    if (graph.activeCursor.kind === 'placement') {
-      const active = new Set<string>()
-      let id: string | null = graph.activeCursor.placementId
-      while (id && !active.has(id)) {
-        active.add(id)
-        id = graph.placements[id]?.parentId ?? null
-      }
-      const parents = new Set(Object.values(graph.placements).map(p => p.parentId))
-      for (const leaf of Object.values(graph.placements)) {
-        if (parents.has(leaf.id) || active.has(leaf.id)) continue
-        let fork = leaf.parentId
-        while (fork && !active.has(fork)) fork = graph.placements[fork]?.parentId ?? null
-        if (fork) branchCounts.set(fork, (branchCounts.get(fork) ?? 0) + 1)
-      }
-    }
-
-    const buildNodeView = (
-      nodeId: string,
-      opts: {
-        placementId?: string
-        sliceIndex?: number
-        slotId?: string
-        omitted?: boolean
-        implicit?: boolean
-        effectiveTextOverride?: string
-      } = {},
-      visited = new Set<string>(),
-    ): WorkspaceNodeView => {
-      const node = graph.nodes[nodeId]!
-      const nextVisited = new Set(visited)
-      nextVisited.add(nodeId)
-      const loaded = store.getNodeBody(nodeId)
-      const activeInfo =
-        (opts.placementId ? activeByPlacementNode.get(`${opts.placementId}::${nodeId}`) : undefined)
-        ?? activeByNode.get(nodeId)
-
-      let frozenTokens = 0
-      let children: WorkspaceNodeView[] | undefined
-      let estimatedTokens = activeInfo?.tokens ?? 0
-
-      if (node.kind === 'container') {
-        children = []
-        const frozen = new Set(node.compression?.frozenSlotIds)
-        let sumTokens = 0
-        const childIds = node.children ?? []
-        for (let idx = 0; idx < childIds.length; idx += 1) {
-          const cid = childIds[idx]!
-          if (!graph.nodes[cid] || nextVisited.has(cid)) continue
-          const childSlotId = node.childSlotIds?.[idx]
-          const childView = buildNodeView(
-            cid,
-            {
-              ...(opts.placementId !== undefined ? { placementId: opts.placementId } : {}),
-              ...(childSlotId !== undefined ? { slotId: childSlotId } : {}),
-              ...(opts.omitted ? { omitted: true } : {}),
-            },
-            nextVisited,
-          )
-          // Strip top-level placementId from nested container children so only top-level occurrence carries placementId
-          const { placementId: _childPid, siblings: _childSibs, ...nestedChild } = childView
-          children.push(nestedChild)
-          if (childSlotId && frozen.has(childSlotId)) frozenTokens += childView.estimatedTokens
-          else sumTokens += childView.estimatedTokens
-        }
-        estimatedTokens = sumTokens
-      } else if (estimatedTokens === 0) {
-        if (node.kind === 'tool-pair' && loaded?.toolPair) {
-          const pair = loaded.toolPair
-          estimatedTokens = estimateTokens(`${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`)
-        } else {
-          const rawText = opts.effectiveTextOverride ?? loaded?.text ?? node.inlineText ?? ''
-          if (rawText) estimatedTokens = estimateTokens(rawText)
-        }
-      }
-
-      const bodyFilePath = node.bodyFile ? join(store.dir, node.bodyFile) : undefined
-
-      let siblings: WorkspaceNodeView['siblings']
-      if (opts.placementId) {
-        siblings = branchOptions(graph.placements[opts.placementId]!.parentId, opts.placementId)
-      }
-
-      const effectiveText =
-        opts.effectiveTextOverride
-        ?? activeInfo?.effectiveText
-        ?? (node.kind !== 'container' && node.kind !== 'tool-exchange' && node.kind !== 'tool-pair'
-          ? (loaded?.text ?? node.inlineText ?? '')
-          : undefined)
-
-      return {
-        ...(opts.placementId !== undefined ? { placementId: opts.placementId } : {}),
-        ...(opts.sliceIndex !== undefined ? { sliceIndex: opts.sliceIndex } : {}),
-        ...(opts.slotId !== undefined ? { slotId: opts.slotId } : {}),
-        ...(opts.implicit ? { implicit: true } : {}),
-        nodeId: node.id,
-        kind: node.kind,
-        title: node.title,
-        ...(node.stepId !== undefined ? { stepId: node.stepId } : {}),
-        pinned: Boolean(node.pinned),
-        omitted: Boolean(opts.omitted),
-        ...(node.managed !== undefined ? { managed: node.managed } : {}),
-        ...(node.bodyFile !== undefined ? { bodyFile: node.bodyFile } : {}),
-        ...(bodyFilePath !== undefined ? { bodyFilePath } : {}),
-        ...(node.fileRef !== undefined ? { fileRef: node.fileRef } : {}),
-        ...(node.sources !== undefined ? { sources: node.sources } : {}),
-        ...(node.model !== undefined ? { model: node.model } : {}),
-        ...(node.origin !== undefined ? { origin: node.origin } : {}),
-        ...(node.contentBlocks !== undefined ? { contentBlocks: node.contentBlocks } : {}),
-        ...(node.messageSource !== undefined ? { messageSource: node.messageSource } : {}),
-        ...(node.messageRole !== undefined ? { messageRole: node.messageRole } : {}),
-        ...(node.trigger ? { trigger: true } : {}),
-        ...(node.autoGroup !== undefined ? { autoGroup: node.autoGroup } : {}),
-        ...(() => {
-          const validToolMeta =
-            node.kind === 'tool-exchange'
-              ? filterValidToolMeta(node, loaded?.toolExchange)
-              : node.kind === 'tool-pair'
-                ? filterValidToolMeta(node, loaded?.toolPair)
-                : node.toolMeta
-          return validToolMeta !== undefined ? { toolMeta: projection === 'chat' ? chatToolMeta(validToolMeta) : validToolMeta } : {}
-        })(),
-        ...(effectiveText !== undefined && (projection === 'full' || effectiveText !== loaded?.text) ? { effectiveText } : {}),
-        updatedAt: node.updatedAt,
-        estimatedTokens,
-        ...(activeInfo?.signatureStripped ? { signatureStripped: true } : {}),
-        ...(siblings !== undefined ? { siblings } : {}),
-        ...(children !== undefined ? { children, affectedBranchCount: opts.placementId ? branchCounts.get(opts.placementId) ?? 0 : 0 } : {}),
-        ...(node.compression ? { compression: node.compression, frozenTokens } : {}),
-        body: formatBody(node.id, loaded),
-      }
-    }
-
+    const chainPlan = this.buildChainPlan(graph, compiledView, implicitRuntime)
     const chain: WorkspaceNodeView[] = []
-    for (const entry of compiledView.entries) {
-      if (entry.kind === 'placement') {
-        const p = graph.placements[entry.placementId]
-        if (!graph.nodes[entry.nodeId]) continue
-        chain.push(
-          buildNodeView(entry.nodeId, {
-            placementId: entry.placementId,
-            ...(entry.slotId !== undefined
-              ? { slotId: entry.slotId }
-              : p?.slotId !== undefined
-                ? { slotId: p.slotId }
-                : {}),
-            omitted: Boolean(p?.omitted),
-          }),
-        )
-        continue
+    let chatWindow: ChatWindowView | undefined
+    const buildPlanNode = (entry: ChainPlanEntry, slim: boolean): WorkspaceNodeView => buildNodeView(entry.nodeId, {
+      ...(entry.placementId !== undefined ? { placementId: entry.placementId } : {}),
+      ...(entry.sliceIndex !== undefined ? { sliceIndex: entry.sliceIndex } : {}),
+      ...(entry.slotId !== undefined ? { slotId: entry.slotId } : {}),
+      ...(entry.omitted ? { omitted: true } : {}),
+      ...(entry.implicit ? { implicit: true } : {}),
+      ...(entry.effectiveTextOverride !== undefined ? { effectiveTextOverride: entry.effectiveTextOverride } : {}),
+      ...(slim ? { slim: true } : {}),
+    })
+    // Placement anchors only make sense for placement cursors; slice/empty keep the legacy response.
+    const windowEnabled = projection === 'chat'
+      && chatWindowQuery !== undefined
+      && graph.activeCursor.kind === 'placement'
+    if (windowEnabled && chatWindowQuery) {
+      const { start, end } = this.resolveChatWindowRange(chainPlan, chatWindowQuery)
+      chain.push(...chainPlan.slice(start, end).map(entry => buildPlanNode(entry, true)))
+      chatWindow = {
+        start,
+        end,
+        total: chainPlan.length,
+        directory: this.buildChainDirectory(
+          graph,
+          store,
+          chainPlan,
+          activeByNode,
+          activeByPlacementNode,
+          branchOptions,
+        ),
       }
-
-      if (entry.kind === 'slice-item') {
-        if (!graph.nodes[entry.nodeId]) continue
-        chain.push(
-          buildNodeView(entry.nodeId, {
-            sliceIndex: entry.index,
-            ...(entry.slotId !== undefined ? { slotId: entry.slotId } : {}),
-          }),
-        )
-        continue
-      }
-
-    }
-
-    // Splice implicit n_runtime_context into chain aligned with buildEffectiveMaterialization()
-    if (implicitRuntime && graph.nodes[RUNTIME_NODE_ID]) {
-      const runtimeView = buildNodeView(RUNTIME_NODE_ID, {
-        implicit: true,
-        effectiveTextOverride: implicitRuntime.effectiveText,
-      })
-      let insertChainIdx = 0
-      if (implicitRuntime.leadingSystemPlacementId !== undefined) {
-        const ownerIdx = chain.findIndex((c) => c.placementId === implicitRuntime.leadingSystemPlacementId)
-        if (ownerIdx >= 0) insertChainIdx = ownerIdx + 1
-      } else if (implicitRuntime.leadingSystemNodeId !== undefined) {
-        const ownerIdx = chain.findIndex(
-          (c) => !c.omitted && graphNodeContains(graph, c.nodeId, implicitRuntime.leadingSystemNodeId!),
-        )
-        if (ownerIdx >= 0) insertChainIdx = ownerIdx + 1
-      }
-      chain.splice(insertChainIdx, 0, runtimeView)
+    } else {
+      chain.push(...chainPlan.map(entry => buildPlanNode(entry, false)))
     }
 
     const slices = projection === 'chat' ? [] : Object.values(graph.slices).map((s) => ({
@@ -4281,6 +4673,7 @@ export class DshContextManager {
         kvCache,
       },
       chain,
+      ...(chatWindow ? { chatWindow } : {}),
       slices,
       allNodes,
       undoRedo: {
@@ -4781,7 +5174,64 @@ export interface SummarizeTargetInput {
 
 export type ChainNodeView = WorkspaceNodeView
 
+/** Maximum top-level entries returned by a windowed chat read. Larger requests are clamped. */
+export const MAX_CHAT_WINDOW_SIZE = 200
+/** Longest user/assistant preview kept in the light chain directory. */
+const CHAT_DIRECTORY_PREVIEW_CHARS = 160
+/** Tools whose body + rich blocks + display metadata exceed this are served lazily in chat windows. */
+const CHAT_DEFER_TOOL_CHARS = 16 * 1024
+
+export interface ChatWindowQuery {
+  /** Desired number of top-level chain entries in the window. */
+  size: number
+  anchorPlacementId?: string
+  beforePlacementId?: string
+  afterPlacementId?: string
+}
+
+export interface ChatWindowView {
+  /** Inclusive start index in the full top-level chain. */
+  start: number
+  /** Exclusive end index in the full top-level chain. */
+  end: number
+  /** Total top-level chain entries (same indexing as `directory`). */
+  total: number
+  /** Whole-chain light skeleton: top-level entries only, no big bodies. */
+  directory: WorkspaceNodeView[]
+}
+
+interface ActiveNodeTokenInfo {
+  tokens: number
+  signatureStripped?: boolean
+  effectiveText?: string
+}
+
+interface NodeViewBuildOptions {
+  placementId?: string
+  sliceIndex?: number
+  slotId?: string
+  omitted?: boolean
+  implicit?: boolean
+  effectiveTextOverride?: string
+  /** Chat-window slim projection: defer tools and frozen children. */
+  slim?: boolean
+  /** Emit identity and token counts only, without serializing the frozen subtree. */
+  frozenShell?: boolean
+}
+
+interface ChainPlanEntry {
+  nodeId: string
+  placementId?: string
+  sliceIndex?: number
+  slotId?: string
+  omitted?: boolean
+  implicit?: boolean
+  effectiveTextOverride?: string
+}
+
 export interface WorkspaceNodeView {
+  /** Read projection hint: full content must be fetched through the detail route. */
+  deferred?: 'frozen' | 'tool'
   compression?: { summarySlotId: string; frozenSlotIds: string[] }
   frozenTokens?: number
   affectedBranchCount?: number

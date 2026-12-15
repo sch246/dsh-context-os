@@ -16,6 +16,8 @@ import {
 import {
   ContextForbiddenError,
   ContextSummarizeError,
+  MAX_CHAT_WINDOW_SIZE,
+  type ChatWindowQuery,
   type DshContextManager,
   type DshMessage,
   type SummarizeTargetInput,
@@ -434,6 +436,27 @@ function requireQueryParam(url: URL, key: string): string {
   return value.trim()
 }
 
+/**
+ * Optional chat-window request. `windowSize` gates the feature: when absent or invalid
+ * the caller keeps the legacy full chat response. Anchor ids are trimmed; invalid ids
+ * fall back to the tail window inside the manager.
+ */
+function parseChatWindowQuery(url: URL): ChatWindowQuery | undefined {
+  const rawSize = url.searchParams.get('windowSize')
+  if (rawSize === null || rawSize.trim().length === 0) return undefined
+  const size = Number(rawSize.trim())
+  if (!Number.isInteger(size) || size <= 0) return undefined
+  const anchorPlacementId = url.searchParams.get('anchorPlacementId')?.trim() || undefined
+  const beforePlacementId = url.searchParams.get('beforePlacementId')?.trim() || undefined
+  const afterPlacementId = url.searchParams.get('afterPlacementId')?.trim() || undefined
+  return {
+    size: Math.min(size, MAX_CHAT_WINDOW_SIZE),
+    ...(anchorPlacementId ? { anchorPlacementId } : {}),
+    ...(beforePlacementId ? { beforePlacementId } : {}),
+    ...(afterPlacementId ? { afterPlacementId } : {}),
+  }
+}
+
 function isTruthyFlag(value: unknown): boolean {
   return value === true || value === 1 || value === '1' || value === 'true'
 }
@@ -675,11 +698,12 @@ export function registerContextHttpRoutes(
       ...(blankParam === '1' || blankParam === 'true' ? { blank: true } : {}),
     }
     const projection = url.searchParams.get('view') === 'chat' ? 'chat' : 'full'
+    const chatWindow = projection === 'chat' ? parseChatWindowQuery(url) : undefined
     if (req.method === 'POST' && projection === 'chat' && !hint.blank && host &&
         manager.resolveSessionCapabilities(sessionId, hint).driver === 'legacy') {
       await manager.openHistory(sessionId, runtime)
     }
-    return jsonResponse(manager.getWorkspaceViewState(sessionId, hint, projection))
+    return jsonResponse(manager.getWorkspaceViewState(sessionId, hint, projection, chatWindow))
   })
 
   // GET / POST /api/context-os.workspace-tree  global workspace context tree across main + subagent + ACP sessions
@@ -729,6 +753,9 @@ export function registerContextHttpRoutes(
     if (!body.sessionId) throw new Error('Missing sessionId')
     const denied = await checkWritePermission(manager, runtime, body.sessionId, url, body)
     if (denied) return denied
+    // The op URL may mirror the state window params so branch switches return the same window.
+    const opProjection = url.searchParams.get('view') === 'chat' ? 'chat' : 'full'
+    const opChatWindow = opProjection === 'chat' ? parseChatWindowQuery(url) : undefined
     const store = manager.getStore(body.sessionId)
     const ops = (body.ops ?? (body.op ? [body.op] : [])).map(op => {
       if (op.type === 'placement.removeRange' || op.type === 'group.removeChild' || op.type === 'group.removeChildren') {
@@ -771,7 +798,7 @@ export function registerContextHttpRoutes(
       ...(res.meta?.skippedPinnedCount !== undefined ? { skippedPinnedCount: res.meta.skippedPinnedCount } : {}),
       ...(res.meta?.dissolvedGroup !== undefined ? { dissolvedGroup: res.meta.dissolvedGroup } : {}),
       ...(res.meta?.restoredCount !== undefined ? { restoredCount: res.meta.restoredCount } : {}),
-      state: manager.getWorkspaceViewState(body.sessionId),
+      state: manager.getWorkspaceViewState(body.sessionId, undefined, opProjection, opChatWindow),
     })
   })
 
@@ -1676,6 +1703,23 @@ export function registerContextHttpRoutes(
         ...(meta.reasoning ? { reasoning: meta.reasoning } : {}),
       },
     })
+  })
+
+  // GET /api/context-os.detail?sessionId=...&placementId=...&revision=...
+  // On-demand full node for one top-level placement (chat windows may defer tools/frozen children).
+  mount('/api/context-os.detail', ['GET'], (_req, url) => {
+    const sessionId = requireQueryParam(url, 'sessionId')
+    const placementId = requireQueryParam(url, 'placementId')
+    const rawRevision = requireQueryParam(url, 'revision')
+    const revision = Number(rawRevision)
+    if (!Number.isInteger(revision) || revision < 0) {
+      return jsonResponse({ ok: false, code: 'BAD_REVISION', error: `Invalid revision "${rawRevision}"` }, 400)
+    }
+    const detail = manager.getPlacementDetail(sessionId, placementId, revision)
+    if (!detail.ok) {
+      return jsonResponse(detail, detail.code === 'REVISION_MISMATCH' ? 409 : 404)
+    }
+    return jsonResponse(detail)
   })
 
   // GET /api/context-os.search?sessionId=...&q=...(&scope=all|active&kinds=user,assistant&limit=50)

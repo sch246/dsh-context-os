@@ -2,6 +2,7 @@ import type { CompressionSelection } from './InlineCompressEditor.tsx'
 /** Browser HTTP & clipboard bridge for ContextOS routes inside ui-chat. */
 import type {
   AvailableToolInfo,
+  ChainNodeView,
   ContextOsErrorDiagnostics,
   PendingContextJump,
   ReadWorkspaceFileResult,
@@ -139,12 +140,35 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T
 }
 
+export interface ChatPage {
+  readonly anchorPlacementId?: string | undefined
+  readonly beforePlacementId?: string
+  readonly afterPlacementId?: string
+}
+
+export const CHAT_WINDOW_SIZE = 32
+
+function chatParams(page: ChatPage): URLSearchParams {
+  const params = new URLSearchParams({ view: 'chat', windowSize: String(CHAT_WINDOW_SIZE) })
+  if (page.anchorPlacementId) params.set('anchorPlacementId', page.anchorPlacementId)
+  if (page.beforePlacementId) params.set('beforePlacementId', page.beforePlacementId)
+  if (page.afterPlacementId) params.set('afterPlacementId', page.afterPlacementId)
+  return params
+}
+
+export function fetchPlacementDetail(sessionId: string, placementId: string, revision: number) {
+  const params = new URLSearchParams({ sessionId, placementId, revision: String(revision) })
+  return requestJson<{ sessionId: string; node: ChainNodeView; revision: number }>(`./api/context-os.detail?${params}`)
+}
+
 export function fetchWorkspaceState(
   sessionId: string,
   hint?: SessionCapabilityHint,
   signal?: AbortSignal,
+  page: ChatPage | null = {},
 ): Promise<WorkspaceViewState> {
-  const params = new URLSearchParams({ sessionId, view: 'chat' })
+  const params = page ? chatParams(page) : new URLSearchParams({ view: 'chat' })
+  params.set('sessionId', sessionId)
   if (hint?.agentPreset) params.set('agentPreset', hint.agentPreset)
   if (hint?.mode) params.set('mode', hint.mode)
   if (hint?.isAcp) params.set('isAcp', '1')
@@ -159,7 +183,7 @@ export function fetchWorkspaceState(
 export async function applyContextOp(
   sessionId: string,
   op: Record<string, unknown>,
-  options?: { readonly expectedRevision?: number },
+  options?: { readonly expectedRevision?: number; readonly page?: ChatPage },
 ): Promise<{
   createdId?: string
   removedCount?: number
@@ -176,7 +200,7 @@ export async function applyContextOp(
     restoredCount?: number
     missingSourceCount?: number
     state: WorkspaceViewState
-  }>('./api/context-os.op', {
+  }>(options?.page ? `./api/context-os.op?${chatParams(options.page)}` : './api/context-os.op', {
     method: 'POST',
     body: JSON.stringify({
       sessionId,
@@ -184,7 +208,8 @@ export async function applyContextOp(
       ...(options?.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
     }),
   })
-  notifyContextChanged(sessionId)
+  // Branch switches have a coordinated commit after the closing transition.
+  notifyContextChanged(sessionId, options?.page !== undefined)
   return {
     ...(res.createdId !== undefined ? { createdId: res.createdId } : {}),
     ...(res.removedCount !== undefined ? { removedCount: res.removedCount } : {}),
@@ -529,9 +554,9 @@ export async function readWorkspaceFile(
   return res
 }
 
-export function notifyContextChanged(sessionId: string): void {
+export function notifyContextChanged(sessionId: string, coordinatedSwitch = false): void {
   try {
-    window.dispatchEvent(new CustomEvent('dsh-context-os:changed', { detail: { sessionId } }))
+    window.dispatchEvent(new CustomEvent('dsh-context-os:changed', { detail: { sessionId, coordinatedSwitch } }))
   } catch {
     // Ignore SSR / non-window contexts
   }

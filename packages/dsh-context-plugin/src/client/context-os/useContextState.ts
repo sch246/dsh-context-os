@@ -4,10 +4,14 @@ import {
   ContextOsUnavailableError,
   clearPendingContextJump,
   fetchWorkspaceState,
+  fetchPlacementDetail,
+  type ChatPage,
   readPendingContextJump,
   readSessionDisplayMode,
   writeSessionDisplayMode,
 } from './api.ts'
+import { containsPlacement, mergePage } from './chat-window.ts'
+import { branchSignature, type ReadingMemory } from './reading-position.ts'
 import type {
   ChainNodeView,
   ChatDisplayMode,
@@ -17,6 +21,8 @@ import type {
 } from './types.ts'
 
 export interface UseContextStateOptions {
+  readonly reading?: ReadingMemory
+  readonly beforePageCommit?: (state: WorkspaceViewState) => void
   readonly sessionId: string
   readonly running: boolean
   readonly blank?: boolean | undefined
@@ -27,6 +33,11 @@ export interface UseContextStateOptions {
 }
 
 export interface UseContextStateResult {
+  readonly loadAll: () => Promise<WorkspaceViewState>
+  readonly loadDetail: (placementId: string) => Promise<ChainNodeView>
+  readonly loadPage: (page: ChatPage) => Promise<void>
+  readonly navigate: (placementId: string) => void
+  readonly jumping: boolean
   readonly available: boolean
   readonly loading: boolean
   readonly error: string | null
@@ -50,59 +61,8 @@ const JUMP_RETRY_INTERVAL_MS = 450
 const JUMP_MAX_RETRIES = 8
 const JUMP_TIMEOUT_MS = 6000
 const MAX_CACHED_SESSIONS = 32
-const SESSION_STORAGE_PREFIX = 'dsh-context-os:v1:state:'
-const SESSION_STORAGE_INDEX_KEY = 'dsh-context-os:v1:state-index'
-const MAX_STORED_SESSIONS = 6
-const MAX_STORED_BYTES = 1_400_000
-
-/** Lightweight in-memory + sessionStorage LRU cache preventing view-mode flicker on session switch & reload. */
+// Keep rendered windows in memory. Never stringify hydrated tools or whole conversations on the UI thread.
 const sessionStateCache = new Map<string, WorkspaceViewState>()
-
-function readPersistedSessionState(sessionId: string): WorkspaceViewState | null {
-  if (typeof window === 'undefined' || !sessionId) return null
-  try {
-    const raw = window.sessionStorage.getItem(`${SESSION_STORAGE_PREFIX}${sessionId}`)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as WorkspaceViewState | null
-    if (!parsed || parsed.sessionId !== sessionId || !Array.isArray(parsed.chain)) return null
-    return parsed
-  } catch {
-    return null
-  }
-}
-
-function writePersistedSessionState(state: WorkspaceViewState): void {
-  if (typeof window === 'undefined' || !state.sessionId) return
-  try {
-    const key = `${SESSION_STORAGE_PREFIX}${state.sessionId}`
-    // Long conversations already have an in-memory entry. Avoid a second full JSON pass on the UI thread.
-    const serialized = state.chain.length > 80 ? null : JSON.stringify(state)
-    if (!serialized || serialized.length > MAX_STORED_BYTES) {
-      window.sessionStorage.removeItem(key)
-      return
-    }
-    let index: string[] = []
-    try {
-      const rawIdx = window.sessionStorage.getItem(SESSION_STORAGE_INDEX_KEY)
-      if (rawIdx) {
-        const parsed = JSON.parse(rawIdx)
-        if (Array.isArray(parsed)) index = parsed.filter((x): x is string => typeof x === 'string')
-      }
-    } catch {
-      index = []
-    }
-    index = index.filter((id) => id !== state.sessionId)
-    index.push(state.sessionId)
-    while (index.length > MAX_STORED_SESSIONS) {
-      const evicted = index.shift()
-      if (evicted) window.sessionStorage.removeItem(`${SESSION_STORAGE_PREFIX}${evicted}`)
-    }
-    window.sessionStorage.setItem(key, serialized)
-    window.sessionStorage.setItem(SESSION_STORAGE_INDEX_KEY, JSON.stringify(index))
-  } catch {
-    // Ignore sessionStorage quota / private-mode errors gracefully
-  }
-}
 
 function readCachedSessionState(sessionId: string): WorkspaceViewState | null {
   if (!sessionId) return null
@@ -112,11 +72,6 @@ function readCachedSessionState(sessionId: string): WorkspaceViewState | null {
     sessionStateCache.delete(sessionId)
     sessionStateCache.set(sessionId, hit)
     return hit
-  }
-  const persisted = readPersistedSessionState(sessionId)
-  if (persisted) {
-    sessionStateCache.set(sessionId, persisted)
-    return persisted
   }
   return null
 }
@@ -130,7 +85,6 @@ function writeCachedSessionState(state: WorkspaceViewState): void {
     if (oldestKey === undefined) break
     sessionStateCache.delete(oldestKey)
   }
-  writePersistedSessionState(state)
 }
 
 function isAbortError(error: unknown): boolean {
@@ -180,6 +134,8 @@ function readPendingJumpFromEvent(event: Event): PendingContextJump | null {
 }
 
 export function useContextState({
+  reading,
+  beforePageCommit,
   sessionId,
   running,
   blank,
@@ -213,6 +169,10 @@ export function useContextState({
   const appliedGenRef = useRef(0)
   const inFlightControllerRef = useRef<AbortController | null>(null)
   const refreshQueuedRef = useRef(false)
+  const jumpRef = useRef(pendingJump)
+  jumpRef.current = pendingJump
+  const pageGeneration = useRef(0)
+  const details = useRef(new Map<string, Promise<ChainNodeView>>())
   const jumpRetryCountRef = useRef(0)
   const lastJumpKeyRef = useRef<string | null>(null)
 
@@ -262,6 +222,8 @@ export function useContextState({
         return current
       }
 
+      if (current && (current.chatWindow || incoming.chatWindow)
+        && current.chain[0]?.placementId !== incoming.chain[0]?.placementId) beforePageCommit?.(current)
       appliedGenRef.current = reqGen !== undefined ? Math.max(appliedGenRef.current, reqGen) : ++requestGenRef.current
       stateRef.current = incoming
       writeCachedSessionState(incoming)
@@ -270,7 +232,7 @@ export function useContextState({
       setLoading(false)
       return incoming
     },
-    [],
+    [beforePageCommit],
   )
 
   const setState = useCallback<UseContextStateResult['setState']>((next) => {
@@ -287,6 +249,69 @@ export function useContextState({
     }
     commitState(currentSessionId, currentSessionGen, resolved)
   }, [commitState])
+
+  // Explicit whole-side actions need the entire physical range. Do not infer it from a page boundary.
+  const loadAll = useCallback(async () => {
+    const snapshot = stateRef.current
+    const gen = sessionGenRef.current
+    if (!snapshot) throw new Error('会话已切换')
+    if (!snapshot.chatWindow) return snapshot
+    const full = await fetchWorkspaceState(snapshot.sessionId, effectiveHintRef.current, undefined, null)
+    if (full.chatWindow || gen !== sessionGenRef.current || full.sessionId !== snapshot.sessionId
+      || full.revision !== snapshot.revision || stateRef.current?.revision !== snapshot.revision) {
+      throw new Error('上下文已变化，请重新选择')
+    }
+    commitState(snapshot.sessionId, gen, full)
+    return full
+  }, [commitState])
+
+  const loadDetail = useCallback((placementId: string): Promise<ChainNodeView> => {
+    const snapshot = stateRef.current
+    if (!snapshot) return Promise.reject(new Error('会话已切换'))
+    const { sessionId: id, revision } = snapshot
+    const generation = sessionGenRef.current
+    const key = JSON.stringify([generation, revision, placementId])
+    const existing = details.current.get(key)
+    if (existing) return existing
+    const request = fetchPlacementDetail(id, placementId, revision).then(result => {
+      const current = stateRef.current
+      if (sessionGenRef.current !== generation || current?.sessionId !== id || current.revision !== revision
+        || result.sessionId !== id || result.revision !== revision || result.node.placementId !== placementId
+        || !containsPlacement(current, placementId)) throw new Error('上下文已变化，请重试')
+      const chain = current.chain.map(node => node.placementId === placementId ? result.node : node)
+      const next = { ...current, chain }
+      stateRef.current = next
+      setStateRaw(next)
+      return result.node
+    }).finally(() => { details.current.delete(key) })
+    details.current.set(key, request)
+    return request
+  }, [])
+
+  const loadPage = useCallback(async (page: ChatPage) => {
+    const snapshot = stateRef.current
+    if (!snapshot?.chatWindow) return
+    const gen = sessionGenRef.current
+    const token = ++pageGeneration.current
+    try {
+      const next = await fetchWorkspaceState(snapshot.sessionId, effectiveHintRef.current, undefined, page)
+      const current = stateRef.current
+      if (gen !== sessionGenRef.current || token !== pageGeneration.current || !current
+        || next.sessionId !== current.sessionId || current.revision !== snapshot.revision || next.revision !== current.revision) return
+      const merged = mergePage(current, next)
+      if (!page.anchorPlacementId) {
+        // A vanished boundary must never silently replace the viewport with the tail.
+        if (merged === next) return
+      }
+      commitState(current.sessionId, gen, merged)
+    } catch (err) {
+      if (gen === sessionGenRef.current && token === pageGeneration.current) setError(errorMessage(err))
+    }
+  }, [commitState])
+
+  const navigate = useCallback((placementId: string) => {
+    setPendingJump({ sessionId: sessionIdRef.current, placementId, ts: Date.now() })
+  }, [])
 
   const setPreferredMode = useCallback((mode: ChatDisplayMode) => {
     setPreferredModeRaw(mode)
@@ -327,9 +352,23 @@ export function useContextState({
     }
 
     try {
-      const next = await fetchWorkspaceState(reqSessionId, effectiveHintRef.current, controller.signal)
+      const jump = jumpRef.current?.sessionId === reqSessionId ? jumpRef.current : readPendingContextJump()
+      const target = jump?.sessionId === reqSessionId ? jump.placementId : undefined
+      const memory = reading?.read(reqSessionId, hasLiveState ? branchSignature(stateRef.current!) : undefined)
+      const hint = target ?? (memory?.atBottom ? undefined : memory?.anchorPlacementId ?? undefined)
+      const fetchPage = (anchorPlacementId?: string) => fetchWorkspaceState(reqSessionId, effectiveHintRef.current, controller.signal, { anchorPlacementId })
+      let next = await fetchPage(hint)
       if (controller.signal.aborted) return null
-      return commitState(reqSessionId, reqSessionGen, next, reqGen)
+      if (!target && next.chatWindow && !hasLiveState) {
+        // Another tab or agent can change the branch while this session is closed.
+        const active = reading?.read(reqSessionId, branchSignature(next))
+        const anchor = active?.atBottom ? undefined : active?.anchorPlacementId ?? undefined
+        if (anchor ? !containsPlacement(next, anchor) && anchor !== hint : next.chatWindow.end < next.chatWindow.total) {
+          next = await fetchPage(anchor)
+          if (controller.signal.aborted) return null
+        }
+      }
+      return commitState(reqSessionId, reqSessionGen, mergePage(stateRef.current, next), reqGen)
     } catch (err: unknown) {
       if (controller.signal.aborted || isAbortError(err)) return null
       if (reqSessionGen !== sessionGenRef.current || reqSessionId !== sessionIdRef.current) return null
@@ -352,7 +391,7 @@ export function useContextState({
         if (refreshQueuedRef.current) void refresh(false)
       }
     }
-  }, [commitState])
+  }, [commitState, reading])
 
   // Reset per-session state and perform initial fetch on session switch.
   useEffect(() => {
@@ -426,7 +465,8 @@ export function useContextState({
   useEffect(() => {
     if (typeof window === 'undefined' || !sessionId || !liveSyncActive) return
     const onChanged = (event: Event): void => {
-      const detail = event instanceof CustomEvent ? (event.detail as { sessionId?: unknown } | null) : null
+      const detail = event instanceof CustomEvent ? (event.detail as { sessionId?: unknown; coordinatedSwitch?: boolean } | null) : null
+      if (detail?.coordinatedSwitch) return
       if (detail?.sessionId !== undefined && detail.sessionId !== sessionId) return
       void refresh(true)
     }
@@ -557,6 +597,18 @@ export function useContextState({
         clearPendingContextJump()
         return
       }
+      if (current.chatWindow?.directory.some(row => row.placementId === pendingJump.placementId)) {
+        if (jumpRetryCountRef.current++ < JUMP_MAX_RETRIES && Date.now() - pendingJump.ts <= JUMP_TIMEOUT_MS) {
+          let cancelled = false
+          void loadPage({ anchorPlacementId: pendingJump.placementId }).then(() => {
+            if (!cancelled && !stateRef.current?.chain.some(node => node.placementId === pendingJump.placementId)) {
+              setPendingJump(null)
+              clearPendingContextJump()
+            }
+          })
+          return () => { cancelled = true }
+        }
+      }
       if (!loading) {
         // Target revision is loaded, yet the placement is absent from the active chain.
         setPendingJump(null)
@@ -578,7 +630,7 @@ export function useContextState({
       void refresh(true)
     }, delayMs)
     return () => { window.clearTimeout(timer) }
-  }, [pendingJump, sessionId, available, preferredMode, setPreferredMode, state, loading, refresh])
+  }, [pendingJump, sessionId, available, preferredMode, setPreferredMode, state, loading, refresh, loadPage])
 
   const effectiveMode: ChatDisplayMode =
     available
@@ -592,6 +644,11 @@ export function useContextState({
       : 'raw'
 
   return {
+    loadAll,
+    loadDetail,
+    loadPage,
+    navigate,
+    jumping: pendingJump?.sessionId === sessionId || pendingScrollPlacementId !== null,
     available,
     loading,
     error,

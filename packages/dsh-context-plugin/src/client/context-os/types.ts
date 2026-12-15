@@ -239,6 +239,8 @@ export interface RemoveRangePlan {
 }
 
 export interface ChainNodeView {
+  /** A read projection only. Fetch the owning placement before consuming its full content. */
+  readonly deferred?: 'frozen' | 'tool'
   readonly placementId?: string
   readonly sliceIndex?: number
   readonly slotId?: string
@@ -293,6 +295,13 @@ export interface ChainNodeView {
 }
 
 export interface WorkspaceViewState {
+  /** Only chain[start … end) has bodies. Directory rows must never enter the editor. */
+  readonly chatWindow?: {
+    readonly start: number
+    readonly end: number
+    readonly total: number
+    readonly directory: readonly ChainNodeView[]
+  }
   readonly deleteSkipsPinned?: boolean
   readonly continuations?: ChainNodeView['siblings']
   readonly sessionId: string
