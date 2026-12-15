@@ -1,6 +1,7 @@
 /** ContextOS owns its view policy while the host retains native rendering and scrolling. */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
-import { IconPlayOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { ContextToolbar } from './ContextToolbar.tsx'
+import type { ComponentType } from 'react'
 import { AccordionBranchRail } from './AccordionBranchRail.tsx'
 import { applyContextOp } from './api.ts'
 import { ContextFlow } from './ContextFlow.tsx'
@@ -30,7 +31,6 @@ import { deriveFallbackRawProjection, filterRawChatView } from './raw-projection
 import { extractVisibleScrollOrder, reconcileContextFlowItems } from './reconcile-step.ts'
 import { useContextState } from './useContextState.ts'
 import type { ChainNodeView, SessionCapabilityHint, WorkspaceViewState } from './types.ts'
-import css from './ContextOS.module.css'
 
 const CLOSE_LATCH_MS = 75
 const ENTER_SETTLE_MS = 195
@@ -78,15 +78,15 @@ function deriveBranchSignatureFromState(state: WorkspaceViewState | null): strin
     }
   }
   if (parts.length > 0) return parts.join('|')
-  const cursor = state.graph?.activeCursor
+  const cursor = state.activeCursor ?? state.graph?.activeCursor
   if (cursor?.kind === 'placement') return `cursor:${cursor.placementId}`
   if (cursor?.kind === 'slice') return `slice:${cursor.sliceId}`
   return state.chain.at(-1)?.placementId ?? ''
 }
 
 /** Register one stable wrapper in the generic Chat extension roster. */
-export function createContextOsChatExtension(): ChatViewExtension {
-  return { id: 'dsh-context-os', priority: 10, Wrapper: ContextOsChatExtensionWrapper }
+export function createContextOsChatExtension(Settings?: ComponentType): ChatViewExtension {
+  return { id: 'dsh-context-os', priority: 10, Wrapper: props => <ContextOsChatExtensionWrapper {...props} Settings={Settings} /> }
 }
 
 /** Derive ContextOS capability hints without depending on the host's Session row types. */
@@ -109,7 +109,7 @@ function sessionCapabilityHint(input: ChatViewExtensionWrapperProps['input']): S
 }
 
 /** Adapt one native Chat view through explicitly supplied host capabilities. */
-export function ContextOsChatExtensionWrapper({ input, hostKit, children }: ChatViewExtensionWrapperProps) {
+export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settings }: ChatViewExtensionWrapperProps & { Settings?: ComponentType | undefined }) {
   const sessionHint = useMemo(() => sessionCapabilityHint(input), [input.sessionRow, input.agentPreset, input.blank])
   const contextState = useContextState({
     sessionId: input.sessionId,
@@ -531,7 +531,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children }: Chat
   const contextVisibleScroll = useMemo(() => extractVisibleScrollOrder(reconciledItems), [reconciledItems])
   const filteredRawView = useMemo(() => {
     if (!showContextFloatingBar || contextModeActive || !state) return null
-    const cursor = state.graph?.activeCursor
+    const cursor = state.activeCursor ?? state.graph?.activeCursor
     const cursorId = cursor?.kind === 'placement' ? cursor.placementId : cursor?.kind === 'slice' ? cursor.sliceId : null
     const projection = state.rawProjection ?? deriveFallbackRawProjection(state.chain, input.chatSnapshot, input.running, state.revision, cursorId)
     return filterRawChatView({
@@ -554,55 +554,11 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children }: Chat
     })
   }, [requestBranchSwitch])
 
-  const floatingEditable = state?.capabilities?.editable !== false && !input.running
-  const floatingTraceCount = state?.traceCount ?? 0
   const renderFloatingBar = () => (
-    <div className={css.floatingBarSlot} data-chat-floating-bar="" data-text-interaction-exclude="">
-      <div className={css.floatingBar} role="toolbar" aria-label="上下文视图控制">
-        <div className={css.modeToggle} role="tablist" aria-label="视图模式">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={contextModeActive}
-            className={contextModeActive ? `${css.modeBtn} ${css.modeBtnActive}` : css.modeBtn}
-            onClick={() => contextState.setPreferredMode('context')}
-          >
-            活上下文
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={!contextModeActive}
-            className={!contextModeActive ? `${css.modeBtn} ${css.modeBtnActive}` : css.modeBtn}
-            onClick={() => contextState.setPreferredMode('raw')}
-          >
-            原始记录
-          </button>
-        </div>
-        {contextModeActive && <>
-          <span className={css.toolSep} aria-hidden="true" />
-          <button
-            type="button"
-            className={`${css.toolBtn} ${css.toolBtnPrimary}`}
-            disabled={floatingBusy || !floatingEditable}
-            title="从当前游标继续生成"
-            onClick={() => floatingActionsRef.current?.run()}
-          >
-            <IconPlayOutlineRegular size={12} />
-            <span>运行</span>
-          </button>
-          <button
-            type="button"
-            className={css.toolBtn}
-            title="查看运行轨迹"
-            onClick={() => floatingActionsRef.current?.openTraces()}
-          >
-            <span>轨迹</span>
-            {floatingTraceCount > 0 && <span className={css.floatingCount}>{floatingTraceCount}</span>}
-          </button>
-        </>}
-      </div>
-    </div>
+    <ContextToolbar active={contextModeActive} setMode={contextState.setPreferredMode}
+      runDisabled={floatingBusy || state?.capabilities?.editable === false || input.running}
+      run={() => floatingActionsRef.current?.run()} traces={() => floatingActionsRef.current?.openTraces()}
+      count={state?.traceCount ?? 0} Settings={Settings} />
   )
 
   if (!showContextFloatingBar) return children(null)

@@ -237,6 +237,35 @@ function renderContextFlowHarness(
 }
 
 describe('ContextOS R3 Stage ① + ②', () => {
+  it('cancels an insertion without a write and branches from the same editor in one transaction', async () => {
+    const node = makeChainNode()
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true, state: makeWorkspaceState([node], 6) })))
+    vi.stubGlobal('fetch', fetchMock)
+    const { container } = renderContextFlowHarness([node], vi.fn(), { revision: 5 })
+    const seam = container.querySelector('[data-seam-index="1"]')!
+    const start = async () => {
+      await revealControls(seam)
+      fireEvent.click(seam.querySelector('button[aria-label*="插入用户消息"]')!)
+      const editor = container.querySelector('[data-insertion]')!
+      expect(editor.textContent).not.toContain('删除')
+      fireEvent.change(editor.querySelector('textarea')!, { target: { value: 'draft' } })
+      return editor
+    }
+    fireEvent.click((await start()).querySelector('[title="取消编辑 (Esc)"]')!)
+    expect(container.querySelector('[data-insertion]')).toBeNull()
+    fireEvent.keyDown((await start()).querySelector('textarea')!, { key: 'Escape' })
+    expect(container.querySelector('[data-insertion]')).toBeNull()
+    expect(fetchMock).not.toHaveBeenCalled()
+    fireEvent.click((await start()).querySelector('[title*="立即触发 Agent 生成"]')!)
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    const calls = fetchMock.mock.calls as unknown as [string, RequestInit][]
+    const { ops, expectedRevision } = JSON.parse(String(calls[0]![1].body))
+    expect(expectedRevision).toBe(5)
+    expect(ops[0]).toMatchObject({ type: 'node.create', kind: 'user', text: 'draft', pinned: true })
+    expect(ops[1]).toEqual({ type: 'placement.insertAfter', afterPlacementId: 'pl-1', nodeId: ops[0].id, mode: 'branch' })
+    expect(calls[1]![0]).toContain('context-os.run')
+    expect(JSON.parse(String(calls[1]![1].body))).toMatchObject({ expectedRevision: 6, expectedCursorId: 'placement:pl-1' })
+  })
   describe('U1: Group edit entry & nested sub-group GroupDraftEditor', () => {
     it('renders Save-only footer for nested GroupDraftEditor and 2x2 matrix for top-level', () => {
       const onCommit = vi.fn()
@@ -668,7 +697,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
           { index: 1, expectedNodeId: 'c-b' },
           { index: 2, expectedNodeId: 'c-c' },
         ],
-        respectPinned: true,
+        respectPinned: false,
       })
     })
 
@@ -968,13 +997,18 @@ describe('ContextOS R3 Stage ① + ②', () => {
       fireEvent.pointerEnter(secondGroupSeam1)
       await revealControls(secondGroupSeam1)
       fireEvent.click(secondGroupSeam1.querySelector('button[aria-label*="插入用户消息"]')!)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const editor = container.querySelector('[data-insertion]')!
+      fireEvent.change(editor.querySelector('textarea')!, { target: { value: 'new' } })
+      fireEvent.click(editor.querySelector('button[title^="原地保存"]')!)
 
       await waitFor(() => {
         expect(fetchMock).toHaveBeenCalledTimes(2)
       })
-      const insertBody = JSON.parse(String((fetchMock.mock.calls[1] as [string, RequestInit])[1].body))
+      const insertBody = JSON.parse(String((fetchMock.mock.calls[1] as [string, RequestInit])[1].body)).ops[1]
       expect(insertBody.containerPath).toEqual([{ index: 1, expectedNodeId: 'sub-g' }])
-      expect(insertBody.targetContainerId).toBe('sub-g')
+      expect(insertBody.type).toBe('group.insertChild')
+      expect(insertBody.ownerPlacementId).toBe('pl-parent')
       expect(insertBody.targetIndex).toBe(1)
     })
 
@@ -1403,7 +1437,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
     })
   })
 
-  describe('U12: Tooltip label, reasoning-first ordering, 4A context insert, file-ref sync, tool autocomplete & in-group More expand', () => {
+  describe('U12: Tooltip label, reasoning-first ordering, 4A context insert, file-ref sync, tool autocomplete & nested edit scopes', () => {
     it('uses Tooltip label without empty black pill, orders reasoning before body/assistantText, and replaces note with context in insert menu', async () => {
       const toolNode = makeChainNode({
         placementId: 'pl-tool-u12',
@@ -1662,7 +1696,68 @@ describe('ContextOS R3 Stage ① + ②', () => {
       expect(screen.queryByText('读取工作区指定文件内容')).toBeNull()
     })
 
-    it('expands in-group single-item editor via 更多 into top-level GroupDraftEditor preserving unsaved edits and exposing 2x2 branch matrix', async () => {
+    it.each([
+      ['保存', 'save', false],
+      ['分支', 'branch', false],
+      ['分支生成', 'branch', true],
+      ['复制并分支', 'cloneBranch', false],
+      ['重新生成', 'replaceSubtree', true],
+    ] as const)('dispatches nested %s at the second occurrence and runs only from the returned cursor', async (label, mode, generate) => {
+      const leaf = makeChainNode({ nodeId: 'dup', placementId: undefined, kind: 'context', body: { text: '原文' } })
+      const inner = makeChainNode({ kind: 'container', nodeId: 'inner', placementId: undefined, title: '内层', children: [
+        { ...leaf, slotId: 'left' }, { ...leaf, slotId: 'right' },
+      ] })
+      const root = makeChainNode({ kind: 'container', nodeId: 'outer', placementId: 'owner', title: '外层', children: [inner] })
+      const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+        Response.json({ ok: true, state: makeWorkspaceState([{ ...root, placementId: 'new-tip' }], 8) }))
+      vi.stubGlobal('fetch', fetchMock)
+      const { container } = renderContextFlowHarness([root])
+      fireEvent.click(screen.getByText('外层'))
+      fireEvent.click(screen.getByText('内层'))
+      fireEvent.click(container.querySelectorAll('[aria-label="编辑上下文"]')[1]!)
+      fireEvent.change(screen.getByDisplayValue('原文'), { target: { value: '新内容' } })
+      if (label === '分支' || label === '保存') fireEvent.click(screen.getByRole('button', { name: label }))
+      else {
+        fireEvent.keyDown(screen.getByRole('button', { name: label === '重新生成' ? '保存' : '分支' }), { key: 'ArrowDown' })
+        fireEvent.click(screen.getByRole('menuitem', { name: new RegExp(label) }))
+      }
+      await waitFor(() => expect(screen.queryByDisplayValue('新内容')).toBeNull())
+      expect(fetchMock).toHaveBeenCalledTimes(generate ? 2 : 1)
+      expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toMatchObject({
+        expectedRevision: 1, op: { type: 'placement.editAction', mode, placementId: 'owner', text: '新内容',
+          path: [{ index: 0, expectedNodeId: 'inner' }, { index: 1, expectedNodeId: 'dup' }] },
+      })
+      if (generate) {
+        expect(fetchMock.mock.calls[1]![0]).toContain('context-os.run')
+        expect(JSON.parse(String(fetchMock.mock.calls[1]![1]?.body))).toMatchObject({ expectedCursorId: 'placement:new-tip', expectedRevision: 8 })
+      }
+    })
+
+    it('never runs after a rejected branch and keeps the second occurrence editable for a group save', async () => {
+      const leaf = makeChainNode({ nodeId: 'same', placementId: undefined, kind: 'user', body: { text: '旧内容' } })
+      const root = makeChainNode({ nodeId: 'group', placementId: 'owner', kind: 'container', title: '重复片段',
+        children: [{ ...leaf, slotId: 'one' }, { ...leaf, slotId: 'two' }] })
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ ok: false, error: 'Revision conflict' }, { status: 409 }))
+        .mockResolvedValueOnce(Response.json({ ok: true, state: makeWorkspaceState([root], 2) }))
+      vi.stubGlobal('fetch', fetchMock)
+      const { container } = renderContextFlowHarness([root])
+      fireEvent.click(screen.getByText('重复片段'))
+      fireEvent.click(container.querySelectorAll('[data-context-node="same"] button[aria-label="编辑"]')[1]!)
+      fireEvent.change(screen.getByLabelText('用户消息内容'), { target: { value: '只改第二处' } })
+      fireEvent.click(screen.getByRole('button', { name: '分支生成' }))
+      await screen.findByText(/Revision conflict/)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(screen.getByDisplayValue('只改第二处')).toBeTruthy()
+      fireEvent.click(container.querySelector('button[aria-label="编辑组"]')!)
+      fireEvent.click(screen.getByRole('button', { name: '保存' }))
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+      const body = JSON.parse(fetchMock.mock.calls[1]![1].body)
+      expect(body.op.draft.children.map((c: ChainNodeView & {text: string}) => [c.slotId, c.text]))
+        .toEqual([['one', '旧内容'], ['two', '只改第二处']])
+    })
+
+    it('opens ancestor scopes in place and restores child fields and selection when cancelling each scope', async () => {
       const leafContext = makeChainNode({
         placementId: undefined,
         nodeId: 'leaf-ctx-1',
@@ -1703,10 +1798,8 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const editBtn = leafBlock.querySelector('button[aria-label="编辑上下文"]') as HTMLButtonElement
       fireEvent.click(editBtn)
 
-      // In-group editor shows 更多 button and no top-level 分支 button
-      const moreBtn = screen.getByRole('button', { name: '更多' })
-      expect(moreBtn).toBeTruthy()
-      expect(screen.queryByRole('button', { name: '分支' })).not.toBeNull()
+      expect(screen.queryByRole('button', { name: '更多' })).toBeNull()
+      expect(screen.getByRole('button', { name: '分支' })).toBeTruthy()
 
       // Make unsaved edits to text and messageRole
       const bodyTextarea = screen.getByDisplayValue('原始注入内容') as HTMLTextAreaElement
@@ -1714,27 +1807,35 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const roleSelect = screen.getByLabelText('注入消息角色') as HTMLSelectElement
       fireEvent.change(roleSelect, { target: { value: 'developer' } })
 
-      // Click 更多 -> opens top-level in-place group edit frame, merges unsaved child edits, and CLOSES child editor (U14)
-      fireEvent.click(moreBtn)
-      expect(fetchMock).not.toHaveBeenCalled()
-
-      const groupFrame = container.querySelector('[data-group-edit-frame="true"]') as HTMLElement
-      expect(groupFrame).not.toBeNull()
-      expect(screen.getByLabelText('固化组标题')).toBeTruthy()
-      const headerActions = groupFrame.querySelector('[data-group-edit-actions="true"]') as HTMLElement
-      expect(headerActions).not.toBeNull()
-      const branchBtn = screen.getByRole('button', { name: '分支' })
-      expect(headerActions.contains(branchBtn)).toBe(true)
-      expect(headerActions.contains(screen.getByRole('button', { name: '保存' }))).toBe(true)
-      expect(headerActions.contains(screen.getByRole('button', { name: '取消' }))).toBe(true)
-      // Child editor is closed (no double editor); zero "已合入"/"已修改" pills and zero ↑/↓ buttons
+      bodyTextarea.focus()
+      bodyTextarea.setSelectionRange(1, 4, 'backward')
+      const openGroup = (id: string) => fireEvent.click(container.querySelector(`[data-context-node="${id}"] button[aria-label="编辑组"]`)!)
+      openGroup('sub-grp-1')
+      expect(screen.getByDisplayValue('未保存的新注入内容')).toBe(bodyTextarea)
+      const sub = screen.getByLabelText('子组标题') as HTMLInputElement
+      fireEvent.change(sub, { target: { value: '中间标题' } })
+      openGroup('top-grp-1')
+      expect(container.querySelectorAll('[data-group-edit-frame]')).toHaveLength(2)
+      expect(screen.getByDisplayValue('未保存的新注入内容')).toBe(bodyTextarea)
+      fireEvent.change(bodyTextarea, { target: { value: '外层临时文本' } })
+      fireEvent.change(sub, { target: { value: '外层临时标题' } })
+      fireEvent.keyDown(screen.getByLabelText('固化组标题'), { key: 'Escape' })
+      expect(screen.getByLabelText('子组标题')).toBe(sub)
+      expect(sub.value).toBe('中间标题')
+      expect(bodyTextarea.value).toBe('未保存的新注入内容')
+      fireEvent.keyDown(sub, { key: 'Escape' })
+      expect(document.activeElement).toBe(bodyTextarea)
+      expect([bodyTextarea.selectionStart, bodyTextarea.selectionEnd, bodyTextarea.selectionDirection]).toEqual([1, 4, 'backward'])
+      expect(roleSelect.value).toBe('developer')
+      openGroup('top-grp-1')
+      fireEvent.change(bodyTextarea, { target: { value: '临时完成' } })
+      fireEvent.click(screen.getByRole('button', { name: '完成' }))
       expect(screen.queryByLabelText('注入消息角色')).toBeNull()
-      expect(container.querySelector('[data-draft-patched="true"]')).toBeNull()
-      expect(screen.queryByText(zh['contextOs.draft.patched'])).toBeNull()
-      expect(screen.queryByText(zh['contextOs.draft.modified'])).toBeNull()
-      expect(screen.queryByRole('button', { name: '上移' })).toBeNull()
-      expect(screen.queryByRole('button', { name: '下移' })).toBeNull()
-
+      fireEvent.keyDown(screen.getByLabelText('固化组标题'), { key: 'Escape' })
+      expect(screen.getByDisplayValue('未保存的新注入内容')).toBe(document.activeElement)
+      expect(fetchMock).not.toHaveBeenCalled()
+      openGroup('top-grp-1')
+      const branchBtn = screen.getByRole('button', { name: '分支' })
       // Commit via top-level 分支 -> sends group.commitDraft with updated nested leaf
       fireEvent.click(branchBtn)
       await waitFor(() => {
@@ -2904,7 +3005,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       expect(flowValuesSpy).toHaveBeenCalledTimes(1)
     })
 
-    it('rejects 更多 expansion when group revision or child path is stale and prevents GroupDraftEditor fallback onto wrong row', async () => {
+    it('preserves a stale local draft when opening an ancestor and never applies it to the wrong occurrence', async () => {
       const childA = makeChainNode({
         placementId: undefined,
         nodeId: 'child-a',
@@ -2934,9 +3035,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const editBtns = container.querySelectorAll('[data-context-node="child-a"] button[aria-label]')
       const editBtn = [...editBtns].find((b) => b.getAttribute('aria-label')?.includes('编辑')) as HTMLButtonElement
       fireEvent.click(editBtn)
-      expect(screen.getByRole('button', { name: '更多' })).toBeTruthy()
-
-      // External update advances revision to 2 while inline BlockEditor stays open on childA -> clicking 更多 rejects stale revision, stays in BlockEditor, and shows toast
+      fireEvent.change(screen.getByDisplayValue('原始 A'), { target: { value: '本地 A' } })
       const groupRev2SameChild = makeChainNode({
         placementId: 'pl-grp-stale',
         nodeId: 'n-grp-stale',
@@ -2945,12 +3044,10 @@ describe('ContextOS R3 Stage ① + ②', () => {
         children: [childA, childB],
       })
       rerender(buildContextFlowHarnessElement([groupRev2SameChild], vi.fn(), { revision: 2 }))
-      fireEvent.click(screen.getByRole('button', { name: '更多' }))
-
+      fireEvent.click(container.querySelector('[data-context-node="n-grp-stale"] button[aria-label="编辑组"]')!)
       expect(container.querySelector('[data-group-edit-frame="true"]')).toBeNull()
-      expect(screen.queryByText('固化组事务编辑')).toBeNull()
-      expect(screen.getByRole('button', { name: '更多' })).toBeTruthy()
-      expect(screen.getByText(zh['contextOs.expandGroupStale'])).toBeTruthy()
+      expect(screen.getByDisplayValue('本地 A')).toBeTruthy()
+      expect(screen.getByText(/片段打开后会话已更新/)).toBeTruthy()
 
       cleanup()
 
@@ -3663,13 +3760,13 @@ describe('ContextOS R3 Stage ① + ②', () => {
           node: makeChainNode({ placementId: 'pl-pos-u', nodeId: 'n-pos-u', kind: 'user', body: { text: 'hi' } }),
           expectedPlacement: 'footer',
           expectedAlign: 'end',
-          expectedPopoverSide: 'up',
+          expectedPopoverSide: 'down',
         },
         {
           node: makeChainNode({ placementId: 'pl-pos-a', nodeId: 'n-pos-a', kind: 'assistant', body: { text: 'hello' } }),
           expectedPlacement: 'footer',
           expectedAlign: 'start',
-          expectedPopoverSide: 'up',
+          expectedPopoverSide: 'down',
         },
         {
           node: makeChainNode({ placementId: 'pl-pos-r', nodeId: 'n-pos-r', kind: 'reasoning', body: { text: 'think' } }),
@@ -3768,7 +3865,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
         unmount()
       }
 
-      // In-group child editors with 更多 follow the exact same placement & alignment rules
+      // Direct local edits use the same action matrix at every depth.
       const childChecks: Array<{ kind: ChainNodeView['kind']; placement: 'header' | 'footer'; align: 'start' | 'end' }> = [
         { kind: 'user', placement: 'footer', align: 'end' },
         { kind: 'assistant', placement: 'footer', align: 'start' },
@@ -3780,7 +3877,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
           <BlockEditor
             node={makeChainNode({ placementId: undefined, nodeId: `in-${cc.kind}`, kind: cc.kind, body: { text: 'x' } })}
             insideGroup
-            onExpandToTopGroup={vi.fn()}
+            allowBranchActions
             onCommit={vi.fn()}
             onCancel={vi.fn()}
             t={t}
@@ -3790,7 +3887,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
         expect(bar).not.toBeNull()
         expect(bar.getAttribute('data-actions-placement')).toBe(cc.placement)
         expect(bar.getAttribute('data-actions-align')).toBe(cc.align)
-        expect(bar.contains(screen.getByRole('button', { name: '更多' }))).toBe(true)
+        expect(screen.queryByRole('button', { name: '更多' })).toBeNull()
         unmount()
       }
     })
@@ -3889,7 +3986,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       fireEvent.change(asstTextarea, { target: { value: '暂存后的新回答' } })
       const asstEditor = asstTextarea.closest('[data-editor-variant="assistant-inline"]') as HTMLElement
       expect(asstEditor.querySelector('[data-actions-placement="footer"][data-actions-align="start"]')).not.toBeNull()
-      fireEvent.click(asstEditor.querySelector('button[title*="原地保存"]') as HTMLButtonElement)
+      fireEvent.click(asstEditor.querySelector('button[title*="写回外层组草稿"]') as HTMLButtonElement)
       expect(fetchMock).not.toHaveBeenCalled()
       expect(screen.getByText('暂存后的新回答')).toBeTruthy()
       expect(screen.queryByText(zh['contextOs.draft.patched'])).toBeNull()
@@ -3941,7 +4038,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
         title: '外部条目',
         body: { text: 'from outside' },
       })
-      const itemA = makeChainNode({ placementId: undefined, nodeId: 'n-live-a', kind: 'note', title: '条目A', body: { text: 'A' } })
+      const itemA = makeChainNode({ placementId: undefined, nodeId: 'n-live-a', slotId: 'slot-a', kind: 'note', title: '条目A', body: { text: 'A' } })
       const itemB = makeChainNode({ placementId: undefined, nodeId: 'n-live-b', kind: 'note', title: '条目B', body: { text: 'B' } })
       const topGroup = makeChainNode({
         placementId: 'pl-live-grp',
@@ -4015,7 +4112,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       const itemABlock = container.querySelector('[data-context-node="n-live-a"]') as HTMLElement
       fireEvent.click(itemABlock.querySelector('button[aria-label="编辑"]') as HTMLButtonElement)
       fireEvent.change(screen.getByDisplayValue('A'), { target: { value: 'A-已暂存精修' } })
-      fireEvent.click(itemABlock.querySelector('button[title*="原地保存"]') as HTMLButtonElement)
+      fireEvent.click(itemABlock.querySelector('button[title*="写回外层组草稿"]') as HTMLButtonElement)
       expect(fetchMock).not.toHaveBeenCalled()
 
       // 1. Drag outside block INTO the open group edit frame -> real placement.move, rev 1 -> 2

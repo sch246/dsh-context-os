@@ -17,6 +17,7 @@ import {
   ContextForbiddenError,
   ContextSummarizeError,
   type DshContextManager,
+  type DshMessage,
   type SummarizeTargetInput,
   type HostSessionMetadata,
   type WorkspaceSessionHint,
@@ -295,6 +296,12 @@ export interface HostToolSchemaEntry {
 }
 
 export interface HostRuntimeBridge {
+  runTool?: (agent: NonNullable<ReturnType<NonNullable<HostRuntimeBridge['getAgent']>>>,
+    name: string, args: string, signal: AbortSignal) => Promise<{ content: string; isError: boolean }>
+  readActiveHistory?: (sessionId: string) => Promise<{
+    messages: readonly DshMessage[]
+    cwd: string | undefined
+  } | undefined>
   getEditBudgetFacts?: (sessionId: string) => Promise<EditBudgetFacts | undefined>
   getAgent?: (sessionId: string) => {
     id: string
@@ -612,6 +619,7 @@ function opsTriggerUserNavigation(ops: readonly ContextOp[]): boolean {
     if (op.type === 'slice.delete') return true
     if (op.type === 'placement.branch' && op.moveCursor !== false) return true
     if (op.type === 'placement.editAction' && op.mode !== 'save') return true
+    if ((op.type === 'placement.insertAfter' || op.type === 'group.insertChild') && op.mode && op.mode !== 'save') return true
     if (op.type === 'group.commitDraft' && op.mode !== 'save') return true
     return false
   })
@@ -647,15 +655,15 @@ export function registerContextHttpRoutes(
   }
 
   // GET /api/context-os.state?sessionId=...(&agentPreset=...&mode=...&isAcp=1&blank=1)
-  mount('/api/context-os.state', ['GET'], async (_req, url) => {
+  mount('/api/context-os.state', ['GET', 'POST'], async (req, url) => {
     const sessionId = requireQueryParam(url, 'sessionId')
     const agentPreset = url.searchParams.get('agentPreset') ?? undefined
     const mode = url.searchParams.get('mode') ?? undefined
     const isAcpParam = url.searchParams.get('isAcp')
     const blankParam = url.searchParams.get('blank')
-    await manager.inspectHostSession(sessionId)
-    let isAcpRuntime = Boolean(runtime.isAcpSession?.(sessionId))
-    if (!isAcpRuntime && runtime.inspectSession) {
+    const host = await manager.inspectHostSession(sessionId)
+    let isAcpRuntime = Boolean(host?.isAcp || runtime.isAcpSession?.(sessionId))
+    if (!host && !isAcpRuntime && runtime.inspectSession) {
       const inspected = await runtime.inspectSession(sessionId).catch(() => undefined)
       if (inspected?.isAcp) isAcpRuntime = true
     }
@@ -666,7 +674,12 @@ export function registerContextHttpRoutes(
       ...(isAcpParam === '1' || isAcpParam === 'true' || isAcpRuntime ? { isAcp: true } : {}),
       ...(blankParam === '1' || blankParam === 'true' ? { blank: true } : {}),
     }
-    return jsonResponse(manager.getWorkspaceViewState(sessionId, hint))
+    const projection = url.searchParams.get('view') === 'chat' ? 'chat' : 'full'
+    if (req.method === 'POST' && projection === 'chat' && !hint.blank && host &&
+        manager.resolveSessionCapabilities(sessionId, hint).driver === 'legacy') {
+      await manager.openHistory(sessionId, runtime)
+    }
+    return jsonResponse(manager.getWorkspaceViewState(sessionId, hint, projection))
   })
 
   // GET / POST /api/context-os.workspace-tree  global workspace context tree across main + subagent + ACP sessions
@@ -717,7 +730,12 @@ export function registerContextHttpRoutes(
     const denied = await checkWritePermission(manager, runtime, body.sessionId, url, body)
     if (denied) return denied
     const store = manager.getStore(body.sessionId)
-    const ops = body.ops ?? (body.op ? [body.op] : [])
+    const ops = (body.ops ?? (body.op ? [body.op] : [])).map(op => {
+      if (op.type === 'placement.removeRange' || op.type === 'group.removeChild' || op.type === 'group.removeChildren') {
+        return { ...op, respectPinned: op.respectPinned ?? manager.deleteSkipsPinned }
+      }
+      return op
+    })
     if (ops.length === 0) throw new Error('Missing op or ops')
     if (ops.some(op => ['range.fold', 'range.unfold'].includes(op.type))) {
       return jsonResponse({ ok: false, error: '旧压缩操作已停用，请刷新页面后重新选择。' }, 409)
@@ -779,6 +797,33 @@ export function registerContextHttpRoutes(
       ...(body.respectPinned !== undefined ? { respectPinned: body.respectPinned } : {}),
     })
     return jsonResponse({ ok: true, plan })
+  })
+
+  const runningTools = new Set<string>()
+  mount('/api/context-os.runTool', ['POST'], async (req, url) => {
+    if (req.headers.get('content-type')?.split(';')[0]?.trim() !== 'application/json') {
+      return jsonResponse({ ok: false, error: '需要 JSON 请求' }, 415)
+    }
+    const body = await readJsonBody<WriteGuardPayload & { sessionId: string; name: string; arguments: string }>(req)
+    const { sessionId, name, arguments: args } = body
+    if (!sessionId || typeof sessionId !== 'string' || typeof name !== 'string' || !name.trim() || typeof args !== 'string') {
+      return jsonResponse({ ok: false, error: '缺少会话、工具名或参数' }, 400)
+    }
+    const denied = await checkWritePermission(manager, runtime, sessionId, url, body)
+    if (denied) return denied
+    if (!manager.hasWorkspace(sessionId)) return jsonResponse({ ok: false, error: '请先打开活上下文' }, 409)
+    if (!runtime.runTool) return jsonResponse({ ok: false, error: '宿主不支持手动运行工具' }, 503)
+    if (runningTools.has(sessionId)) return jsonResponse({ ok: false, error: '当前会话已有工具在运行' }, 409)
+    runningTools.add(sessionId)
+    try {
+      const agent = runtime.getAgent?.(sessionId) ?? await runtime.resumeAgent?.(sessionId)
+      if (!agent) return jsonResponse({ ok: false, error: '会话尚未就绪' }, 503)
+      if (agent.status === 'running') return jsonResponse({ ok: false, error: '当前会话正在生成' }, 409)
+      const result = await runtime.runTool(agent, name.trim(), args, req.signal)
+      return jsonResponse({ ok: true, ...result })
+    } finally {
+      runningTools.delete(sessionId)
+    }
   })
 
   // GET /api/context-os.tools(?sessionId=...)  read-only list of host-registered tool schemas

@@ -33,9 +33,9 @@ function propsFor(kind: ChainNodeView['kind'], pinned = false): ContextBlockProp
     useGroupAction: (() => ({ current: null })) as never,
     t: makeTranslate(zh, commonZh), cwd: '/tmp', openFile: vi.fn(), inspectCall: undefined,
     forkAt: vi.fn(), loadImage: vi.fn() as never,
-    collapsedMap: {}, onSetCollapsed: vi.fn(), editingTarget: null, groupEdit: null,
-    onStartEdit: vi.fn(), onCancelEdit: vi.fn(), onCommitSingleEdit: vi.fn(async () => {}),
-    onExpandChildToTopGroup: vi.fn(), activeSelection: null, selectionLayoutVersion: '1',
+    collapsedMap: {}, onSetCollapsed: vi.fn(), edits: new Map(), editKey: 'one',
+    onStartEdit: vi.fn(), onCancelEdit: vi.fn(), onCommitEdit: vi.fn(), onDeleteSide: vi.fn(),
+    activeSelection: null, selectionLayoutVersion: '1',
     hoveredSeam: null, seamAnchor: null, seamDragState: null,
     onHoverSeam: vi.fn(), onSeamDragStart: vi.fn(), onSeamPointerMove: vi.fn(), onSeamPointerEnd: vi.fn(),
     onSeamClick: vi.fn(), onSelectAbove: vi.fn(), onSelectBelow: vi.fn(), onInsertAtSeam: vi.fn(), onPasteAtSeam: vi.fn(),
@@ -127,6 +127,19 @@ describe('host leading handle integration', () => {
     expect(calls[1]![0]).toContain('second')
   })
 
+  it('scrolls to the clicked tool only when its native icon is stuck', () => {
+    const { props } = hostProps('tool-exchange', { body: { toolExchange: { calls: [call('first'), call('second')], results: [] } } })
+    const { container } = render(<ContextBlock {...props} />)
+    const handle = container.querySelector<HTMLElement>('[data-native-leading="second"]')!
+    const rail = handle.closest<HTMLElement>('[data-leading-handle-rail]')!
+    rail.scrollIntoView = vi.fn()
+    vi.spyOn(rail, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -340, 28, 800))
+    vi.spyOn(handle, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 47, 22, 22))
+    fireEvent.click(handle)
+    expect(rail.scrollIntoView).toHaveBeenCalledWith(expect.objectContaining({ block: 'start' }))
+    expect(props.onSetCollapsed).not.toHaveBeenCalled()
+  })
+
   it.each([{ implicit: true }, { editable: false }])('preserves host icon disclosure but refuses unavailable menus', (constraint) => {
     const { props } = hostProps('context', 'implicit' in constraint ? { implicit: true } : {})
     if ('editable' in constraint) props.editable = false
@@ -141,6 +154,27 @@ describe('host leading handle integration', () => {
 })
 
 describe('plugin type icon handles', () => {
+  it('returns to the start before folding, preserving Shift selection while stuck', () => {
+    const props = propsFor('note')
+    render(<ContextBlock {...props} />)
+    const handle = screen.getByRole('button', { name: /上下文把手/ })
+    const rail = handle.closest<HTMLElement>('[data-handle-rail]')!
+    rail.scrollIntoView = vi.fn()
+    const position = vi.spyOn(rail, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -80, 28, 600))
+    vi.spyOn(handle, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 47, 22, 22))
+    fireEvent.click(handle, { shiftKey: true })
+    expect(props.onBlockClick).toHaveBeenCalledOnce()
+    expect(rail.scrollIntoView).not.toHaveBeenCalled()
+    fireEvent.click(handle)
+    expect(rail.scrollIntoView).toHaveBeenCalledOnce()
+    expect(props.onSetCollapsed).not.toHaveBeenCalled()
+    expect(props.onRecordShiftAnchor).not.toHaveBeenCalled()
+    position.mockReturnValue(new DOMRect(0, 46, 28, 600))
+    fireEvent.click(handle)
+    expect(props.onSetCollapsed).toHaveBeenCalledOnce()
+    expect(rail.scrollIntoView).toHaveBeenCalledOnce()
+  })
+
   it.each([
     ['system', 'system-icon'], ['runtime-context', 'runtime-icon'], ['file-ref', 'file-icon'], ['note', 'note-icon'],
   ] as const)('keeps %s type identity on its single outer handle when pinned and collapsed', (kind, icon) => {

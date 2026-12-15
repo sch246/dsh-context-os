@@ -9,7 +9,7 @@ import {
   type HostToolSchemaEntry,
   type LlmStreamChunk,
 } from './http.ts'
-import { DshContextManager } from './manager.ts'
+import { DshContextManager, type DshMessage } from './manager.ts'
 import { normalizeDefaultPinRules, type DefaultPinRule } from './default-pin-rules.ts'
 import { createContextTools } from './tools.ts'
 
@@ -71,6 +71,7 @@ export interface PluginConfig {
   /** Recent user/assistant turns retained by manual compaction. Default 2; non-negative integer. */
   compactKeepRecentTurns?: number
   /** Rules for newly created message nodes. Defaults to system and user; [] disables default pins. */
+  deleteSkipsPinned?: boolean
   defaultPinRules?: readonly DefaultPinRule[]
   /** If true, refuse activation when billion-context is detected in the same profile. Default true. */
   refuseWithBillionContext?: boolean
@@ -85,7 +86,8 @@ const pinKind = z.union([
   z.const('tool-pair').description('工具调用与结果'),
 ]).required()
 
-interface ResolvedPluginConfig extends Omit<PluginConfig, 'defaultPinRules'> {
+interface ResolvedPluginConfig extends Omit<PluginConfig, 'defaultPinRules' | 'deleteSkipsPinned'> {
+  deleteSkipsPinned: { get(): boolean | undefined }
   defaultPinRules: { get(): readonly DefaultPinRule[] | undefined }
 }
 
@@ -93,6 +95,7 @@ interface ResolvedPluginConfig extends Omit<PluginConfig, 'defaultPinRules'> {
 export const Config: z<PluginConfig, ResolvedPluginConfig> = z.object({
   rootDir: z.string().description('上下文工作区目录'),
   compactKeepRecentTurns: z.number().min(0).step(1).default(2).description('手动压缩保留的最近轮数'),
+  deleteSkipsPinned: z.boolean().default(false).description('删除会跳过钉住').volatile(),
   defaultPinRules: z.transform(z.array(z.object({ kind: pinKind })), normalizeDefaultPinRules)
     .default([{ kind: 'system' }, { kind: 'user' }]).description('新消息的默认钉住规则；空列表关闭默认钉住').volatile(),
   refuseWithBillionContext: z.boolean().default(true).description('检测到 billion-context 时拒绝启用'),
@@ -105,6 +108,11 @@ interface CordisLikeContext {
   inject?(services: string[], callback: (scope: CordisLikeContext & { connection?: ConnectionLike }) => void): void
   tools: {
     register(tool: unknown): () => void
+    resolve?: (input: { agent: unknown; modelSelection: unknown; signal: AbortSignal }) => Promise<{ dispose(): void }>
+    execute?: (input: {
+      agent: unknown; signal: AbortSignal; toolSet?: unknown
+      calls: Array<{ type: 'tool-call'; id: string; name: string; arguments: string }>
+    }) => Promise<{ results: Array<{ result: { isError: boolean; content: Array<{ type: string; text?: string }> } }> }>
     schemas?: (scope?: unknown) => readonly {
       name?: unknown
       description?: unknown
@@ -225,6 +233,21 @@ function buildRuntimeBridge(
   }
 
   return {
+    async readActiveHistory(sessionId: string) {
+      type Session = {
+        header: { cwd?: string; agentPreset?: string }
+        deriveMessages(): DshMessage[]
+      }
+      const query = getService<{
+        inspectSession<T>(id: string, read: (session: Session) => T): Promise<T>
+      }>('sessionQuery')
+      const presets = getService<{ presetForSession(session: Session): string | undefined }>('agentPresets')
+      return query?.inspectSession(sessionId, session => {
+        const preset = presets?.presetForSession?.(session) ?? session.header.agentPreset
+        if (isAcpPreset(preset)) return undefined
+        return { messages: session.deriveMessages(), cwd: session.header.cwd }
+      })
+    },
     async getEditBudgetFacts(sessionId: string) {
       type Selection = { provider: string; model: string; reasoningEffort?: string }
       type Live = {
@@ -295,6 +318,26 @@ function buildRuntimeBridge(
     },
     async inspectSession(sessionId: string) {
       return hostInspector.inspect(sessionId)
+    },
+    async runTool(agent, name, args, signal) {
+      const tools = ctx.tools
+      if (!tools.execute) throw new Error('宿主未提供工具执行器')
+      const selection = agent.model?.current?.()
+      const toolSet = selection && tools.resolve
+        ? await tools.resolve({ agent, modelSelection: selection, signal }) : undefined
+      try {
+        // Omitting log is the host's out-of-turn execution mode.
+        const batch = await tools.execute({
+          agent, signal, toolSet,
+          calls: [{ type: 'tool-call', id: 'manual_' + crypto.randomUUID(), name, arguments: args }],
+        })
+        const result = batch.results[0]?.result
+        if (!result) throw new Error('工具未返回结果')
+        const content = result.content.map(block => block.type === 'text' ? block.text : '[' + block.type + ']').join('\n')
+        return { content, isError: result.isError }
+      } finally {
+        toolSet?.dispose()
+      }
     },
     listToolSchemas(sessionId?: string) {
       const toolsService =
@@ -391,6 +434,7 @@ export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig | Resolved
   const runtimeBridge = buildRuntimeBridge(ctx, hostInspector)
   manager.setRuntimeBridge(runtimeBridge)
   manager.setDefaultPinRules(rawConfig.defaultPinRules)
+  manager.setDeleteSkipsPinned(rawConfig.deleteSkipsPinned)
   manager.setCompactKeepRecentTurns(rawConfig.compactKeepRecentTurns ?? 2)
 
   ctx.provide('contextProvider', manager)

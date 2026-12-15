@@ -1,3 +1,4 @@
+import { createFields, useFields, type Fields } from './editor-fields.ts'
 import {
   useCallback,
   useEffect,
@@ -23,6 +24,7 @@ import {
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ChatFlowSlotProps } from './host-kit.tsx'
+import { RunToolButton } from './RunToolButton.tsx'
 import { fetchAvailableTools, readWorkspaceFile } from './api.ts'
 import type {
   AvailableToolInfo,
@@ -49,7 +51,6 @@ const DEFAULT_CONTEXT_OS_COPY = {
   'contextOs.editToolNamed': '编辑 {name}',
   'contextOs.fileSync.syncedLive': '已同步预览 · {bytes} 字节（live 模式）',
   'contextOs.fileSync.syncedSnapshot': '已同步 · {bytes} 字节',
-  'contextOs.expandGroupStale': '当前组结构已变更，请刷新后重试展开编辑',
   'contextOs.draft.modified': '已修改',
   'contextOs.draft.patched': '已合入',
   'contextOs.draft.done': '完成',
@@ -70,14 +71,10 @@ export type ToolExchangeEditFocus =
 export interface BlockEditorProps {
   node: ChainNodeView
   sessionId?: string
-  /**
-   * true = direct edit of a single item inside a solidified container group:
-   *        renders Save, Cancel, and optional More (expand to top-level group).
-   * false (default) = top-level block edit: renders the 2x2 action matrix.
-   */
+  /** A surrounding draft owns persistence only when draftMode is set. */
   insideGroup?: boolean
-  /** Legacy alias for `!insideGroup` when `insideGroup` is omitted. */
   allowBranchActions?: boolean
+  source?: Fields
   summaryMember?: boolean
   /**
    * true = mounted inside a native GroupDraftEditor frame:
@@ -91,10 +88,8 @@ export interface BlockEditorProps {
   /** Optional sub-section focus when editing a tool-exchange block from its assistant or tool sub-row. */
   initialToolFocus?: ToolExchangeEditFocus
   onOpenFile?: (path: string) => void
-  onExpandToTopGroup?: (payload: BlockEditPayload) => void
   onCommit: (action: EditCommitAction, payload: BlockEditPayload) => void | Promise<void>
   onCancel: () => void
-  onDelete?: (() => void) | undefined
   t?: ChatFlowSlotProps['t']
 }
 
@@ -143,7 +138,6 @@ export interface GroupDraftEditorProps {
    */
   insideGroup?: boolean
   busy?: boolean
-  /** Unsaved single-child patch carried over when expanding from an in-group BlockEditor ("更多"). */
   initialChildPatch?: GroupInitialChildPatch
   onOpenFile?: (path: string) => void
   onCommit: (action: EditCommitAction, draft: GroupDraftNode) => void | Promise<void>
@@ -482,7 +476,8 @@ function normalizeToolExchangeFromChain(
 
 export function buildGroupDraftFromNode(node: ChainNodeView): GroupDraftNode {
   const base: GroupDraftNode = {
-    nodeId: node.nodeId,
+    ...(node.slotId !== undefined ? { slotId: node.slotId } : {}),
+    ...(!node.nodeId.startsWith(DRAFT_NODE_ID_PREFIX) ? { nodeId: node.nodeId } : {}),
     kind: node.kind,
     title: node.title,
     pinned: node.pinned,
@@ -500,7 +495,9 @@ export function buildGroupDraftFromNode(node: ChainNodeView): GroupDraftNode {
   if (node.kind === 'container') {
     return {
       ...base,
-      children: (node.children ?? []).map(buildGroupDraftFromNode),
+      children: (node.children ?? [])
+        .filter(child => !node.compression?.frozenSlotIds.includes(child.slotId ?? ''))
+        .map(buildGroupDraftFromNode),
     }
   }
 
@@ -726,24 +723,14 @@ export interface ActionMatrix2x2Props {
   summaryMember?: boolean | undefined
   onSelect: (action: EditCommitAction) => void
   onCancel: () => void
-  onDelete?: (() => void) | undefined
   align?: 'start' | 'end' | 'between'
   borderless?: boolean
   /** Compact inline mode for in-place placement inside a header's right action slot. */
   inline?: boolean
-  /** Explicit placement metadata for layout and tests ('header' defaults to downward popover). */
+  /** Placement of the action bar within the editor. */
   placement?: 'header' | 'footer'
-  /** Override dropdown popover direction (defaults to 'down' for header/inline, 'up' for footer). */
+  /** Both header and footer menus open below their buttons by default. */
   popoverSide?: 'up' | 'down'
-  leadingSlot?: ReactNode
-}
-
-export function EditorDelete({ busy, onDelete }: { busy: boolean; onDelete?: (() => void) | undefined }) {
-  return onDelete ? (
-    <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnDanger}`} disabled={busy} onClick={onDelete}>
-      删除
-    </button>
-  ) : null
 }
 
 export function ActionMatrix2x2({
@@ -752,13 +739,11 @@ export function ActionMatrix2x2({
   onSelect,
   summaryMember,
   onCancel,
-  onDelete,
   align = 'end',
   borderless = false,
   inline = false,
   placement,
   popoverSide,
-  leadingSlot,
 }: ActionMatrix2x2Props): ReactElement {
   const [openCol, setOpenCol] = useState<MatrixColumn | null>(null)
   const enterTimerRef = useRef<number | null>(null)
@@ -770,7 +755,7 @@ export function ActionMatrix2x2({
 
   const isUserMessage = nodeKind === 'user'
   const effectivePlacement: 'header' | 'footer' = placement ?? (inline ? 'header' : 'footer')
-  const effectivePopoverSide: 'up' | 'down' = popoverSide ?? (effectivePlacement === 'header' ? 'down' : 'up')
+  const effectivePopoverSide = popoverSide ?? 'down'
   const caretGlyph = effectivePopoverSide === 'down' ? '▾' : '▴'
   const popoverClassName = [
     css.matrixPopover,
@@ -886,20 +871,15 @@ export function ActionMatrix2x2({
         css.editActions,
         borderless || inline ? css.editActionsBorderless : '',
         inline ? css.editActionsInline : '',
-        align === 'start' && !leadingSlot ? css.editActionsStart : '',
-        align === 'end' && !leadingSlot ? css.editActionsEnd : '',
+        align === 'start' ? css.editActionsStart : '',
+        align === 'end' ? css.editActionsEnd : '',
       ].filter(Boolean).join(' ')}
       data-actions-placement={effectivePlacement}
       data-actions-align={align}
       data-popover-side={effectivePopoverSide}
     >
-      {leadingSlot !== undefined && leadingSlot !== null && (
-        <div className={css.editActionsLeading}>{leadingSlot}</div>
-      )}
-
       <div className={css.matrix}>
         {summaryMember && <span className={css.editHint}>截断后续前请先解压</span>}
-        <EditorDelete busy={busy} onDelete={onDelete} />
         <button
           type="button"
           className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}
@@ -1058,7 +1038,7 @@ export function ActionMatrix2x2({
  * Shared Node Fields & Schema Helpers
  * ============================================================================ */
 
-interface NodeFieldsValue {
+export interface NodeFieldsValue {
   kind: ContextNodeKind
   title: string
   text: string
@@ -1420,6 +1400,7 @@ function ToolPairEditorBody({
         <div className={css.toolSectionHead}>
           <div className={css.toolSectionTitleGroup}>
             <label className={css.toolSectionLabel}>参数 JSON</label>
+            {sessionId && <RunToolButton sessionId={sessionId} call={call} result={result} onResult={updateResult} />}
             {jsonState !== 'empty' && (
               <span
                 className={jsonState === 'valid' ? css.jsonDotValid : css.jsonDotInvalid}
@@ -1909,6 +1890,8 @@ function ToolExchangeEditorBody({
             <div className={css.editorField}>
               <div className={css.editorLabelRow}>
                 <label className={css.toolSectionLabel}>参数 JSON</label>
+                {sessionId && <RunToolButton sessionId={sessionId} call={call} result={matchedResult}
+                  onResult={patch => updateResult(call.callId, patch)} />}
                 {matchedTool && (
                   <button
                     type="button"
@@ -2222,7 +2205,7 @@ function FileRefEditorBody({
   )
 }
 
-function buildInitialFieldsFromChain(node: ChainNodeView): NodeFieldsValue {
+export function buildInitialFieldsFromChain(node: ChainNodeView): NodeFieldsValue {
   return {
     kind: node.kind,
     title: node.title,
@@ -2253,10 +2236,10 @@ function buildInitialFieldsFromChain(node: ChainNodeView): NodeFieldsValue {
   }
 }
 
-function buildPayloadFromFields(
+export function buildPayloadFromFields(
   fields: NodeFieldsValue,
   originalNode: ChainNodeView,
-  hadInitialReasoning: boolean,
+  hadInitialReasoning = Boolean(originalNode.body.reasoning),
 ): BlockEditPayload {
   const originalText = originalNode.body.text ?? ''
   const title =
@@ -2337,15 +2320,16 @@ export function BlockEditor({
   busy = false,
   initialToolFocus,
   onOpenFile,
-  onExpandToTopGroup,
+  source,
   onCommit,
   onCancel,
-  onDelete,
   t,
 }: BlockEditorProps): ReactElement {
   const isInsideGroup =
     draftMode || (insideGroup !== undefined ? insideGroup : allowBranchActions === false)
-  const [fields, setFields] = useState<NodeFieldsValue>(() => buildInitialFieldsFromChain(node))
+  const [local] = useState(() => source ?? createFields(buildInitialFieldsFromChain(node)))
+  const fields = useFields(source ?? local)
+  const setFields = (source ?? local).write
   const hadInitialReasoning = Boolean(node.body.reasoning && node.body.reasoning.length > 0)
   const [legacyReasoningOpen, setLegacyReasoningOpen] = useState(hadInitialReasoning)
 
@@ -2368,12 +2352,9 @@ export function BlockEditor({
   const submit = useCallback(
     (action: EditCommitAction): void => {
       if (busy) return
-      const effectiveAction: EditCommitAction = isInsideGroup
-        ? { mode: 'save', triggerRun: false }
-        : action
-      void onCommit(effectiveAction, latestPayloadBuilderRef.current())
+      void onCommit(action, latestPayloadBuilderRef.current())
     },
-    [busy, isInsideGroup, onCommit],
+    [busy, onCommit],
   )
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
@@ -2448,11 +2429,8 @@ export function BlockEditor({
           placement={placement}
           align={align}
           borderless={borderless}
-          leadingSlot={onExpandToTopGroup && <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnGhost}`} disabled={busy}
-            onClick={() => onExpandToTopGroup(latestPayloadBuilderRef.current())}>更多</button>}
           summaryMember={summaryMember}
           onSelect={submit}
-          onDelete={onDelete}
           onCancel={onCancel}
         />
       )
@@ -2465,19 +2443,6 @@ export function BlockEditor({
         data-actions-align={align}
       >
         <div className={css.matrix}>
-          {onExpandToTopGroup && (
-            <Tooltip label="展开为整组编辑" side="bottom">
-              <button
-                type="button"
-                className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}
-                disabled={busy}
-                onClick={() => onExpandToTopGroup(latestPayloadBuilderRef.current())}
-              >
-                更多
-              </button>
-            </Tooltip>
-          )}
-          <EditorDelete busy={busy} onDelete={onDelete} />
           <button
             type="button"
             className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}

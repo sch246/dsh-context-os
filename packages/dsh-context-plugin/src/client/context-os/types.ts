@@ -199,6 +199,7 @@ export interface SerializedBlock {
 }
 
 export interface GroupDraftNode {
+  readonly slotId?: string
   readonly nodeId?: string
   readonly kind: ContextNodeKind
   readonly title: string
@@ -292,12 +293,15 @@ export interface ChainNodeView {
 }
 
 export interface WorkspaceViewState {
+  readonly deleteSkipsPinned?: boolean
+  readonly continuations?: ChainNodeView['siblings']
   readonly sessionId: string
   readonly exists: boolean
   readonly revision: number
   readonly capabilities?: SessionCapabilities
   readonly workspaceDir: string
   readonly recentCommits?: readonly CommitReceipt[]
+  readonly activeCursor?: NonNullable<WorkspaceViewState['graph']>['activeCursor']
   readonly graph?: {
     readonly id: string
     readonly title: string

@@ -54,6 +54,67 @@ for (const entry of ['edit.branch', 'edit.cloneBranch', 'edit.replaceSubtree', '
   }))
 }
 
+it('deleting a complete branch selects the neighboring tip in the same undo step', () => fixture(s => {
+  const fork = append(s, 'common')
+  const neighbor = append(s, 'neighbor')
+  const tip = append(s, 'tip')
+  const branch = append(s, 'branch', fork)
+  const tail = append(s, 'tail')
+  s.applyOp({ type: 'placement.removeRange', placementIds: [branch, tail] })
+  const after = s.getGraph()
+  assert.deepEqual(after.activeCursor, { kind: 'placement', placementId: tip })
+  assert.equal(after.placements[branch], undefined)
+  assert.equal(after.placements[tail], undefined)
+  assert.equal(after.placements[neighbor]?.parentId, fork)
+  assert.deepEqual(s.materialize().messages.map(m => m.content), ['common', 'neighbor', 'tip'])
+  assert.ok(s.undo())
+  assert.deepEqual(s.getGraph().activeCursor, { kind: 'placement', placementId: tail })
+  assert.deepEqual(s.materialize().messages.map(m => m.content), ['common', 'branch', 'tail'])
+  assert.ok(s.redo())
+  assert.deepEqual(s.getGraph().activeCursor, after.activeCursor)
+}))
+
+it('stays on a partially deleted branch, including when a pin survives', () => fixture(s => {
+  const fork = append(s, 'common')
+  append(s, 'other')
+  const kept = append(s, 'kept', fork, true)
+  const end = append(s, 'end')
+  s.applyOp({ type: 'placement.removeRange', placementIds: [kept, end] })
+  assert.deepEqual(s.getGraph().activeCursor, { kind: 'placement', placementId: kept })
+  const extra = append(s, 'extra')
+  s.applyOp({ type: 'placement.removeRange', placementIds: [extra] })
+  assert.deepEqual(s.getGraph().activeCursor, { kind: 'placement', placementId: kept })
+}))
+
+it('switches between root branches and leaves an empty cursor after the last root', () => fixture(s => {
+  const root = append(s, 'root')
+  const nodeId = s.applyOp({ type: 'node.create', kind: 'assistant', title: 'second', text: 'second' }).createdId!
+  const second = s.applyOp({ type: 'placement.branch', fromPlacementId: null, nodeId }).createdId!
+  s.applyOp({ type: 'placement.removeRange', placementIds: [second] })
+  assert.deepEqual(s.getGraph().activeCursor, { kind: 'placement', placementId: root })
+  s.applyOp({ type: 'placement.removeRange', placementIds: [root] })
+  assert.deepEqual(s.getGraph().activeCursor, { kind: 'empty' })
+}))
+
+it('saves a common group draft once for every continuation without moving the fork', () => fixture((s) => {
+  const child = s.applyOp({ type: 'node.create', kind: 'context', title: 'child', text: 'old' }).createdId!
+  const nodeId = s.applyOp({ type: 'node.create', kind: 'container', title: 'group', children: [child] }).createdId!
+  const group = s.applyOp({ type: 'placement.append', nodeId }).createdId!
+  const first = append(s, 'first')
+  const second = append(s, 'second', group)
+  const before = s.getGraph()
+  const result = s.applyOp({ type: 'group.commitDraft', placementId: group, mode: 'save', draft: {
+    kind: 'container', nodeId, title: 'updated', children: [{ kind: 'context', nodeId: child, title: 'child', text: 'new' }],
+  } })
+  assert.equal(result.createdId, group)
+  assert.deepEqual(result.graph.activeCursor, before.activeCursor)
+  assert.deepEqual(result.graph.placements, before.placements)
+  for (const [placementId, tail] of [[first, 'first'], [second, 'second']] as const) {
+    const messages = s.materialize({ cursor: { kind: 'placement', placementId } }).messages
+    assert.deepEqual(messages.map(m => m.content), ['new', tail])
+  }
+}))
+
 for (const reverseOrder of [false, true]) {
   it(`drops a compressed suffix from a new branch regardless of compression order (${reverseOrder})`, () => fixture((s) => {
     append(s, 'r'); const u = append(s, 'u'); const v = append(s, 'v'); const a = append(s, 'a'); const x = append(s, 'x'); const tip = append(s, 'tip')

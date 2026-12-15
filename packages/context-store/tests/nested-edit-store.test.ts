@@ -60,6 +60,54 @@ function setup(store: ContextWorkspaceStore) {
 }
 
 describe('nested edits through the store', () => {
+  for (const mode of ['save', 'branch', 'cloneBranch', 'replaceSubtree'] as const) {
+    it(`inserts at a compressed group boundary with ${mode}`, () => {
+      fixture(({ store, contents, owner, tail, pathToInner, switchTo }) => {
+        const before = contents()
+        store.applyOps([
+          { type: 'node.create', id: 'new', kind: 'context', title: 'new', text: 'new' },
+          { type: 'group.insertChild', mode, ownerPlacementId: owner.id, containerPath: pathToInner,
+            targetIndex: 3, nodeId: 'new' },
+        ])
+        assert.deepEqual(contents(), mode === 'branch' || mode === 'replaceSubtree'
+          ? ['A', 'C', 'new'] : [...before.slice(0, -1), 'new', before.at(-1)])
+        if (mode === 'branch' || mode === 'cloneBranch') {
+          switchTo(tail.placementId)
+          assert.deepEqual(contents(), before)
+        }
+      })
+    })
+    it(`inserts at a top-level boundary with ${mode}`, () => {
+      fixture(({ store, contents, owner, tail, switchTo }) => {
+        const before = contents()
+        store.applyOps([
+          { type: 'node.create', id: 'new', kind: 'context', title: 'new', text: 'new' },
+          { type: 'placement.insertAfter', afterPlacementId: owner.id, nodeId: 'new', mode },
+        ])
+        assert.deepEqual(contents(), [...before.slice(0, -1), 'new',
+          ...(mode === 'save' || mode === 'cloneBranch' ? before.slice(-1) : [])])
+        if (mode === 'branch' || mode === 'cloneBranch') {
+          switchTo(tail.placementId)
+          assert.deepEqual(contents(), before)
+        }
+      })
+    })
+  }
+  it('saves a nested member in the common prefix of both continuations', () => {
+    fixture(({ store, owner, tail, pathToCut }) => {
+      const nodeId = store.applyOp({ type: 'node.create', kind: 'context', title: 'side', text: 'side' }).createdId!
+      const side = store.applyOp({ type: 'placement.branch', fromPlacementId: owner.id, nodeId }).createdId!
+      const before = store.getGraph()
+      store.applyOp({ type: 'placement.editAction', placementId: owner.id, path: pathToCut, mode: 'save', text: 'edited' })
+      assert.deepEqual(store.getGraph().placements, before.placements)
+      assert.deepEqual(store.getGraph().activeCursor, before.activeCursor)
+      for (const [placementId, last] of [[tail.placementId, `F ${future}`], [side, 'side']] as const) {
+        const messages = store.materialize({ cursor: { kind: 'placement', placementId } }).messages
+        assert.deepEqual(messages.map(m => m.content), [`outer ${future}`, `inner ${future}`, 'edited', last])
+      }
+    })
+  })
+
   for (const mode of ['save', 'cloneBranch', 'branch', 'replaceSubtree'] as const) {
     it(`applies ${mode} across two compressed ancestors and the placement tail`, () => {
       fixture(({ store, activeChain, contents, groupAt, child, switchTo, owner, originalOuter, originalInner, tail, pathToCut }) => {

@@ -1,0 +1,10 @@
+{
+  "name": "@dsh-external/dsh-session-accelerator",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "engines": { "dsh": "0.2.2-rc.5" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "scripts": { "test": "node --test tests/*.test.js" }
+}

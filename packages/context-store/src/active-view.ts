@@ -126,6 +126,37 @@ export function makeActiveViewCacheKey(cursor: ContextCursor): string {
   return `${prefix}:placement:${cursor.placementId}`
 }
 
+export function compareBranchOrder(a: Placement, b: Placement): number {
+  return a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+}
+
+// Resolve each subtree once, without recursing down a potentially very long conversation.
+export function indexBranchTips(graph: ContextWorkspaceGraph): Map<string, Placement> {
+  const placements = Object.values(graph.placements)
+  const remaining = new Map<string, number>()
+  for (const p of placements) {
+    if (p.parentId !== null && !p.omitted) remaining.set(p.parentId, (remaining.get(p.parentId) ?? 0) + 1)
+  }
+  const ready = placements.filter(p => !remaining.has(p.id))
+  const tips = new Map<string, Placement>()
+  while (ready.length > 0) {
+    const p = ready.pop()!
+    const tip = tips.get(p.id) ?? p
+    tips.set(p.id, tip)
+    if (p.parentId === null || p.omitted) continue
+    const parent = graph.placements[p.parentId]
+    if (!parent) continue
+    const best = tips.get(parent.id)
+    if (!best || compareBranchOrder(tip, best) > 0) {
+      tips.set(parent.id, tip)
+    }
+    const count = remaining.get(parent.id)! - 1
+    remaining.set(parent.id, count)
+    if (count === 0) ready.push(parent)
+  }
+  return tips
+}
+
 export function findBranchTipInGraph(
   graph: ContextWorkspaceGraph,
   placementId: string,

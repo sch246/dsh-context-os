@@ -17,7 +17,7 @@ function node(id: string): ChainNodeView {
   return { placementId: id, nodeId: `n-${id}`, kind: 'note', title: id, pinned: false, omitted: false, updatedAt: 1, estimatedTokens: 1, body: { text: id } }
 }
 
-function fixture(allPinned = false) {
+function fixture(allPinned = false, deleteSkipsPinned = true) {
   const group: ChainNodeView = { ...node('outer'), kind: 'container',
     compression: { summarySlotId: 's', frozenSlotIds: ['a'] },
     children: [ { ...node('summary'), slotId: 's', kind: 'context' }, { ...node('original'), slotId: 'a' }, { ...node('live'), slotId: 'b', pinned: true } ] }
@@ -27,7 +27,7 @@ function fixture(allPinned = false) {
     placements: { outer: { id: 'outer', nodeId: 'n-outer', parentId: null }, p3: { id: 'p3', nodeId: 'n-p3', parentId: 'outer' } },
     nodes: { 'n-outer': { children: ['n-summary', 'n-original', 'n-live'] }, 'n-live': { pinned: true }, 'n-p3': { pinned: allPinned } },
   }
-  const state: WorkspaceViewState = { sessionId: 'delete', exists: true, revision: 5, workspaceDir: '/tmp', graph, chain, slices: [], allNodes: [], undoRedo: { canUndo: false, canRedo: false }, traceCount: 0 }
+  const state: WorkspaceViewState = { deleteSkipsPinned, sessionId: 'delete', exists: true, revision: 5, workspaceDir: '/tmp', graph, chain, slices: [], allNodes: [], undoRedo: { canUndo: false, canRedo: false }, traceCount: 0 }
   const snapshot = { nodes: { get: () => undefined, values: () => [] }, navigation: { items: () => [] }, timeline: { turnOrder: [], turns: new Map() } } as never as ChatSnapshot
   const setState = vi.fn()
   const props: ContextFlowProps = {
@@ -97,4 +97,73 @@ it('uses requireConfirm fallback only when the planning route returns 404', asyn
   await selectDelete(container)
   await waitFor(() => expect(setState).toHaveBeenCalledOnce())
   expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({ op: { crossBranchStrategy: 'requireConfirm', placementIds: ['outer', 'p3'] } })
+})
+
+it('previews only the requested side, respects pin protection and clears without a request', async () => {
+  const { props } = fixture()
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  const { container } = render(<ContextFlow {...props} />)
+  const seam = container.querySelector('[data-seam-index="1"][data-seam-scope="root"]')!
+  fireEvent.pointerEnter(seam)
+  const below = await screen.findByTitle('删除下方所有片段')
+  fireEvent.mouseEnter(below)
+  expect(container.querySelector('[data-placement-id="p3"] > .previewDelete')).toBeTruthy()
+  expect(container.querySelector('[data-placement-id="outer"] > .selectionOverlay')).toBeNull()
+  fireEvent.mouseLeave(below)
+  expect(container.querySelector('.selectionOverlay')).toBeNull()
+  const above = screen.getByTitle('删除上方所有片段')
+  fireEvent.focus(above)
+  expect(container.querySelector('[data-placement-id="outer"] > .pinnedShield')).toBeTruthy()
+  expect(container.querySelector('.previewDelete')).toBeNull()
+  fireEvent.blur(above)
+  expect(container.querySelector('.selectionOverlay')).toBeNull()
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+it('limits the preview to direct children and rejects ranges crossing the compressed summary', async () => {
+  const { props } = fixture(false, false)
+  const { container } = render(<ContextFlow {...props} />)
+  const childSeam = '[data-seam-index="2"]:not([data-seam-scope="root"])'
+  if (!container.querySelector(childSeam)) fireEvent.click(screen.getByText('outer'))
+  fireEvent.pointerEnter(container.querySelector(childSeam)!)
+  const below = await screen.findByTitle('删除组内下方所有片段')
+  fireEvent.mouseEnter(below)
+  expect(container.querySelectorAll('.previewDelete')).toHaveLength(1)
+  expect(container.querySelector('[data-context-node="n-live"] > .previewDelete')).toBeTruthy()
+  fireEvent.mouseLeave(below)
+  fireEvent.mouseEnter(screen.getByTitle('删除组内上方所有片段'))
+  expect(container.querySelector('.selectionOverlay')).toBeNull()
+})
+
+it('deletes the requested side including pinned items when the option is off', async () => {
+  const { props, state, setState } = fixture(true, false)
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) =>
+    String(input).includes('plan-remove') ? json({ baseRevision: 5, crossesBranchPoint: false }) : json({ ok: true, state }))
+  vi.stubGlobal('fetch', fetchMock)
+  const { container } = render(<ContextFlow {...props} />)
+  const seam = container.querySelector('[data-seam-index="1"][data-seam-scope="root"]')!
+  fireEvent.pointerEnter(seam)
+  const below = await screen.findByTitle('删除下方所有片段')
+  fireEvent.mouseEnter(below)
+  expect(container.querySelector('[data-placement-id="p3"] > .previewDelete')).toBeTruthy()
+  fireEvent.click(below)
+  expect(container.querySelector('.previewDelete')).toBeNull()
+  await waitFor(() => expect(setState).toHaveBeenCalledOnce())
+  expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)).op).toMatchObject({ placementIds: ['p3'], respectPinned: false })
+  fireEvent.pointerEnter(seam)
+  fireEvent.click(await screen.findByTitle('删除上方所有片段'))
+  await waitFor(() => expect(setState).toHaveBeenCalledTimes(2))
+  expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body)).op).toMatchObject({ placementIds: ['outer'], respectPinned: false })
+})
+
+it('keeps a single continuation clickable when no child is active', () => {
+  const { props, state } = fixture()
+  const continuations = { parentId: 'p3', activeIndex: -1, total: 1, items: [
+    { id: 'side', nodeId: 'n-side', tipPlacementId: 'tip', title: 'other' },
+  ] }
+  render(<ContextFlow {...props} contextOs={{ ...props.contextOs, state: { ...state, continuations } }} />)
+  const tab = screen.getByRole('tab', { name: /other/ })
+  expect(tab.getAttribute('aria-selected')).toBe('false')
+  expect(tab.hasAttribute('disabled')).toBe(false)
 })

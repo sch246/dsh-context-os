@@ -1,11 +1,22 @@
 /** Plugin-owned editor for the Host settings form supplied by plugins.row.config. */
 import { useState } from 'react'
-import { Button, Menu, IconChevronDownOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { DefaultPinSettingsKey } from './default-pin-settings-locales.ts'
+import css from './ContextSettings.module.css'
 
 const KINDS = ['system', 'user', 'context', 'reasoning', 'assistant', 'tool-pair'] as const
 type Kind = typeof KINDS[number]
 interface Rule { readonly kind: Kind }
+type SettingOp = { op: 'set'; path: string[]; value: Rule[] | boolean | string | number }
+  | { op: 'unset'; path: string[] }
+
+function advancedValues(value: Record<string, unknown> = {}) {
+  return {
+    compactKeepRecentTurns: String(value.compactKeepRecentTurns ?? 2),
+    rootDir: String(value.rootDir ?? ''),
+    refuseWithBillionContext: value.refuseWithBillionContext !== false,
+  }
+}
 
 /** The page owner's accepted settings and atomic write operation. */
 export interface DefaultPinSettingsProps {
@@ -18,7 +29,7 @@ export interface DefaultPinSettingsProps {
       readonly revision: number | undefined
       readonly writable: boolean
     }
-    readonly mutate: (ops: readonly { op: 'set'; path: string[]; value: Rule[] }[], expectedRevision?: number) => Promise<boolean>
+    readonly mutate: (ops: readonly SettingOp[], expectedRevision?: number) => Promise<boolean>
   } | undefined
 }
 
@@ -34,61 +45,99 @@ function readRules(value: unknown): Rule[] {
 }
 
 function RuleEditor({ form, t }: { form: NonNullable<DefaultPinSettingsProps['form']>; t: DefaultPinSettingsProps['t'] }) {
-  const [draft, setDraft] = useState(() => readRules(form.state.value?.['defaultPinRules']).map((rule, id) => ({ ...rule, id })))
-  const [nextId, setNextId] = useState(draft.length)
+  const [draft, setDraft] = useState(() => readRules(form.state.value?.['defaultPinRules']))
+  const [deleteSkipsPinned, setDeleteSkipsPinned] = useState(form.state.value?.['deleteSkipsPinned'] === true)
+  const [advanced, setAdvanced] = useState(() => advancedValues(form.state.value))
   const [revision, setRevision] = useState(form.state.revision)
-  const [openId, setOpenId] = useState<number | null>(null)
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle')
   const disabled = status === 'saving' || !form.state.writable
   const change = (rows: typeof draft): void => {
-    if (status === 'saved' && JSON.stringify(readRules(form.state.value?.['defaultPinRules'])) === JSON.stringify(draft.map(({ kind }) => ({ kind })))) {
-      setRevision(form.state.revision)
+    if (status === 'saved') {
+      const current = readRules(form.state.value?.['defaultPinRules'])
+      if (current.length === draft.length && current.every((rule, i) => rule.kind === draft[i]?.kind))
+        setRevision(form.state.revision)
     }
     setDraft(rows)
     setStatus('idle')
   }
+  const updateAdvanced = (fields: Partial<typeof advanced>) => {
+    change(draft)
+    setAdvanced({ ...advanced, ...fields })
+  }
   const save = async (): Promise<void> => {
-    setOpenId(null)
     setStatus('saving')
     try {
-      const accepted = await form.mutate([{ op: 'set', path: ['defaultPinRules'], value: draft.map(({ kind }) => ({ kind })) }], revision)
+      const ops: SettingOp[] = [{ op: 'set', path: ['defaultPinRules'], value: draft }]
+      const previous = advancedValues(form.state.value)
+      if (deleteSkipsPinned !== (form.state.value?.['deleteSkipsPinned'] === true))
+        ops.push({ op: 'set', path: ['deleteSkipsPinned'], value: deleteSkipsPinned })
+      if (advanced.compactKeepRecentTurns !== previous.compactKeepRecentTurns)
+        ops.push({ op: 'set', path: ['compactKeepRecentTurns'], value: Number(advanced.compactKeepRecentTurns) })
+      if (advanced.refuseWithBillionContext !== previous.refuseWithBillionContext)
+        ops.push({ op: 'set', path: ['refuseWithBillionContext'], value: advanced.refuseWithBillionContext })
+      const directory = advanced.rootDir.trim()
+      if (directory !== previous.rootDir) ops.push(directory
+        ? { op: 'set', path: ['rootDir'], value: directory }
+        : { op: 'unset', path: ['rootDir'] })
+      const accepted = await form.mutate(ops, revision)
+      if (accepted) window.dispatchEvent(new CustomEvent('context-os:delete-skips-pinned', { detail: deleteSkipsPinned }))
       setStatus(accepted ? 'saved' : 'failed')
     } catch {
       // The Host owns diagnostics; keep the draft and show the failed transaction here.
       setStatus('failed')
     }
   }
-  return <section aria-label={t('title')}>
-    <h4>{t('title')}</h4>
-    <p>{t('description')}</p>
-    {draft.map((rule, index) => <div key={rule.id}>
-      <Menu open={openId === rule.id} portal autoFocus compact selectedId={rule.kind}
-        onClose={() => setOpenId(null)}
-        items={KINDS.map(kind => ({ id: kind, label: t(kind) }))}
-        onSelect={value => {
-          const kind = KINDS.find(kind => kind === value)
-          if (kind !== undefined) change(draft.map(row => row.id === rule.id ? { ...row, kind } : row))
-          setOpenId(null)
-        }}
-        anchor={<Button variant="outline" disabled={disabled} aria-label={`${t('kind')} ${index + 1}`} aria-haspopup="menu" aria-expanded={openId === rule.id}
-          onClick={() => setOpenId(openId === rule.id ? null : rule.id)}>{t(rule.kind)} <IconChevronDownOutlineRegular aria-hidden="true" /></Button>} />
-      <Button variant="ghost" disabled={disabled} aria-label={`${t('remove')} ${index + 1}`} onClick={() => {
-        change(draft.filter(row => row.id !== rule.id)); setOpenId(null)
-      }}>{t('remove')}</Button>
-    </div>)}
-    <Button variant="outline" disabled={disabled} onClick={() => {
-      change([...draft, { kind: 'user', id: nextId }]); setNextId(nextId + 1)
-    }}>{t('add')}</Button>
-    <Button variant="primary" disabled={disabled || status === 'saved'} onClick={() => { void save() }}>{t(status === 'saving' ? 'saving' : 'save')}</Button>
-    {status === 'saved' && <p role="status">{t('saved')}</p>}
-    {status === 'failed' && <p role="alert">{t('failure')}</p>}
-    {!form.state.writable && <p role="status">{t('unavailable')}</p>}
-  </section>
+  const value = form.state.value
+  return <>
+    <section className={css.field} aria-label={t('title')}>
+      <h3 className={css.title}>{t('title')}</h3>
+      <p className={css.hint}>{t('description')}</p>
+      <div className={css.kinds}>
+        {KINDS.map(kind => <Checkbox key={kind} label={t(kind)} disabled={disabled}
+          checked={draft.some(rule => rule.kind === kind)}
+          onChange={checked => change(checked ? [...draft, { kind }] : draft.filter(rule => rule.kind !== kind))} />)}
+      </div>
+    </section>
+    <div className={css.row}>
+      <span>{t('deleteSkipsPinned')}</span>
+      <Switch label={t('deleteSkipsPinned')} checked={deleteSkipsPinned} disabled={disabled}
+        onChange={checked => { change(draft); setDeleteSkipsPinned(checked) }} />
+    </div>
+    {value && ('compactKeepRecentTurns' in value || 'rootDir' in value || 'refuseWithBillionContext' in value) &&
+      <details className={css.field}>
+        <summary>{t('advanced')}</summary>
+        {'compactKeepRecentTurns' in value && <label className={css.input}>
+          {t('turns')}
+          <Input type="number" min="0" step="1" required disabled={disabled} value={advanced.compactKeepRecentTurns}
+            onChange={e => updateAdvanced({ compactKeepRecentTurns: e.currentTarget.value })} />
+        </label>}
+        {'rootDir' in value && <label className={css.input}>
+          {t('directory')}
+          <Input type="text" disabled={disabled} placeholder={t('defaultDirectory')} value={advanced.rootDir}
+            onChange={e => updateAdvanced({ rootDir: e.currentTarget.value })} />
+          <span className={css.hint}>{t('directoryHint')}</span>
+        </label>}
+        {'refuseWithBillionContext' in value && <div className={css.row}>
+          {t('conflict')}
+          <Switch label={t('conflict')} disabled={disabled} checked={advanced.refuseWithBillionContext}
+            onChange={checked => updateAdvanced({ refuseWithBillionContext: checked })} />
+        </div>}
+      </details>}
+    <div className={css.actions}>
+      {!form.state.writable ? <span role="status">{t('unavailable')}</span>
+        : status === 'failed' ? <span role="alert">{t('failure')}</span>
+        : status === 'saved' ? <span role="status">{t('saved')}</span>
+        : null}
+      <Button variant="primary" disabled={disabled || status === 'saved' || !/^\d+$/.test(advanced.compactKeepRecentTurns)}
+        onClick={() => { void save() }}>{t(status === 'saving' ? 'saving' : 'save')}</Button>
+    </div>
+  </>
 }
 
 /** Render configuration only once the Host has accepted the entry's settings. */
 export function DefaultPinSettings({ view, form, t }: DefaultPinSettingsProps) {
   if (view === 'summary') return <>{t('description')}</>
+  if (form?.state.status === 'loading') return <p role="status">{t('loading')}</p>
   if (form === undefined || form.state.status !== 'ready') return <p role="status">{t('unavailable')}</p>
   return <RuleEditor form={form} t={t} />
 }

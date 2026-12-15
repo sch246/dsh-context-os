@@ -40,6 +40,7 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
   export const IconLayersOutlineRegular: ComponentType<IconProps>
   export const IconListPenOutlineRegular: ComponentType<IconProps>
   export const IconPinFillRegular: ComponentType<IconProps>
+  export const IconSettingsOutlineRegular: ComponentType<IconProps>
   export const IconPlayOutlineRegular: ComponentType<IconProps>
   export const IconRightUpOutlineRegular: ComponentType<IconProps>
   export const IconThinkOutlineRegular: ComponentType<IconProps>
@@ -62,6 +63,15 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
     readonly children: ReactElement
   }
   export const Tooltip: ComponentType<TooltipProps>
+  interface ToggleProps {
+    checked: boolean
+    onChange: (next: boolean) => void
+    label: string
+    disabled?: boolean
+  }
+  export const Switch: ComponentType<ToggleProps>
+  export const Checkbox: ComponentType<ToggleProps>
+  export const Input: ComponentType<import('react').InputHTMLAttributes<HTMLInputElement>>
   export type ButtonVariant = 'primary' | 'ghost' | 'outline' | 'toolbar'
   export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
     readonly variant?: ButtonVariant

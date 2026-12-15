@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { Worker } from 'node:worker_threads'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   canonicalMessageHashPayload,
+  compareBranchOrder,
+  indexBranchTips,
   effectiveChildren, planCompressionInGraph, retainForCompression,
   type ChildStepRef,
   ContextConflictError,
@@ -231,7 +234,6 @@ type IngestedAtomSpecWithBlocks = ReturnType<typeof ingestModelStep>[number] & {
 }
 
 type CanonicalAssistantMessage = Extract<CanonicalMessage, { role: 'assistant' }>
-type CanonicalToolMessage = Extract<CanonicalMessage, { role: 'tool' }>
 
 type CanonicalAssistantMessageWithBlocks = CanonicalAssistantMessage & {
   contentBlocks?: unknown[]
@@ -371,33 +373,6 @@ function isReplayStateCompatibleWithBlocks(
   // Opaque non-structured adapter replay token: require non-empty blocks and reject empty-thinking-only payloads.
   if (blocks.length === 0) return false
   return blocks.some((b) => !(b.type === 'reasoning' && (!b.text || b.text.length === 0)))
-}
-
-/**
- * Shared rich tool-result block resolver used by wire serialization (`toDshMessage`),
- * effective materialization re-hashing, and token budgeting. Looks up `toolMeta` by
- * `msg.originalCallId ?? msg.callId` so deduplicated `[G, G]` copies preserve rich blocks
- * while keeping their unique wire `callId`.
- */
-function resolveToolResultContentBlocks(
-  store: ContextWorkspaceStore,
-  msg: CanonicalToolMessage,
-): DshContentBlock[] | undefined {
-  const node = store.getNodeMeta(msg.nodeId)
-  if (!node) return undefined
-  const loadedBody = store.getNodeBody(msg.nodeId)
-  const validMeta = filterValidToolMeta(node, loadedBody?.toolExchange ?? loadedBody?.toolPair)
-  const lookupCallId = msg.originalCallId ?? msg.callId
-  const toolMetaBlocks = validMeta?.[lookupCallId]?.contentBlocks as readonly DshContentBlock[] | undefined
-  if (
-    Array.isArray(toolMetaBlocks)
-    && toolMetaBlocks.length > 0
-    && extractNonTextBlocks(toolMetaBlocks).length > 0
-    && extractText(toolMetaBlocks) === msg.content
-  ) {
-    return toolMetaBlocks.map((b) => structuredClone(b))
-  }
-  return undefined
 }
 
 function buildProtocolNeutralAssistantBlocks(msg: CanonicalAssistantMessage): DshContentBlock[] {
@@ -723,6 +698,31 @@ function sanitizeSessionDir(sessionId: string): string {
   return `${safePrefix}__${digest}`
 }
 
+// Native tool rendering reconstructs a single plain text block from the result itself.
+function chatToolMeta(meta: Record<string, ToolCallDisplayMeta>): Record<string, ToolCallDisplayMeta> {
+  const result: Record<string, ToolCallDisplayMeta> = {}
+  for (const [id, entry] of Object.entries(meta)) {
+    const { contentBlocks, ...rest } = entry
+    const block = contentBlocks?.[0] as DshContentBlock | undefined
+    result[id] = contentBlocks?.length === 1 && block?.type === 'text'
+      && Object.keys(block).length === 2 && typeof block.text === 'string' ? rest : entry
+  }
+  return result
+}
+
+function indexSiblings(graph: ContextWorkspaceGraph): Map<string | null, Placement[]> {
+  const groups = new Map<string | null, Placement[]>()
+  for (const placement of Object.values(graph.placements)) {
+    const siblings = groups.get(placement.parentId)
+    if (siblings) siblings.push(placement)
+    else groups.set(placement.parentId, [placement])
+  }
+  for (const siblings of groups.values()) {
+    if (siblings.length > 1) siblings.sort(compareBranchOrder)
+  }
+  return groups
+}
+
 function isAcpPresetName(preset?: string): boolean {
   const lower = (preset ?? '').toLowerCase()
   return (
@@ -756,6 +756,16 @@ export class DshContextManager {
   private readonly activeTurnsByRunId = new Map<string, ActiveTurnTracker>()
   private runtimeBridge: HostRuntimeBridge | undefined
   private compactKeepRecentTurns = 2
+  private deletePinSetting: boolean | { get(): boolean | undefined } = false
+
+  setDeleteSkipsPinned(value: boolean | { get(): boolean | undefined } = false): void {
+    this.deletePinSetting = value
+  }
+
+  get deleteSkipsPinned(): boolean {
+    return typeof this.deletePinSetting === 'boolean' ? this.deletePinSetting : this.deletePinSetting.get() === true
+  }
+
   private defaultPinRules: readonly DefaultPinRule[] | { get(): readonly DefaultPinRule[] | undefined } = normalizeDefaultPinRules(undefined)
   private hostInspector: HostSessionInspector | undefined
   private readonly logger: { warn(msg: string): void } | undefined
@@ -1215,6 +1225,49 @@ export class DshContextManager {
     if (list.length > MAX_RECENT_COMMITS) {
       list.splice(0, list.length - MAX_RECENT_COMMITS)
     }
+  }
+
+  private readonly openingHistory = new Map<string, Promise<void>>()
+
+  /** Share concurrent opens. A live turn that creates the workspace always wins. */
+  async openHistory(sessionId: string, runtime: HostRuntimeBridge): Promise<void> {
+    assertValidSessionId(sessionId)
+    const pending = this.openingHistory.get(sessionId)
+    if (pending) return pending
+    if (!runtime.readActiveHistory || this.hasWorkspace(sessionId) || runtime.getAgent?.(sessionId)?.status === 'running') return
+    const job = runtime.readActiveHistory(sessionId).then(async history => {
+      if (!history || this.hasWorkspace(sessionId) || runtime.getAgent?.(sessionId)?.status === 'running') return
+      const system = history.messages.findLast(message => message.role === 'system')
+      if (!system || !history.messages.some(message => message.role === 'user')) return
+      const dir = this.getWorkspaceDir(sessionId)
+      // Never expose a half-seeded SQLite workspace to prepareStep, even on import failure.
+      const staging = mkdtempSync(join(this.rootDir, '.import-'))
+      try {
+        const rules = 'get' in this.defaultPinRules ? this.defaultPinRules.get() : this.defaultPinRules
+        const url = new URL(import.meta.url.endsWith('.ts') ? './history-worker.ts' : './history-worker.js', import.meta.url)
+        await new Promise<void>((resolve, reject) => {
+          const worker = new Worker(url, {
+            workerData: { staging, sessionId, rules, history, prompt: extractText(system.content) },
+            execArgv: [],
+          })
+          worker.once('error', reject)
+          worker.once('exit', code => code === 0 ? resolve() : reject(new Error(`History import exited with ${code}`)))
+        })
+        if (this.hasWorkspace(sessionId) || runtime.getAgent?.(sessionId)?.status === 'running') return
+        renameSync(join(staging, sanitizeSessionDir(sessionId)), dir)
+      } finally {
+        rmSync(staging, { recursive: true, force: true })
+      }
+    }).finally(() => this.openingHistory.delete(sessionId))
+    this.openingHistory.set(sessionId, job)
+    return job
+  }
+
+  /** Build in a private root owned by the history worker. */
+  seedHistory(sessionId: string, prompt: string, history: { messages: readonly DshMessage[]; cwd?: string }): void {
+    const store = this.getStore(sessionId, history.cwd)
+    this.ensureSystemRoot(store, sessionId, prompt)
+    this.seedWorkspaceFromMessages(store, sessionId, history.messages)
   }
 
   private seedWorkspaceFromMessages(
@@ -1700,7 +1753,6 @@ export class DshContextManager {
     store: ContextWorkspaceStore,
     fallbackModel: { provider: string; model: string },
   ): DshMessage | null {
-    const node = store.getNodeMeta(msg.nodeId)
     if (msg.role === 'system') {
       return {
         id: `ctx_${msg.nodeId}_sys`,
@@ -1710,6 +1762,7 @@ export class DshContextManager {
       }
     }
     if (msg.role === 'developer' || msg.role === 'user') {
+      const node = store.getNodeMeta(msg.nodeId)
       const storedBlocks = (
         Array.isArray(msg.contentBlocks) && msg.contentBlocks.length > 0
           ? msg.contentBlocks
@@ -1758,16 +1811,14 @@ export class DshContextManager {
     if (msg.role === 'assistant') {
       return resolveAssistantWirePayload(msg, store, fallbackModel).dshMessage
     }
-    // tool: share the exact same rich-block resolver (lookup by originalCallId ?? callId)
-    // as effective materialization re-hashing & token budgeting, while preserving wire callId.
-    const toolMetaBlocks = resolveToolResultContentBlocks(store, msg)
-    const toolContent: DshContentBlock[] = toolMetaBlocks ?? [{ type: 'text', text: msg.content }]
+    // Reuse the blocks validated for hashing. Reopening each body here rescans the whole session.
+    const toolContent = msg.contentBlocks as DshContentBlock[] | undefined
     return {
       id: `ctx_${msg.nodeId}_tool_${msg.callId}`,
       role: 'tool',
       toolCallId: msg.callId,
       ...(msg.isError ? { isError: true } : {}),
-      content: toolContent,
+      content: toolContent ?? [{ type: 'text', text: msg.content }],
       source: { kind: 'tool', name: msg.name },
     }
   }
@@ -1928,18 +1979,8 @@ export class DshContextManager {
       totalEstimatedTokens += item.estimatedTokens
       for (const msg of item.messages) {
         messages.push(msg)
-        const toolContentBlocks =
-          msg.role === 'tool' ? resolveToolResultContentBlocks(store, msg) : undefined
-        messageEstimatedTokens.push(
-          estimateCanonicalMessageTokens(
-            msg,
-            toolContentBlocks !== undefined ? { toolContentBlocks } : undefined,
-          ),
-        )
-        const payload = canonicalMessageHashPayload(
-          msg,
-          toolContentBlocks !== undefined ? { toolContentBlocks } : undefined,
-        )
+        messageEstimatedTokens.push(estimateCanonicalMessageTokens(msg))
+        const payload = canonicalMessageHashPayload(msg)
         runningHash = hashContent(`${runningHash}|${JSON.stringify(payload)}`)
         prefixHashes.push(runningHash)
       }
@@ -2501,7 +2542,7 @@ export class DshContextManager {
     const isSingleFullSegment =
       safeSegments.length === 1 && safeSegments[0]!.length === middlePlacements.length
 
-    const groupOps: ContextOp[] = safeSegments.map((seg) => {
+    const groupOps: ContextOp[] = store.runInReadSnapshot(() => safeSegments.map((seg): ContextOp => {
       let toolCount = 0
       let contextCount = 0
       for (const p of seg) {
@@ -2531,7 +2572,7 @@ export class DshContextManager {
         branchTipPlacementId: finalPlacementId,
         inPlaceOnly: true,
       }
-    })
+    }))
 
     try {
       store.applyOps(groupOps, { recordUndo: false })
@@ -2705,8 +2746,17 @@ export class DshContextManager {
     options: { includeOmitted?: boolean; tail?: number; minTokens?: number } = {},
   ): { text: string; data: Record<string, unknown> } {
     const store = this.getStore(sessionId)
+    return store.runInReadSnapshot(() => this.readContextMap(store, sessionId, options))
+  }
+
+  private readContextMap(
+    store: ContextWorkspaceStore,
+    sessionId: string,
+    options: { includeOmitted?: boolean; tail?: number; minTokens?: number },
+  ) {
     const traceStore = this.getTraceStore(sessionId)
     const graph = store.getGraph()
+    const siblingsByParent = indexSiblings(graph)
     const compiledView = store.getCompiledActiveView(graph.activeCursor)
     const lastModel = this.getLastModelSelection(sessionId)
     const { mat, implicitRuntime } = this.buildEffectiveMaterialization(
@@ -2828,9 +2878,9 @@ export class DshContextManager {
         flags.push(`src:${node.messageSource['kind']}`)
       }
       if (occ.depth === 0 && occ.placementId !== undefined) {
-        const siblings = store.listSiblings(occ.placementId)
-        if (siblings.siblings.length > 1) {
-          flags.push(`branch:${siblings.activeIndex + 1}/${siblings.siblings.length}`)
+        const siblings = siblingsByParent.get(graph.placements[occ.placementId]!.parentId)!
+        if (siblings.length > 1) {
+          flags.push(`branch:${siblings.findIndex(p => p.id === occ.placementId) + 1}/${siblings.length}`)
         }
       }
       if (occ.depth > 0) {
@@ -3204,8 +3254,6 @@ export class DshContextManager {
         }
 
     const rawPlacementIds = input.ownerPlacementId ? [input.ownerPlacementId] : input.placementIds ?? []
-    const effectiveInstruction = input.instruction?.trim() || undefined
-
     if (rawPlacementIds.length === 0) {
       throw new Error('Missing placementIds')
     }
@@ -3218,6 +3266,16 @@ export class DshContextManager {
     }
 
     const store = this.getStore(sessionId)
+    return store.runInReadSnapshot(() => this.readSummarizeMessages(store, sessionId, input, rawPlacementIds))
+  }
+
+  private readSummarizeMessages(
+    store: ContextWorkspaceStore,
+    sessionId: string,
+    input: SummarizeTargetInput,
+    rawPlacementIds: readonly string[],
+  ) {
+    const effectiveInstruction = input.instruction?.trim() || undefined
     const graph = store.getGraph()
     const compiledView = store.getCompiledActiveView(graph.activeCursor)
 
@@ -3797,10 +3855,10 @@ export class DshContextManager {
       throw new Error('Missing placementIds')
     }
     const store = this.getStore(sessionId)
-    return store.planRemoveRange(placementIds, options)
+    return store.planRemoveRange(placementIds, { respectPinned: options?.respectPinned ?? this.deleteSkipsPinned })
   }
 
-  getWorkspaceViewState(sessionId: string, hint?: WorkspaceSessionHint): {
+  getWorkspaceViewState(sessionId: string, hint?: WorkspaceSessionHint, projection: 'full' | 'chat' = 'full'): {
     sessionId: string
     exists: boolean
     revision: number
@@ -3808,6 +3866,7 @@ export class DshContextManager {
     capabilities: SessionCapabilities
     workspaceDir: string
     graph?: ContextWorkspaceGraph
+    activeCursor?: ContextCursor
     budget?: {
       totalTokens: number
       byCategory: {
@@ -3820,6 +3879,8 @@ export class DshContextManager {
       }
       kvCache: KvPrefixDiff
     }
+    deleteSkipsPinned?: boolean
+    continuations?: WorkspaceNodeView['siblings']
     chain: Array<WorkspaceNodeView>
     slices: Array<{
       id: string
@@ -3884,68 +3945,21 @@ export class DshContextManager {
     const compiledView = store.getCompiledActiveView(graph.activeCursor)
 
     // Pre-build O(P) sibling & branch-tip index once for the entire view snapshot
-    const allSiblingsByParent = new Map<string, Placement[]>()
-    const nonOmittedChildrenByParent = new Map<string, Placement[]>()
-    for (const p of Object.values(graph.placements)) {
-      const parentKey = p.parentId ?? '__root__'
-      const sibList = allSiblingsByParent.get(parentKey)
-      if (sibList) sibList.push(p)
-      else allSiblingsByParent.set(parentKey, [p])
-      if (p.parentId !== null && !p.omitted) {
-        const chList = nonOmittedChildrenByParent.get(p.parentId)
-        if (chList) chList.push(p)
-        else nonOmittedChildrenByParent.set(p.parentId, [p])
-      }
-    }
-    for (const list of allSiblingsByParent.values()) {
-      if (list.length > 1) {
-        list.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-      }
-    }
-    const tipMemo = new Map<string, { tipId: string; maxCreatedAt: number }>()
-    const resolveBranchTipFast = (pid: string, visiting = new Set<string>()): { tipId: string; maxCreatedAt: number } => {
-      const cached = tipMemo.get(pid)
-      if (cached) return cached
-      const self = graph.placements[pid]
-      if (!self) return { tipId: pid, maxCreatedAt: 0 }
-      const children = (nonOmittedChildrenByParent.get(pid) ?? []).filter((c) => !visiting.has(c.id))
-      if (children.length === 0) {
-        const leaf = { tipId: pid, maxCreatedAt: self.createdAt }
-        tipMemo.set(pid, leaf)
-        return leaf
-      }
-      visiting.add(pid)
-      let best: { tipId: string; maxCreatedAt: number } | undefined
-      for (const ch of children) {
-        const cand = resolveBranchTipFast(ch.id, visiting)
-        if (
-          !best
-          || cand.maxCreatedAt > best.maxCreatedAt
-          || (cand.maxCreatedAt === best.maxCreatedAt && cand.tipId.localeCompare(best.tipId) > 0)
-        ) {
-          best = cand
-        }
-      }
-      visiting.delete(pid)
-      const res = best ?? { tipId: pid, maxCreatedAt: self.createdAt }
-      tipMemo.set(pid, res)
-      return res
-    }
-    const resolveSiblingsFast = (placementId: string): WorkspaceNodeView['siblings'] => {
-      const target = graph.placements[placementId]
-      if (!target) return undefined
-      const sibs = allSiblingsByParent.get(target.parentId ?? '__root__') ?? []
-      const activeIndex = sibs.findIndex((p) => p.id === placementId)
+    const allSiblingsByParent = indexSiblings(graph)
+    const branchTips = indexBranchTips(graph)
+    const branchOptions = (parentId: string | null, activeId?: string): WorkspaceNodeView['siblings'] => {
+      const sibs = allSiblingsByParent.get(parentId)
+      if (!sibs?.length) return undefined
       return {
-        parentId: target.parentId,
-        activeIndex,
+        parentId,
+        activeIndex: activeId === undefined ? -1 : sibs.findIndex(p => p.id === activeId),
         total: sibs.length,
         items: sibs.map((s) => ({
           id: s.id,
           nodeId: s.nodeId,
           ...(s.label !== undefined ? { label: s.label } : {}),
           title: graph.nodes[s.nodeId]?.title ?? s.nodeId,
-          tipPlacementId: resolveBranchTipFast(s.id).tipId,
+          tipPlacementId: branchTips.get(s.id)?.id ?? s.id,
         })),
       }
     }
@@ -4141,7 +4155,7 @@ export class DshContextManager {
 
       let siblings: WorkspaceNodeView['siblings']
       if (opts.placementId) {
-        siblings = resolveSiblingsFast(opts.placementId)
+        siblings = branchOptions(graph.placements[opts.placementId]!.parentId, opts.placementId)
       }
 
       const effectiveText =
@@ -4181,9 +4195,9 @@ export class DshContextManager {
               : node.kind === 'tool-pair'
                 ? filterValidToolMeta(node, loaded?.toolPair)
                 : node.toolMeta
-          return validToolMeta !== undefined ? { toolMeta: validToolMeta } : {}
+          return validToolMeta !== undefined ? { toolMeta: projection === 'chat' ? chatToolMeta(validToolMeta) : validToolMeta } : {}
         })(),
-        ...(effectiveText !== undefined ? { effectiveText } : {}),
+        ...(effectiveText !== undefined && (projection === 'full' || effectiveText !== loaded?.text) ? { effectiveText } : {}),
         updatedAt: node.updatedAt,
         estimatedTokens,
         ...(activeInfo?.signatureStripped ? { signatureStripped: true } : {}),
@@ -4195,11 +4209,6 @@ export class DshContextManager {
     }
 
     const chain: WorkspaceNodeView[] = []
-    const activeChainIds =
-      graph.activeCursor.kind === 'placement'
-        ? new Set(resolvePlacementChain(graph, graph.activeCursor.placementId).map((p) => p.id))
-        : undefined
-
     for (const entry of compiledView.entries) {
       if (entry.kind === 'placement') {
         const p = graph.placements[entry.placementId]
@@ -4250,14 +4259,14 @@ export class DshContextManager {
       chain.splice(insertChainIdx, 0, runtimeView)
     }
 
-    const slices = Object.values(graph.slices).map((s) => ({
+    const slices = projection === 'chat' ? [] : Object.values(graph.slices).map((s) => ({
       id: s.id,
       title: s.title,
       nodeIds: s.nodeIds,
       active: graph.activeCursor.kind === 'slice' && graph.activeCursor.sliceId === s.id,
     }))
 
-    const allNodes = Object.values(graph.nodes)
+    const allNodes = projection === 'chat' ? [] : Object.values(graph.nodes)
       .sort((a, b) => a.createdAt - b.createdAt)
       .map((n) => ({
         id: n.id,
@@ -4266,16 +4275,21 @@ export class DshContextManager {
         pinned: Boolean(n.pinned),
       }))
 
+    // Deleting a whole suffix can leave the cursor at a fork with no active child.
+    const continuations = graph.activeCursor.kind === 'slice' ? undefined
+      : branchOptions(graph.activeCursor.kind === 'placement' ? graph.activeCursor.placementId : null)
     const rawProjection = this.buildRawProjection(sessionId, store, graph, compiledView)
 
     return {
       sessionId,
       exists: true,
+      deleteSkipsPinned: this.deleteSkipsPinned,
+      ...(continuations ? { continuations } : {}),
       revision: graph.revision ?? 0,
       recentCommits,
       capabilities,
       workspaceDir: store.dir,
-      graph,
+      ...(projection === 'chat' ? { activeCursor: graph.activeCursor } : { graph }),
       budget: {
         totalTokens: mat.totalEstimatedTokens,
         byCategory,
@@ -4350,7 +4364,9 @@ export class DshContextManager {
           ephemeralStore = ContextWorkspaceStore.open(this.getWorkspaceDir(sid))
           return ephemeralStore
         })()
+        store.runInReadSnapshot(() => {
         const graph = store.getGraph()
+        const branchTips = indexBranchTips(graph)
         const { mat } = this.buildEffectiveMaterialization(store)
         const activeChain =
           graph.activeCursor.kind === 'placement' && graph.activeCursor.placementId
@@ -4441,7 +4457,7 @@ export class DshContextManager {
             estimatedTokens: est,
             isOnActivePath: activePlacementIds.has(p.id),
             isCursor: activeCursorPlacementId === p.id,
-            tipPlacementId: store.findBranchTip(p.id),
+            tipPlacementId: branchTips.get(p.id)?.id ?? p.id,
             createdAt: p.createdAt,
             ...(toolNames ? { toolNames } : {}),
             ...(node.kind === 'container' ? { childNodeCount: node.children?.length ?? 0 } : {}),
@@ -4460,6 +4476,7 @@ export class DshContextManager {
           branchCount: Math.max(1, leafCount),
           nodeCount: placements.length,
           toolPlacements,
+        })
         })
       } catch {
         // Skip corrupt/unreadable workspace without breaking global tree
@@ -4562,6 +4579,7 @@ export class DshContextManager {
 
     return {
       ok: true,
+      deleteSkipsPinned: this.deleteSkipsPinned,
       activeSessionId: input.activeSessionId ?? null,
       sessions,
     }
@@ -4667,6 +4685,7 @@ export interface GlobalTreeSessionNode {
 }
 
 export interface WorkspaceGlobalTreePayload {
+  deleteSkipsPinned: boolean
   ok: true
   activeSessionId: string | null
   sessions: GlobalTreeSessionNode[]

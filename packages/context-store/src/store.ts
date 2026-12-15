@@ -8,6 +8,8 @@ import { join, resolve } from 'node:path'
 import YAML from 'yaml'
 import {
   compileActiveView,
+  compareBranchOrder,
+  indexBranchTips,
   effectiveChildren,
   CrossBranchDeleteConfirmError,
   planRemoveRangeInGraph,
@@ -27,6 +29,7 @@ import {
 import { applyNestedEditPath, planNestedEdit } from './nested-edit.ts'
 import { allocateSlotId, ensureGraphSlotIds, isValidSlotId } from './slot-ids.ts'
 import { computeCompiledAssistantReplayHash } from './step-translator.ts'
+import { parseRawBodyFile } from './sqlite/sqlite-backend.ts'
 import {
   importYamlWorkspaceToSqlite,
   SQLITE_DB_FILENAME,
@@ -317,7 +320,7 @@ function collectActiveNodeIds(graph: ContextWorkspaceGraph): Set<string> {
   const active = new Set<string>()
   const queue = compileActiveView(graph, graph.activeCursor).entries.map((entry) => entry.nodeId)
   while (queue.length > 0) {
-    const nid = queue.shift()!
+    const nid = queue.pop()!
     if (active.has(nid)) continue
     active.add(nid)
     const node = graph.nodes[nid]
@@ -1081,9 +1084,9 @@ function editPlacementDraft(
   edit: (placement: Placement) => void,
 ): string {
   if (mode === 'save') {
-    const { placementId } = ensureIsolatedPlacementOnActiveChain(graph, target.id, now)
-    edit(graph.placements[placementId]!)
-    return placementId
+    // All descendants share this placement. Only independent references to its node need CoW.
+    edit(target)
+    return target.id
   }
 
   const activeChain = getActiveChain(graph)
@@ -1127,12 +1130,13 @@ function editNestedPlacementDraft(
   edit: (nodeId: string) => string,
   isolateTarget: boolean,
   validateTarget?: (nodeId: string) => void,
+  insertion?: { targetIndex: number; nodeId: string },
 ): { placementId: string; nodeId: string; decompressNodeIds: string[] } {
   const owner = graph.placements[ownerPlacementId]
   if (!owner || owner.omitted || !getActiveChain(graph).some((p) => p.id === owner.id)) {
     throw new ContextConflictError(`Owner placement "${ownerPlacementId}" is not on the active chain`)
   }
-  const plan = planNestedEdit(graph, owner.nodeId, path, mode, (message) => new ContextConflictError(message))
+  const plan = planNestedEdit(graph, owner.nodeId, path, mode, (message) => new ContextConflictError(message), insertion)
   const targetNodeId = plan.nodeIds[plan.nodeIds.length - 1]!
   validateTarget?.(targetNodeId)
   let nodeId = targetNodeId
@@ -1335,10 +1339,10 @@ function frozenNodeIds(graph: ContextWorkspaceGraph): Set<string> {
   }
   for (const node of Object.values(graph.nodes)) {
     if (!node.compression) continue
-    for (const slot of node.compression.frozenSlotIds) {
-      const id = node.children?.[node.childSlotIds?.indexOf(slot) ?? -1]
-      if (id !== undefined) visit(id)
-    }
+    const slots = new Set(node.compression.frozenSlotIds)
+    node.children?.forEach((id, index) => {
+      if (slots.has(node.childSlotIds![index]!)) visit(id)
+    })
   }
   return frozen
 }
@@ -1937,6 +1941,10 @@ export class ContextWorkspaceStore {
   private redoStack: WorkspaceSnapshot[] = []
   private cursorEpoch = 0
   private readSnapshotDepth = 0
+  private snapshotFrozenIds: Set<string> | undefined
+  // Keep read-only bodies out of edit drafts and undo history.
+  private verifiedBodies = new Map<string, { stamp: string; body: LoadedNodeContent }>()
+  private projectionCache: { graph: ContextWorkspaceGraph; result: MaterializedContext } | undefined
 
   private constructor(
     dir: string,
@@ -2077,13 +2085,17 @@ export class ContextWorkspaceStore {
     return this.backend.gcUnreferencedFiles({ preserveRelPaths })
   }
 
-  private detectExternalBodyChanges(): {
+  private detectExternalBodyChanges(forSnapshot = false): {
     activeChangedIds: string[]
     nonActiveChangedIds: string[]
     sqliteIndexChanged: boolean
   } {
     const activeNodeIds = collectActiveNodeIds(this.graph)
+    for (const id of this.verifiedBodies.keys()) {
+      if (!activeNodeIds.has(id)) this.verifiedBodies.delete(id)
+    }
     const frozen = frozenNodeIds(this.graph)
+    if (forSnapshot) this.snapshotFrozenIds = frozen
     const dbRecords = this.backend.getAllBodyFileRecords()
     const activeChangedIds: string[] = []
     const nonActiveChangedIds: string[] = []
@@ -2102,21 +2114,27 @@ export class ContextWorkspaceStore {
 
       if (isActive) {
         const full = join(this.dir, node.bodyFile)
-        if (!existsSync(full)) {
+        const stat = statSync(full, { throwIfNoEntry: false })
+        if (!stat) {
           activeChangedIds.push(id)
           continue
         }
         const expectedStamp = this.diskStamps.get(node.bodyFile)
-        const actualStamp = ContextWorkspaceStore.fileStamp(full)
+        const actualStamp = `${stat.mtimeMs}:${stat.size}`
         if (actualStamp !== expectedStamp) {
           activeChangedIds.push(id)
           continue
         }
-        // Even with identical mtime & size, check actual content hash for active files against SQLite/known hash.
+        // A rename changes the inode. Restoring the mtime after an equal-length edit changes ctime.
         if (dbRec || knownHash !== undefined) {
-          const actualHash = hashContent(readFileSync(full, 'utf8'))
+          const stamp = `${node.kind}:${stat.ino}:${stat.ctimeMs}:${actualStamp}:${knownHash}`
+          if (this.verifiedBodies.get(id)?.stamp === stamp) continue
+          const raw = readFileSync(full, 'utf8')
+          const actualHash = hashContent(raw)
           if ((dbRec && dbRec.contentHash !== actualHash) || (knownHash !== undefined && knownHash !== actualHash)) {
             activeChangedIds.push(id)
+          } else if (forSnapshot) {
+            this.verifiedBodies.set(id, { stamp, body: parseRawBodyFile(id, node.kind, node.bodyFile, raw) })
           }
         }
       } else if (this.bodies.has(id)) {
@@ -2154,6 +2172,8 @@ export class ContextWorkspaceStore {
       this.cursorEpoch += 1
     }
     this.graph = loaded.graph
+    this.verifiedBodies.clear()
+    this.snapshotFrozenIds = undefined
     this.bodies = loaded.bodies
     this.diskStamps = loaded.stamps
     this.bodyContentHashes = loaded.contentHashes
@@ -2171,13 +2191,14 @@ export class ContextWorkspaceStore {
    */
   runInReadSnapshot<T>(fn: () => T): T {
     if (this.readSnapshotDepth === 0) {
-      this.reload()
+      this.syncFromDisk(true)
     }
     this.readSnapshotDepth += 1
     try {
       return fn()
     } finally {
       this.readSnapshotDepth -= 1
+      if (this.readSnapshotDepth === 0) this.snapshotFrozenIds = undefined
     }
   }
 
@@ -2188,11 +2209,15 @@ export class ContextWorkspaceStore {
    * - Absorbing any external revision or body change invalidates `undoStack` and `redoStack`.
    */
   reload(): boolean {
+    return this.syncFromDisk(false)
+  }
+
+  private syncFromDisk(forSnapshot: boolean): boolean {
     if (this.readSnapshotDepth > 0) {
       return false
     }
     const revChanged = this.backend.getRevision() !== (this.graph.revision ?? 0)
-    const { activeChangedIds, nonActiveChangedIds, sqliteIndexChanged } = this.detectExternalBodyChanges()
+    const { activeChangedIds, nonActiveChangedIds, sqliteIndexChanged } = this.detectExternalBodyChanges(forSnapshot)
     if (!revChanged && !sqliteIndexChanged && activeChangedIds.length === 0 && nonActiveChangedIds.length === 0) {
       return false
     }
@@ -2244,10 +2269,12 @@ export class ContextWorkspaceStore {
   }
 
   getNodeMeta(nodeId: string): ContextNodeMeta | undefined {
+    if (this.readSnapshotDepth > 0) return structuredClone(this.graph.nodes[nodeId])
     return this.backend.getNodeMeta(nodeId)
   }
 
   getCompiledActiveView(cursor?: ContextCursor): CompiledActiveView {
+    if (this.readSnapshotDepth > 0) return compileActiveView(this.graph, structuredClone(cursor ?? this.graph.activeCursor))
     return this.backend.getCompiledActiveView(cursor)
   }
 
@@ -2276,18 +2303,16 @@ export class ContextWorkspaceStore {
       const cached = this.bodies.get(nodeId)
       return cached ? structuredClone(cached) : undefined
     }
-    if (frozenNodeIds(this.graph).has(nodeId)) {
+    const frozen = this.readSnapshotDepth > 0
+      ? this.snapshotFrozenIds ??= frozenNodeIds(this.graph)
+      : frozenNodeIds(this.graph)
+    if (frozen.has(nodeId)) {
       return this.backend.readNodeBody(nodeId, { syncExternal: false })
     }
     if (this.readSnapshotDepth > 0) {
-      const cached = this.bodies.get(nodeId)
+      const cached = this.verifiedBodies.get(nodeId)?.body ?? this.bodies.get(nodeId)
       if (cached !== undefined) return structuredClone(cached)
-      const body = this.backend.readNodeBody(nodeId, { syncExternal: false })
-      if (body !== undefined) {
-        this.bodies.set(nodeId, structuredClone(body))
-        return structuredClone(body)
-      }
-      return undefined
+      return this.backend.readNodeBody(nodeId, { syncExternal: false })
     }
     const prevHash = this.bodyContentHashes.get(nodeId)
     const body = this.backend.readNodeBody(nodeId, { syncExternal: true })
@@ -2386,6 +2411,18 @@ export class ContextWorkspaceStore {
     onBodyFileRead?: (nodeId: string, relPath: string) => void
     onActiveViewCacheRead?: (info: { hit: boolean; cacheKey: string; rowCount: number }) => void
   } = {}): MaterializedContext {
+    if (this.readSnapshotDepth > 0 && Object.keys(options).length === 0) {
+      if (this.projectionCache?.graph === this.graph) return structuredClone(this.projectionCache.result)
+      const result = materializeGraph(this.graph, {
+        cursor: structuredClone(this.graph.activeCursor),
+        workspaceRoot: this.dir,
+        readNodeBody: id => this.verifiedBodies.get(id)?.body ?? this.getNodeBody(id),
+      })
+      // A live file can change without a graph edit. Never cache that projection.
+      this.projectionCache = result.items.some(item => this.graph.nodes[item.nodeId]?.fileRef?.mode === 'live')
+        ? undefined : { graph: this.graph, result }
+      return structuredClone(result)
+    }
     // Delegate directly to SqliteContextBackend.materialize() so hot-path materialization
     // reads ONLY active visible leaf files (zero hidden/side-branch reads) while still
     // validating and absorbing any direct Agent edits to active body files.
@@ -2732,6 +2769,17 @@ export class ContextWorkspaceStore {
         break
       }
 
+      case 'group.insertChild': {
+        assertWritableNode(nextGraph, op.nodeId)
+        const edited = editNestedPlacementDraft(
+          nextGraph, nextBodies, op.ownerPlacementId, op.containerPath, op.mode, undefined, now,
+          id => id, false, undefined, op,
+        )
+        createdId = edited.placementId
+        if (edited.decompressNodeIds.length) meta = { decompressNodeIds: edited.decompressNodeIds }
+        break
+      }
+
       case 'placement.insertAfter': {
         assertWritableNode(nextGraph, op.nodeId)
         if (!nextGraph.nodes[op.nodeId]) throw new Error(`Node "${op.nodeId}" not found`)
@@ -2741,7 +2789,7 @@ export class ContextWorkspaceStore {
         const activeChain = getActiveChain(nextGraph)
         const afterIdx = op.afterPlacementId === null ? -1 : activeChain.findIndex((p) => p.id === op.afterPlacementId)
         const tailAfter = afterIdx >= 0 || op.afterPlacementId === null ? activeChain.slice(afterIdx + 1) : []
-        const keepTail = op.keepTail ?? true
+        const mode = op.mode ?? (op.keepTail === false ? 'branch' : 'save')
 
         const newId = makeId('p')
         nextGraph.placements[newId] = {
@@ -2753,12 +2801,15 @@ export class ContextWorkspaceStore {
           createdAt: now,
         }
 
-        if (!keepTail || tailAfter.length === 0) {
+        if (mode === 'branch' || mode === 'replaceSubtree' || tailAfter.length === 0) {
+          if (mode === 'replaceSubtree' && !rangeHasExternalBranches(nextGraph, tailAfter.map(p => p.id), undefined)) {
+            for (const tail of tailAfter) delete nextGraph.placements[tail.id]
+          }
           nextGraph.activeCursor = { kind: 'placement', placementId: newId }
         } else {
           const nextOnChain = tailAfter[0]!
           const siblingsAtInsert = directChildrenOf(nextGraph, op.afterPlacementId).filter((p) => p.id !== newId)
-          if (siblingsAtInsert.length > 1) {
+          if (mode === 'cloneBranch' || siblingsAtInsert.length > 1) {
             // Multiple branches hang off afterPlacementId -> linearize active tail onto newId without touching siblings
             const newTip = clonePlacementChain(nextGraph, tailAfter, newId, now) ?? newId
             nextGraph.activeCursor = { kind: 'placement', placementId: newTip }
@@ -2771,7 +2822,6 @@ export class ContextWorkspaceStore {
       }
 
       case 'placement.removeRange': {
-        const activeChain = getActiveChain(nextGraph)
         const plan = planRemoveRangeInGraph(nextGraph, op.placementIds, {
           ...(op.respectPinned !== undefined ? { respectPinned: op.respectPinned } : {}),
         })
@@ -2799,49 +2849,33 @@ export class ContextWorkspaceStore {
         const keptInRange = placements.filter((p) => !removeSet.has(p.id))
 
         if (!plan.crossesBranchPoint || strategy === 'forceDelete') {
-          // Re-parent each surviving child to its nearest surviving ancestor.
-          const origParentById = new Map<string, string | null>()
-          for (const p of Object.values(nextGraph.placements)) {
-            origParentById.set(p.id, p.parentId)
+          // A contiguous range can contain pinned islands. Resolve each removed
+          // placement's surviving parent once, in chain order, before detaching it.
+          const parents = new Map<string, string | null>()
+          let parent = first.parentId
+          for (const p of placements) {
+            if (removeSet.has(p.id)) parents.set(p.id, parent)
+            else parent = p.id
           }
-          const nearestSurvivingAncestor = (pid: string | null): string | null => {
-            let cur = pid
-            const seen = new Set<string>()
-            while (cur !== null && removeSet.has(cur)) {
-              if (seen.has(cur)) return null
-              seen.add(cur)
-              cur = origParentById.get(cur) ?? null
-            }
-            return cur !== null && nextGraph.placements[cur] !== undefined && !removeSet.has(cur) ? cur : null
-          }
-
+          const cursor = nextGraph.activeCursor
+          const losingCursor = cursor.kind === 'placement' && removeSet.has(cursor.placementId)
+          const wholeBranch = losingCursor && cursor.placementId === last.id && !keptInRange.length && !plan.crossesBranchPoint
+          let left: Placement | undefined
+          let right: Placement | undefined
           for (const p of Object.values(nextGraph.placements)) {
             if (removeSet.has(p.id)) continue
-            if (p.parentId !== null && removeSet.has(p.parentId)) {
-              p.parentId = nearestSurvivingAncestor(p.parentId)
+            if (wholeBranch && p.parentId === first.parentId && !p.omitted) {
+              if (compareBranchOrder(p, first) > 0) {
+                if (!right || compareBranchOrder(p, right) < 0) right = p
+              } else if (!left || compareBranchOrder(p, left) > 0) left = p
             }
+            if (p.parentId !== null && parents.has(p.parentId)) p.parentId = parents.get(p.parentId)!
           }
-
-          for (const pid of removeSet) {
-            delete nextGraph.placements[pid]
-          }
-
-          if (nextGraph.activeCursor.kind === 'placement' && removeSet.has(nextGraph.activeCursor.placementId)) {
-            const origCurId = nextGraph.activeCursor.placementId
-            const lastIdxInActive = activeChain.findIndex((p) => p.id === last.id)
-            const survivingTail =
-              lastIdxInActive >= 0
-                ? activeChain.slice(lastIdxInActive + 1).filter((p) => !removeSet.has(p.id))
-                : []
-            const fallbackTip =
-              survivingTail.length > 0
-                ? survivingTail[survivingTail.length - 1]!.id
-                : nearestSurvivingAncestor(origCurId)
-            if (fallbackTip !== null) {
-              nextGraph.activeCursor = { kind: 'placement', placementId: fallbackTip }
-            } else {
-              nextGraph.activeCursor = { kind: 'empty' }
-            }
+          for (const pid of removeSet) delete nextGraph.placements[pid]
+          if (losingCursor) {
+            const adjacent = right ?? left
+            const tip = adjacent ? indexBranchTips(nextGraph).get(adjacent.id)!.id : parents.get(cursor.placementId)
+            nextGraph.activeCursor = tip ? { kind: 'placement', placementId: tip } : { kind: 'empty' }
           }
 
         } else {
@@ -3962,15 +3996,8 @@ export class ContextWorkspaceStore {
         const tailAfter = targetIdx >= 0 ? activeChain.slice(targetIdx + 1) : []
 
         if (op.mode === 'save') {
-          const { placementId: effectiveTargetId } = ensureIsolatedPlacementOnActiveChain(
-            nextGraph,
-            target.id,
-            now,
-          )
-          const effectiveTarget = nextGraph.placements[effectiveTargetId]!
-          const updatedNodeId = materializeDraftTreeNode(nextGraph, nextBodies, draft, false, now)
-          effectiveTarget.nodeId = updatedNodeId
-          createdId = effectiveTarget.id
+          target.nodeId = materializeDraftTreeNode(nextGraph, nextBodies, draft, false, now)
+          createdId = target.id
           break
         }
 

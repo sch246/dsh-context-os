@@ -73,9 +73,13 @@ function readPersistedSessionState(sessionId: string): WorkspaceViewState | null
 function writePersistedSessionState(state: WorkspaceViewState): void {
   if (typeof window === 'undefined' || !state.sessionId) return
   try {
-    const serialized = JSON.stringify(state)
-    if (serialized.length > MAX_STORED_BYTES) return
     const key = `${SESSION_STORAGE_PREFIX}${state.sessionId}`
+    // Long conversations already have an in-memory entry. Avoid a second full JSON pass on the UI thread.
+    const serialized = state.chain.length > 80 ? null : JSON.stringify(state)
+    if (!serialized || serialized.length > MAX_STORED_BYTES) {
+      window.sessionStorage.removeItem(key)
+      return
+    }
     let index: string[] = []
     try {
       const rawIdx = window.sessionStorage.getItem(SESSION_STORAGE_INDEX_KEY)
@@ -185,7 +189,7 @@ export function useContextState({
   const [settling, setSettling] = useState<{
     turn: number; sessionId: string; cursorId: string | null; revision: number
   } | null>(null)
-  const initialCached = readCachedSessionState(sessionId)
+  const initialCached = useMemo(() => readCachedSessionState(sessionId), [sessionId])
   const [available, setAvailable] = useState(true)
   const [loading, setLoading] = useState(() => sessionId.length > 0 && initialCached === null)
   const [error, setError] = useState<string | null>(null)
@@ -206,6 +210,7 @@ export function useContextState({
   const requestGenRef = useRef(0)
   const appliedGenRef = useRef(0)
   const inFlightControllerRef = useRef<AbortController | null>(null)
+  const refreshQueuedRef = useRef(false)
   const jumpRetryCountRef = useRef(0)
   const lastJumpKeyRef = useRef<string | null>(null)
 
@@ -307,6 +312,12 @@ export function useContextState({
       setAvailable(true)
     }
 
+    // Stream notifications must not repeatedly cancel a slow initial history request.
+    if (!force && inFlightControllerRef.current) {
+      refreshQueuedRef.current = true
+      return stateRef.current
+    }
+    refreshQueuedRef.current = false
     inFlightControllerRef.current?.abort()
     const controller = new AbortController()
     inFlightControllerRef.current = controller
@@ -340,6 +351,7 @@ export function useContextState({
     } finally {
       if (inFlightControllerRef.current === controller) {
         inFlightControllerRef.current = null
+        if (refreshQueuedRef.current) void refresh(false)
       }
     }
   }, [commitState])
@@ -348,6 +360,7 @@ export function useContextState({
   useEffect(() => {
     sessionIdRef.current = sessionId
     sessionGenRef.current += 1
+    refreshQueuedRef.current = false
     inFlightControllerRef.current?.abort()
     inFlightControllerRef.current = null
     requestGenRef.current += 1
@@ -398,7 +411,7 @@ export function useContextState({
     if (prevHintKeyRef.current === hintKey) return
     prevHintKeyRef.current = hintKey
     if (!sessionId || !liveSyncActive) return
-    void refresh(false)
+    void refresh(true)
   }, [hintKey, sessionId, liveSyncActive, refresh])
 
   // Re-fetch when user switches from raw back to context mode without fresh state.

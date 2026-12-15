@@ -29,6 +29,7 @@ export interface TempSelectionStickyRailProps {
   readonly startIndex: number
   readonly endIndex: number
   readonly count: number
+  readonly deleteSkipsPinned?: boolean
   readonly pinnedCount: number
   readonly allSelectedDirectlyPinned?: boolean
   readonly busy: boolean
@@ -56,6 +57,7 @@ export const TempSelectionStickyRail = memo(function TempSelectionStickyRail({
   startIndex,
   endIndex,
   count,
+  deleteSkipsPinned,
   pinnedCount,
   allSelectedDirectlyPinned = false,
   busy,
@@ -361,7 +363,7 @@ export const TempSelectionStickyRail = memo(function TempSelectionStickyRail({
             }}
           >
             <span>✕ 删除</span>
-            {pinnedCount > 0 && (
+            {deleteSkipsPinned && pinnedCount > 0 && (
               <span className={css.handleMenuMeta}>跳过 {pinnedCount} 📌</span>
             )}
           </button>

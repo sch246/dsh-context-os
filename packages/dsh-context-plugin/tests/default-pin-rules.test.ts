@@ -5,6 +5,46 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { apply, Config, DshContextManager } from '../src/index.ts'
 
+test('deleting a whole suffix opens the adjacent branch tip and persists it across reload', t => {
+  assert.equal(Config({}).deleteSkipsPinned.get(), false)
+  assert.equal(Config({ deleteSkipsPinned: true }).deleteSkipsPinned.get(), true)
+  const rootDir = mkdtempSync(join(tmpdir(), 'context-tail-'))
+  const manager = new DshContextManager(rootDir)
+  t.after(() => { manager.close(); rmSync(rootDir, { recursive: true, force: true }) })
+  const sid = 'tail'
+  const store = manager.getStore(sid)
+  const append = (title: string, parentId?: string) => {
+    const nodeId = store.applyOp({ type: 'node.create', kind: 'assistant', title, text: title, pinned: true }).createdId!
+    return store.applyOp({ type: 'placement.append', nodeId, ...(parentId ? { parentId } : {}) }).createdId!
+  }
+  const fork = append('common')
+  const a = append('A')
+  const aTip = append('A2')
+  const b = append('B', fork)
+  const c = append('C', fork)
+  let skip = true
+  manager.setDeleteSkipsPinned({ get: () => skip })
+  assert.deepEqual(manager.planRemoveRange(sid, [c]).skippedPinnedPlacementIds, [c])
+  skip = false
+  assert.deepEqual(manager.planRemoveRange(sid, [c]).removablePlacementIds, [c])
+  const order = store.listSiblings(b).siblings.map(p => p.id)
+  const middle = order[1]!
+  const remaining = [order[2]!, order[0]!]
+  const tipOf = (id: string) => id === a ? aTip : id
+  store.applyOp({ type: 'cursor.set', cursor: { kind: 'placement', placementId: tipOf(middle) } })
+  for (const [id, next] of [[middle, remaining[0]!], [remaining[0]!, remaining[1]!]] as const) {
+    store.applyOp({ type: 'placement.removeRange', placementIds: id === a ? [a, aTip] : [id], respectPinned: false })
+    store.reload()
+    const view = manager.getWorkspaceViewState(sid, undefined, 'chat')
+    assert.equal(view.deleteSkipsPinned, false)
+    assert.deepEqual(view.activeCursor, { kind: 'placement', placementId: tipOf(next) })
+    assert.equal(view.continuations, undefined)
+    assert.equal(store.getGraph().placements[id], undefined)
+    assert.equal(view.chain.at(-1)?.placementId, tipOf(next))
+  }
+  assert.equal(store.getGraph().placements[remaining[1]!]!.parentId, fork)
+})
+
 test('default pin rules apply to newly created messages without changing existing pins', (t) => {
   assert.deepEqual(Config({}).defaultPinRules.get(), [{ kind: 'system' }, { kind: 'user' }])
   assert.deepEqual(Config({ defaultPinRules: [] }).defaultPinRules.get(), [])

@@ -1,0 +1,73 @@
+.dialog {
+  max-height: 100%;
+}
+
+.content {
+  overflow-y: auto;
+}
+
+.contextSettings {
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.field,
+.row {
+  padding: 16px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.contextSettings > :first-child { padding-top: 0; }
+
+.title {
+  font: inherit;
+  margin: 0;
+}
+
+.hint {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.kinds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(128px, 100%), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.field summary { cursor: pointer; }
+
+.input {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.field .row {
+  padding-bottom: 0;
+  border: 0;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding-top: 16px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.actions [role=alert] { color: var(--dsw-alias-state-error-primary); }
+.actions button { flex: none; }

@@ -3,7 +3,7 @@
  */
 
 /* ============================================================================
- * 1. Top-Left Floating Sticky Control Capsule (Issue 11)
+ * 1. Context toolbar
  * ============================================================================ */
 
 .floatingBarSlot {
@@ -23,26 +23,84 @@
 }
 
 .floatingBar {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 5px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-lg);
-  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 86%, transparent);
-  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(12px));
-  box-shadow: var(--dsw-elevation-panel);
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-secondary);
+  position: relative;
+  width: fit-content;
   pointer-events: auto;
-  max-width: calc(100% - 32px);
+  color: var(--dsw-alias-label-secondary, #60646c);
 }
 
-.floatingCount {
-  font-size: 11px;
+.toolbarTrigger,
+.toolbarItems button {
+  display: flex;
+  align-items: center;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+
+.toolbarTrigger {
+  width: 28px;
+  height: 26px;
+  justify-content: center;
+  padding: 0;
+}
+
+.toolbarTrigger::after {
+  content: '';
+  border-block: 4px solid transparent;
+  border-left: 6px solid currentColor;
+}
+
+.toolbarTrigger[aria-expanded=true]::after {
+  transform: rotate(90deg);
+}
+
+.toolbarItems {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  /* Keep the full trigger width hoverable on the way down to the labels. */
+  padding-left: 50%;
+  width: max-content;
+  max-height: calc(100dvh - 90px);
+  overflow-y: auto;
+  font-size: 12px;
+}
+
+.toolbarItems button {
+  border-left: 1px solid var(--dsw-alias-border-l2, #dedfe2);
+  background: var(--dsw-alias-bg-base, Canvas);
+  padding: 0 9px;
+  min-height: 26px;
+  gap: 6px;
+  outline-offset: -2px;
+}
+
+.toolbarItems button:hover:enabled {
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+
+.toolbarItems button[aria-pressed=true] {
+  color: var(--dsw-alias-state-business-primary, #3565cc);
+}
+
+.toolbarItems button:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+.toolbarItems small {
   font-variant-numeric: tabular-nums;
-  color: var(--dsw-alias-label-tertiary);
+}
+
+@media (pointer: coarse) {
+  .toolbarTrigger, .toolbarItems button { min-height: 40px; }
+  .toolbarTrigger { width: 40px; }
 }
 
 .flowRoot {
@@ -58,87 +116,6 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-}
-
-.modeToggle {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px;
-  border-radius: var(--dsw-radius-md);
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-base);
-}
-
-.modeBtn {
-  border: none;
-  border-radius: calc(var(--dsw-radius-md) - 2px);
-  padding: 2px 8px;
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 18px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.modeBtn:hover:not(:disabled) {
-  color: var(--dsw-alias-label-primary);
-}
-
-.modeBtnActive {
-  background: var(--dsw-alias-interactive-bg-hover-solid);
-  color: var(--dsw-alias-label-primary);
-}
-
-.toolSep {
-  width: 1px;
-  height: 14px;
-  margin: 0 2px;
-  background: var(--dsw-alias-border-l2);
-  flex: none;
-}
-
-.toolBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 7px;
-  border: 0.5px solid transparent;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-
-.toolBtn:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
-}
-
-.toolBtn:disabled {
-  opacity: 0.42;
-  cursor: not-allowed;
-}
-
-.toolBtnPrimary {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 45%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 14%, transparent);
-  color: var(--dsw-alias-state-business-primary, #3b82f6);
-}
-
-.toolBtnPrimary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 22%, transparent);
-  color: var(--dsw-alias-state-business-primary, #3b82f6);
 }
 
 .statusBanner {
@@ -590,6 +567,11 @@
  * 3. Full-Height Left Sticky Handle Rail & Sticky-Height Hit Bridge (U2)
  * ============================================================================ */
 
+.handleRail,
+.blockItemWithHostHandle [data-leading-handle-rail] {
+  scroll-margin-top: var(--dsh-context-sticky-top, 46px);
+}
+
 .handleRail {
   position: absolute;
   top: 0;
@@ -693,24 +675,6 @@
 
 .handleBtn:active {
   cursor: grabbing;
-}
-
-.handleVisibilitySetting {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-}
-
-.handleVisibilitySetting select {
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-sm);
-  padding: 6px 8px;
-  background: var(--dsw-alias-bg-layer-1);
-  color: inherit;
-  font: inherit;
 }
 
 /* Shared viewport-clamped portal menu rendered in document.body (immune to block stacking contexts) */
@@ -968,6 +932,45 @@
   border-color: var(--dsw-alias-state-business-primary, #3b82f6);
   background: var(--dsw-alias-button-floating-hover, var(--dsw-alias-bg-layer-1));
   color: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+
+.seamSelectWingBtn {
+  display: inline-flex;
+}
+
+.seamSelectWingBtn:not(.seamSlotAbove) {
+  position: relative;
+}
+
+.seamDelete {
+  display: none;
+  position: absolute;
+  top: 0;
+  left: calc(100% + 4px);
+  color: var(--dsw-alias-state-error-primary, #dc4040);
+}
+
+.seamSlotAbove .seamDelete {
+  left: auto;
+  right: calc(100% + 4px);
+}
+
+.seamDelete::before {
+  content: '';
+  position: absolute;
+  inset: 0 -5px;
+}
+
+.seamSelectWingBtn:hover .seamDelete,
+.seamSelectWingBtn:focus-within .seamDelete {
+  display: inline-flex;
+}
+
+.seamDelete:hover,
+.seamDelete:focus-visible {
+  color: white;
+  border-color: #ce3434;
+  background: #ce3434;
 }
 
 .seamPlusWrap {
@@ -1325,18 +1328,8 @@
 }
 
 /* ============================================================================
- * 7. BlockEditor {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: var(--dsw-radius-lg);
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 45%, var(--dsw-alias-border-l2));
-  background: var(--dsw-alias-bg-layer-1);
-  box-shadow: var(--dsw-elevation-panel);
-  color: var(--dsw-alias-label-primary);
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-}
+ * 7. BlockEditor
+ * ============================================================================ */
 
 .editorHead {
   display: flex;
@@ -1762,6 +1755,7 @@
 
 .toolSectionTitleGroup {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -1864,6 +1858,12 @@
   cursor: pointer;
 }
 
+.toolRunStatus {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .toolMiniBtn {
   display: inline-flex;
   align-items: center;
@@ -1917,6 +1917,7 @@
 }
 
 .structuredHeadRow {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -1926,9 +1927,30 @@
 
 .editorHeaderActions {
   margin-left: auto;
-  flex: none;
+  max-width: 100%;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
+}
+
+@container (max-width: 370px) {
+  .editorHeaderActions:has(.editHint) {
+    width: 100%;
+  }
+
+  .editorHeaderActions .editActionsInline:has(.editHint) {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .editorHeaderActions .matrix:has(.editHint) {
+    display: contents;
+  }
+
+  .editorHeaderActions .editHint {
+    flex: 1 1 75%;
+    text-align: right;
+  }
 }
 
 .fileRefPathRow {
@@ -2065,6 +2087,7 @@
 
 .editorLabelRow {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;

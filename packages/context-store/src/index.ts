@@ -25,6 +25,8 @@ export {
 export {
   CrossBranchDeleteConfirmError,
   compileActiveView,
+  compareBranchOrder,
+  indexBranchTips,
   findBranchTipInGraph,
   hasPinnedRecursiveGraph,
   makeActiveViewCacheKey,

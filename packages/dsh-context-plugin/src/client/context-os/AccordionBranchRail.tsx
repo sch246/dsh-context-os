@@ -295,7 +295,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       let anchorForkPlacementId: string | null = null
       let bestForkDist = Number.POSITIVE_INFINITY
 
-      const blockEls = column.querySelectorAll<HTMLElement>('[data-context-block]')
+      const blockEls = column.querySelectorAll<HTMLElement>('[data-context-block]:not([data-window-placeholder])')
       for (const el of blockEls) {
         const parentBlock = el.parentElement?.closest('[data-context-block]')
         if (parentBlock && el.dataset.contextKind !== 'user') continue

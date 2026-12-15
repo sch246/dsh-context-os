@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ContextOsChatExtensionWrapper, createContextOsChatExtension } from '../../src/client/context-os/ContextOsChatExtension.tsx'
 import * as stateModule from '../../src/client/context-os/useContextState.ts'
 import { HostKitProvider } from '../../src/client/context-os/host-kit.tsx'
+import { createSettingsPages } from '../../src/client/ContextSettings.tsx'
+import { createHandleVisibilityPreference } from '../../src/client/HandleVisibilitySetting.tsx'
 import { testHostKit } from './fixtures/host.tsx'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
@@ -30,4 +32,40 @@ describe('ContextOS chat extension host boundary', () => {
     expect(flow.props.kit).toBe(testHostKit)
     expect(flow.props.children.props.contextOs.state).toBe(state)
   })
+})
+
+it('opens the shared settings from a collapsed toolbar and reads the form only on demand', async () => {
+  const state = { sessionId: input.sessionId, exists: true, chain: [], revision: 1, traceCount: 18 }
+  vi.spyOn(stateModule, 'useContextState').mockReturnValue({available: true, state, effectiveMode: 'context'} as any)
+  const view = { writable: true, namespaces: [{ ns: 'dsh-context-os', value: { compactKeepRecentTurns: 2 }, revision: 3 }] }
+  const mutate = vi.fn().mockResolvedValue(true)
+  const getForm = vi.fn(() => ({
+    get: () => ({ getSnapshot: () => ({ status: 'loading' as const, value: undefined, writable: false, revision: undefined }), subscribe: () => () => {}, mutate }),
+    describe: () => ({ getSnapshot: () => ({ view }), subscribe: () => () => {} }),
+  }))
+  const { QuickSettings } = createSettingsPages(createHandleVisibilityPreference(), getForm)
+  const { Wrapper } = createContextOsChatExtension(QuickSettings)
+  render(<Wrapper hostKit={testHostKit} input={input}>{view => view?.renderFloatingBar?.() ?? null}</Wrapper>)
+  const trigger = screen.getByRole('button', { name: '上下文视图控制' })
+  expect(screen.queryByRole('toolbar')).toBeNull()
+  fireEvent.pointerEnter(trigger)
+  expect(screen.getByRole('toolbar').getAttribute('aria-orientation')).toBe('vertical')
+  expect(screen.getByText('18')).toBeTruthy()
+  fireEvent.pointerLeave(trigger.parentElement!)
+  expect(screen.queryByRole('toolbar')).toBeNull()
+  fireEvent.click(trigger)
+  expect(getForm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'ContextOS 设置' }))
+  expect(screen.getByRole('switch', { name: '始终显示把手' })).toBeTruthy()
+  fireEvent.click(screen.getByText('高级设置'))
+  fireEvent.change(screen.getByLabelText('手动压缩保留的最近轮数'), { target: { value: '5' } })
+  fireEvent.click(screen.getByLabelText('删除时跳过已钉住的内容'))
+  fireEvent.click(screen.getByText('保存设置'))
+  await screen.findByText('已保存')
+  expect(mutate).toHaveBeenCalledWith(expect.arrayContaining([
+    { op: 'set', path: ['compactKeepRecentTurns'], value: 5 },
+    { op: 'set', path: ['deleteSkipsPinned'], value: true },
+  ]), 3)
+  fireEvent.click(screen.getByRole('button', { name: '关闭设置' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
 })

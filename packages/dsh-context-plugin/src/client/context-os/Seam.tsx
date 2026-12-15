@@ -9,6 +9,7 @@ import {
   type PointerEvent,
   type ReactElement,
 } from 'react'
+import { IconTrashOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ContextNodeKind } from './types.ts'
 import { PortalMenu } from './PortalMenu.tsx'
 import css from './ContextOS.module.css'
@@ -36,13 +37,14 @@ export interface SeamProps {
   /** Whether this seam is the current Shift+Click anchor seam. */
   isAnchor?: boolean
   disabled?: boolean
-  onHoverSeam?: (seamIndex: number | null) => void
+  onHoverSeam?: (seamIndex: number | null, deleteSide?: 'above' | 'below') => void
   onSeamPointerDown?: (seamIndex: number, e: PointerEvent<HTMLDivElement>) => void
   onSeamDragStart?: (seamIndex: number, clientY: number, pointerId: number) => void
   onSeamPointerMove?: (seamIndex: number, clientY: number) => void
   onSeamPointerEnd?: (seamIndex: number, cancelled: boolean, clientY?: number) => void
   onSeamDragEnter?: (seamIndex: number) => void
   onSeamClick?: (seamIndex: number, e: MouseEvent<HTMLDivElement>) => void
+  onDeleteSide?: (seamIndex: number, side: 'above' | 'below') => void
   onSelectAbove?: (seamIndex: number) => void
   onSelectBelow?: (seamIndex: number) => void
   onInsert?: (kind: ContextNodeKind) => void
@@ -92,6 +94,7 @@ export function Seam({
   onSeamPointerEnd,
   onSeamDragEnter,
   onSeamClick,
+  onDeleteSide,
   onSelectAbove,
   onSelectBelow,
   onInsert,
@@ -357,6 +360,30 @@ export function Seam({
       ? `移入「${containerTitle?.trim() || '组'}」内`
       : '移动到此处')
 
+  const deleteButton = (side: 'above' | 'below', inMenu = false) => {
+    if (!onDeleteSide) return null
+    const label = `删除${insideContainer ? '组内' : ''}${side === 'above' ? '上方' : '下方'}所有片段`
+    return (
+      <button type="button" aria-label={label} title={label}
+        {...(inMenu ? { role: 'menuitem' } : {})}
+        className={inMenu ? css.seamMenuItem : `${css.seamWingBtn} ${css.seamDelete}`}
+        onMouseEnter={() => onHoverSeam?.(seamIndex, side)}
+        onMouseLeave={event => onHoverSeam?.(
+          event.relatedTarget instanceof Node && seamRef.current?.contains(event.relatedTarget) ? seamIndex : null,
+        )}
+        onFocus={() => onHoverSeam?.(seamIndex, side)}
+        onBlur={() => onHoverSeam?.(null)}
+        onClick={event => {
+          event.stopPropagation()
+          onHoverSeam?.(null)
+          closeMenuImmediate()
+          onDeleteSide(seamIndex, side)
+        }}>
+        {inMenu ? label : <IconTrashOutlineRegular size={13} />}
+      </button>
+    )
+  }
+
   const aboveTitle = insideContainer
     ? '选择组内上方所有片段'
     : '选择上方所有片段'
@@ -417,6 +444,7 @@ export function Seam({
               >
                 ↑
               </button>
+              {deleteButton('above')}
             </div>
           )}
 
@@ -570,6 +598,8 @@ export function Seam({
                             <span className={css.seamMenuBadge}>↓</span>
                           </button>
                         )}
+                        {canSelectAbove && deleteButton('above', true)}
+                        {canSelectBelow && deleteButton('below', true)}
                       </div>
                     )}
                   </PortalMenu>
@@ -577,19 +607,21 @@ export function Seam({
               )}
 
               {canSelectBelow && (
-                <button
-                  type="button"
-                  className={[css.seamWingBtn, css.seamSelectWingBtn].join(' ')}
-                  data-seam-slot="below"
-                  aria-label="选择下方所有片段"
-                  title={belowTitle}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onSelectBelow?.(seamIndex)
-                  }}
-                >
-                  ↓
-                </button>
+                <div className={css.seamSelectWingBtn}>
+                  <button data-seam-slot="below"
+                    type="button"
+                    className={css.seamWingBtn}
+                    aria-label="选择下方所有片段"
+                    title={belowTitle}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onSelectBelow?.(seamIndex)
+                    }}
+                  >
+                    ↓
+                  </button>
+                  {deleteButton('below')}
+                </div>
               )}
             </div>
           )}

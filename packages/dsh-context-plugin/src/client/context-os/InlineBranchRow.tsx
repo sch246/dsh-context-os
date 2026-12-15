@@ -79,7 +79,8 @@ export function InlineBranchRow({
   } = highlight
   const rowRef = useRef<HTMLDivElement | null>(null)
 
-  const safeActiveIndex = activeIndex >= 0 && activeIndex < count ? activeIndex : 0
+  const atFork = activeIndex === -1
+  const safeActiveIndex = atFork ? -1 : activeIndex >= 0 && activeIndex < count ? activeIndex : 0
   const isMySwitch = branchSwitch !== null && branchSwitch.forkPlacementId === forkPlacementId
   const switchPhase = isMySwitch ? branchSwitch.phase : null
   const isClosing = switchPhase === 'closing'
@@ -112,7 +113,7 @@ export function InlineBranchRow({
     }
   }, [forkPlacementId, compact, flipRegistry, branchSwitch])
 
-  if (count <= 1) return null
+  if (count === 0 || (count === 1 && !atFork)) return null
 
   const forkResolution = resolveForkHighlight(highlightState, forkPlacementId)
 
@@ -120,7 +121,7 @@ export function InlineBranchRow({
   // - idle:     centered on `safeActiveIndex`, dot `safeActiveIndex` lit
   // - closing:  glides toward `branchSwitch.toIndex`, old active dot extinguished
   // - entering: already at `branchSwitch.toIndex` (matching committed `safeActiveIndex`), target dot ignites
-  const visualIdx = isMySwitch ? clampIndex(branchSwitch.toIndex, count) : safeActiveIndex
+  const visualIdx = isMySwitch ? clampIndex(branchSwitch.toIndex, count) : Math.max(0, safeActiveIndex)
   const activeDotIdx = isClosing ? -1 : safeActiveIndex
   const ignitingIdx = isEntering ? safeActiveIndex : -1
 
@@ -146,7 +147,7 @@ export function InlineBranchRow({
     if (e.key === 'ArrowLeft') {
       e.preventDefault()
       e.stopPropagation()
-      selectIndex((safeActiveIndex - 1 + count) % count)
+      selectIndex(atFork ? count - 1 : (safeActiveIndex - 1 + count) % count)
     } else if (e.key === 'ArrowRight') {
       e.preventDefault()
       e.stopPropagation()
@@ -177,7 +178,7 @@ export function InlineBranchRow({
       ].filter(Boolean).join(' ')}
       role="navigation"
       aria-label={
-        forkTitle
+        atFork ? `可切换到 ${count} 条后续分支` : forkTitle
           ? `分叉点 ${forkTitle}：第 ${safeActiveIndex + 1} 个分支，共 ${count} 个`
           : `第 ${safeActiveIndex + 1} 个分支，共 ${count} 个`
       }

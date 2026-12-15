@@ -31,3 +31,14 @@ export function IconThinkOutlineRegular(_props: Record<string, unknown>) { retur
 export function IconTrashOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconUnarchiveOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconWarningOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
+export function IconSettingsOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
+export function Menu({ anchor }: { anchor: ReactNode }) { return <>{anchor}</> }
+
+interface ToggleProps { label: string; checked: boolean; disabled?: boolean; onChange: (next: boolean) => void }
+export function Switch({ label, checked, disabled, onChange }: ToggleProps) {
+  return <button role="switch" aria-label={label} aria-checked={checked} disabled={disabled} onClick={() => onChange(!checked)} />
+}
+export function Checkbox({ label, checked, disabled, onChange }: ToggleProps) {
+  return <label><input type="checkbox" checked={checked} disabled={disabled} onChange={e => onChange(e.target.checked)} />{label}</label>
+}
+export function Input(props: import('react').InputHTMLAttributes<HTMLInputElement>) { return <input {...props} /> }

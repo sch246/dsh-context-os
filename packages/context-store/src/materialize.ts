@@ -193,15 +193,14 @@ export function canonicalMessageHashPayload(
       ...(msg.toolCalls && msg.toolCalls.length > 0 ? { toolCalls: msg.toolCalls } : {}),
     }
   }
+  const blocks = extra?.toolContentBlocks ?? msg.contentBlocks
   return {
     role: 'tool',
     callId: msg.callId,
     name: msg.name,
     content: msg.content,
     ...(msg.isError ? { isError: true } : {}),
-    ...(extra?.toolContentBlocks && extra.toolContentBlocks.length > 0
-      ? { contentBlocks: extra.toolContentBlocks }
-      : {}),
+    ...(blocks?.length ? { contentBlocks: blocks } : {}),
   }
 }
 
@@ -552,7 +551,7 @@ export function estimateCanonicalMessageTokens(
     }
     return estimateTokens(parts.join('\n'))
   }
-  return estimateTokens(msg.content) + computeBlocksAttachmentTokens(extra?.toolContentBlocks, msg.content)
+  return estimateTokens(msg.content) + computeBlocksAttachmentTokens(extra?.toolContentBlocks ?? msg.contentBlocks, msg.content)
 }
 
 /**
@@ -1188,7 +1187,6 @@ export function materializeGraph(
     totalEstimatedTokens += item.estimatedTokens
     for (const msg of item.messages) {
       messages.push(msg)
-      let toolContentBlocks: readonly unknown[] | undefined
       if (msg.role === 'tool') {
         const validToolMeta = getValidToolMeta(msg.nodeId)
         const lookupCallId = msg.originalCallId ?? msg.callId
@@ -1199,19 +1197,11 @@ export function materializeGraph(
           && hasNonTextBlocks(blocks)
           && extractTextFromBlocks(blocks) === msg.content
         ) {
-          toolContentBlocks = blocks
+          msg.contentBlocks = structuredClone(blocks)
         }
       }
-      messageEstimatedTokens.push(
-        estimateCanonicalMessageTokens(
-          msg,
-          toolContentBlocks !== undefined ? { toolContentBlocks } : undefined,
-        ),
-      )
-      const payload = canonicalMessageHashPayload(
-        msg,
-        toolContentBlocks !== undefined ? { toolContentBlocks } : undefined,
-      )
+      messageEstimatedTokens.push(estimateCanonicalMessageTokens(msg))
+      const payload = canonicalMessageHashPayload(msg)
       runningHash = hashContent(`${runningHash}|${JSON.stringify(payload)}`)
       prefixHashes.push(runningHash)
     }

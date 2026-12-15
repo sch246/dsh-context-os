@@ -279,6 +279,7 @@ export interface GlobalTreeSessionNode {
 }
 
 export interface WorkspaceGlobalTreePayload {
+  deleteSkipsPinned?: boolean
   ok: true
   activeSessionId: string | null
   sessions: GlobalTreeSessionNode[]

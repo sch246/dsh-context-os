@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useLayoutEffect,
   useRef,
   useState,
   type DragEvent,
@@ -20,7 +21,6 @@ import {
   ContextOsApiError,
   ContextOsUnavailableError,
   hasContextClipboard,
-  insertBlockAtSeam,
   parseContextClipboardText,
   planContextRemove,
   readContextClipboardForPaste,
@@ -31,7 +31,7 @@ import {
   writeContextClipboard,
 } from './api.ts'
 import {
-  applyPayloadToChainNodeView,
+  buildPayloadFromFields,
   buildGroupDraftFromNode,
 } from './BlockEditor.tsx'
 import {
@@ -43,27 +43,27 @@ import {
   type DragMoveSource,
   type DragMoveTarget,
   type EditingTarget,
-  type GroupDraftCommitTarget,
-  type GroupEditControl,
   type ScopedSeamDrag,
   type ScopedSeamRef,
   type UngroupTarget,
 } from './ContextBlock.tsx'
+import {
+  childKey, closeEdit, emptySession, hasOpenParent, openEdit, projectDraft, rootKey, type Bookmark,
+} from './edit-session.ts'
 import css from './ContextOS.module.css'
 import { useContextHighlight, type FlowRangeSelectTarget } from './highlight.ts'
 import { InlineBranchRow } from './InlineBranchRow.tsx'
 import { InlineCompressEditor, type CompressionSelection } from './InlineCompressEditor.tsx'
 import { getLiveNodeIndexForSnapshot } from './native-adapters.ts'
 import { RunTraceDrawer } from './RunTraceDrawer.tsx'
+import { shouldWindowBlocks, WindowedBlock } from './WindowedBlock.tsx'
 import { selectionScopeKey, TempSelectionStickyRail } from './TempSelectionStickyRail.tsx'
 import type {
   BlockEditPayload,
   ChainNodeView,
   ChildStepRef,
-  ContextNodeKind,
   CrossBranchDeleteStrategy,
   EditCommitAction,
-  GroupDraftNode,
   HoverPreviewIntent,
   RemoveRangePlan,
   SelectionScope,
@@ -127,24 +127,13 @@ function findAncestorContainerCollapseKeys(
   return []
 }
 
-function resolveChildAtPath(
-  owner: ChainNodeView,
-  path: readonly ChildStepRef[],
-): ChainNodeView | null {
-  if (owner.kind !== 'container' || path.length === 0) return null
-  let cur: ChainNodeView = owner
-  for (let i = 0; i < path.length; i += 1) {
-    const step = path[i]!
-    const child = cur.children?.[step.index]
-    if (!child || child.nodeId !== step.expectedNodeId) {
-      return null
-    }
-    if (i < path.length - 1 && child.kind !== 'container') {
-      return null
-    }
-    cur = child
-  }
-  return cur
+function bookmark(element: EventTarget | null): Bookmark | undefined {
+  if (!(element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement)) return
+  const block = element.closest<HTMLElement>('[data-edit-key]')
+  if (!block?.dataset.editKey) return
+  const field = Array.from(block.querySelectorAll('input,textarea')).indexOf(element)
+  return { key: block.dataset.editKey, field, start: element.selectionStart, end: element.selectionEnd,
+    direction: element.selectionDirection, scrollTop: element.scrollTop }
 }
 
 function resolveScopeNodes(
@@ -167,202 +156,13 @@ function resolveScopeNodes(
   return cur.children ?? []
 }
 
-interface ActiveGroupEditSession {
-  readonly targetNodeId: string
-  readonly ownerPlacementId: string
-  /** Path from ownerPlacementId down to the edited container ([] when editing top-level container). */
-  readonly containerStepPath: readonly ChildStepRef[]
-  readonly insideGroup: boolean
-  readonly title: string
-  /** Uncommitted child edits staged by nodeId (from 「更多」 or in-group child saves). */
-  readonly pendingChildPatches: Readonly<Record<string, BlockEditPayload>>
-  /** Uncommitted nested subgroup title edits staged by subgroup nodeId. */
-  readonly pendingSubgroupTitles: Readonly<Record<string, string>>
-}
-
-type CommittedReconciledItem = Extract<
-  ChatFlowContextOsProps['reconciledItems'][number],
-  { kind: 'committed' }
->
-
-interface ResolvedActiveGroupTarget {
-  readonly ownerItem: CommittedReconciledItem
-  readonly containerNode: ChainNodeView
-  readonly containerStepPath: readonly ChildStepRef[]
-  readonly occurrenceKey: string
-}
-
-function findNestedContainerPathByNodeId(
-  owner: ChainNodeView,
-  targetNodeId: string,
-): readonly ChildStepRef[] | null {
-  if (owner.kind !== 'container' || !owner.children?.length) return null
-  const walk = (
-    children: readonly ChainNodeView[],
-    prefix: readonly ChildStepRef[],
-  ): readonly ChildStepRef[] | null => {
-    for (let i = 0; i < children.length; i += 1) {
-      const child = children[i]!
-      if (child.kind !== 'container') continue
-      const nextPath: readonly ChildStepRef[] = [...prefix, { index: i, expectedNodeId: child.nodeId }]
-      if (child.nodeId === targetNodeId) return nextPath
-      if (child.children?.length) {
-        const nested = walk(child.children, nextPath)
-        if (nested) return nested
-      }
-    }
-    return null
-  }
-  return walk(owner.children, [])
-}
-
-function resolveActiveGroupTarget(
-  items: ChatFlowContextOsProps['reconciledItems'],
-  session: ActiveGroupEditSession | null,
-): ResolvedActiveGroupTarget | null {
-  if (!session) return null
-  const ownerItem = items.find(
-    (it): it is CommittedReconciledItem =>
-      it.kind === 'committed' && it.node.placementId === session.ownerPlacementId,
-  )
-  if (!ownerItem || ownerItem.node.kind !== 'container') return null
-
-  if (!session.insideGroup || session.containerStepPath.length === 0) {
-    return {
-      ownerItem,
-      containerNode: ownerItem.node,
-      containerStepPath: [],
-      occurrenceKey: ownerItem.occurrenceKey,
-    }
-  }
-
-  let resolvedPath: readonly ChildStepRef[] | null = null
-  let containerNode = resolveChildAtPath(ownerItem.node, session.containerStepPath)
-  if (containerNode && containerNode.kind === 'container') {
-    resolvedPath = session.containerStepPath
-  } else {
-    resolvedPath = findNestedContainerPathByNodeId(ownerItem.node, session.targetNodeId)
-    containerNode = resolvedPath ? resolveChildAtPath(ownerItem.node, resolvedPath) : null
-  }
-  if (!resolvedPath || !containerNode || containerNode.kind !== 'container') return null
-
-  const occurrenceKey = [
-    ownerItem.occurrenceKey,
-    ...resolvedPath.map((s) => `c${s.index}:${s.expectedNodeId}`),
-  ].join('/')
-
-  return {
-    ownerItem,
-    containerNode,
-    containerStepPath: resolvedPath,
-    occurrenceKey,
-  }
-}
-
-function getRelativeStepsInActiveGroupEdit(
-  resolved: ResolvedActiveGroupTarget | null,
-  ownerPlacementId: string | undefined,
-  absoluteStepPath: readonly ChildStepRef[] | undefined,
-): readonly ChildStepRef[] | null {
-  if (!resolved || !ownerPlacementId || ownerPlacementId !== resolved.ownerItem.node.placementId) {
-    return null
-  }
-  const prefix = resolved.containerStepPath
-  const path = absoluteStepPath ?? []
-  if (path.length < prefix.length) return null
-  for (let i = 0; i < prefix.length; i += 1) {
-    if (
-      path[i]!.index !== prefix[i]!.index
-      || path[i]!.expectedNodeId !== prefix[i]!.expectedNodeId
-    ) {
-      return null
-    }
-  }
-  return path.slice(prefix.length)
-}
-
-function applyGroupEditOverlay(
-  containerNode: ChainNodeView,
-  title: string,
-  pendingChildPatches: Readonly<Record<string, BlockEditPayload>>,
-  pendingSubgroupTitles: Readonly<Record<string, string>>,
-): ChainNodeView {
-  const applyChild = (node: ChainNodeView): ChainNodeView => {
-    if (node.kind === 'container') {
-      const nextChildren = (node.children ?? []).map(applyChild)
-      const nextTokens = nextChildren.reduce((sum, c) => sum + c.estimatedTokens, 0)
-      const patchedTitle = pendingSubgroupTitles[node.nodeId]
-      return {
-        ...node,
-        ...(patchedTitle !== undefined ? { title: patchedTitle } : {}),
-        children: nextChildren,
-        estimatedTokens: nextTokens,
-      }
-    }
-    const patch = pendingChildPatches[node.nodeId]
-    return patch ? applyPayloadToChainNodeView(node, patch) : node
-  }
-
-  const nextChildren = (containerNode.children ?? []).map(applyChild)
-  const nextTokens = nextChildren.reduce((sum, c) => sum + c.estimatedTokens, 0)
-  return {
-    ...containerNode,
-    title,
-    children: nextChildren,
-    estimatedTokens: nextTokens,
-  }
-}
-
-function replaceContainerAtPath(
-  owner: ChainNodeView,
-  path: readonly ChildStepRef[],
-  replacement: ChainNodeView,
-): ChainNodeView {
-  if (path.length === 0) return replacement
-  if (owner.kind !== 'container' || !owner.children) return owner
-  const step = path[0]!
-  const target = owner.children[step.index]
-  if (!target || target.nodeId !== step.expectedNodeId) return owner
-  const updatedChild = path.length === 1
-    ? replacement
-    : replaceContainerAtPath(target, path.slice(1), replacement)
-  if (updatedChild === target) return owner
-  const nextChildren = owner.children.map((c, idx) => (idx === step.index ? updatedChild : c))
-  const nextTokens = nextChildren.reduce((sum, c) => sum + c.estimatedTokens, 0)
-  return {
-    ...owner,
-    children: nextChildren,
-    estimatedTokens: nextTokens,
-  }
-}
-
-type PendingForceDelete =
-  | {
-      readonly kind: 'placement'
-      readonly placementId: string
-      readonly node: ChainNodeView
-      readonly baseRevision: number
-    }
-  | {
-      readonly kind: 'groupChild'
-      readonly ownerPlacementId: string
-      readonly path: readonly ChildStepRef[]
-      readonly node: ChainNodeView
-      readonly baseRevision: number
-    }
-
 interface PendingCrossBranchDelete {
   readonly placementIds: readonly string[]
   readonly respectPinned: boolean
   readonly plan: RemoveRangePlan
-  readonly toastKind: 'single' | 'forceSingle' | 'batch'
+  readonly toastKind: 'single' | 'batch'
   readonly totalCount: number
   readonly pinnedCount: number
-}
-
-function resolveRootDeleteSources(_state: unknown, nodes: readonly ChainNodeView[]) {
-  return { placementIds: nodes.flatMap(node => node.placementId ? [node.placementId] : []),
-    pinnedCount: nodes.filter(hasPinnedRecursiveView).length }
 }
 
 function getRootTargetId(node: ChainNodeView) { return node.placementId }
@@ -429,7 +229,7 @@ export interface ContextFlowProps extends ChatFlowSlotProps {
 }
 
 function extractCursorIdFromState(state: ChatFlowContextOsProps['state']): string {
-  const cur = state.graph?.activeCursor
+  const cur = state.activeCursor ?? state.graph?.activeCursor
   if (cur?.kind === 'placement') return `placement:${cur.placementId}`
   if (cur?.kind === 'slice') return `slice:${cur.sliceId}`
   return 'empty'
@@ -482,30 +282,35 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   const [toast, setToast] = useState<string | null>(null)
   const [tracesOpen, setTracesOpen] = useState(false)
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({})
-  const [editingTarget, setEditingTarget] = useState<EditingTarget | null>(null)
-  const [activeGroupEdit, setActiveGroupEdit] = useState<ActiveGroupEditSession | null>(null)
-  const [inlineEditingSubgroupKey, setInlineEditingSubgroupKey] = useState<string | null>(null)
+  const [edits, setEdits] = useState(emptySession)
+  const lastFocus = useRef<Bookmark>()
+  const restoreFocus = useRef<Bookmark>()
   const [selectedIdentity, setSelectedIdentity] = useState<SelectedIdentity | null>(null)
   const [shiftAnchor, setShiftAnchor] = useState<ShiftAnchorState | null>(null)
   const [seamAnchor, setSeamAnchor] = useState<ScopedSeamRef | null>(null)
-  const [hoveredSeam, setHoveredSeam] = useState<ScopedSeamRef | null>(null)
+  const [hoveredSeam, setHoveredSeam] = useState<(ScopedSeamRef & { deleteSide?: 'above' | 'below' }) | null>(null)
+  const handleHoverSeam = useCallback((seam: ScopedSeamRef | null, deleteSide?: 'above' | 'below') => {
+    setHoveredSeam(seam && deleteSide ? { ...seam, deleteSide } : seam)
+  }, [])
   const [hoverPreview, setHoverPreview] = useState<{ key: string; intent: HoverPreviewIntent } | null>(null)
   const [tempGroupPreview, setTempGroupPreview] = useState<HoverPreviewIntent>(null)
   const [summarizeTarget, setSummarizeTarget] = useState<{
     selection: CompressionSelection
     baseRevision: number
   } | null>(null)
-  const [pendingForceDelete, setPendingForceDelete] = useState<PendingForceDelete | null>(null)
+  const [deleteSkipsPinned, setDeleteSkipsPinned] = useState(state.deleteSkipsPinned === true)
+  useEffect(() => {
+    setDeleteSkipsPinned(state.deleteSkipsPinned === true)
+  }, [state])
+  useEffect(() => {
+    const update = (event: Event) => setDeleteSkipsPinned((event as CustomEvent<boolean>).detail)
+    window.addEventListener('context-os:delete-skips-pinned', update)
+    return () => window.removeEventListener('context-os:delete-skips-pinned', update)
+  }, [])
   const [pendingCrossBranchDelete, setPendingCrossBranchDelete] = useState<PendingCrossBranchDelete | null>(null)
   const [hasClipboard, setHasClipboard] = useState<boolean>(() => hasContextClipboard())
   const [jumpFlashId, setJumpFlashId] = useState<string | null>(null)
   const [seamDrag, setSeamDrag] = useState<ScopedSeamDrag | null>(null)
-
-  const activeGroupEditRef = useRef<ActiveGroupEditSession | null>(null)
-  activeGroupEditRef.current = activeGroupEdit
-  const editingTargetRef = useRef<EditingTarget | null>(null)
-  editingTargetRef.current = editingTarget
-  const groupChildLivePayloadGetterRef = useRef<(() => BlockEditPayload) | null>(null)
 
   const dragSourceRef = useRef<DragMoveSource | null>(null)
   const seamDragRef = useRef<ScopedSeamDrag | null>(null)
@@ -514,78 +319,38 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   const justFinishedDragRef = useRef(false)
   const toastTimerRef = useRef<number | null>(null)
 
-  const resolvedActiveGroup = useMemo(
-    () => resolveActiveGroupTarget(reconciledItems, activeGroupEdit),
-    [reconciledItems, activeGroupEdit],
-  )
-  const resolvedActiveGroupRef = useRef<ResolvedActiveGroupTarget | null>(null)
-  resolvedActiveGroupRef.current = resolvedActiveGroup
-
+  const editingOwners = useMemo(() => new Set(Array.from(edits.values(), e => e.target.ownerPlacementId)), [edits])
   const effectiveReconciledItems = useMemo(() => {
-    if (!activeGroupEdit || !resolvedActiveGroup) return reconciledItems
-    const overlaidContainer = applyGroupEditOverlay(
-      resolvedActiveGroup.containerNode,
-      activeGroupEdit.title,
-      activeGroupEdit.pendingChildPatches,
-      activeGroupEdit.pendingSubgroupTitles,
-    )
-    return reconciledItems.map((item) => {
-      if (item.kind !== 'committed') return item
-      if (item.node.placementId !== resolvedActiveGroup.ownerItem.node.placementId) return item
-      const nextNode = replaceContainerAtPath(
-        item.node,
-        resolvedActiveGroup.containerStepPath,
-        overlaidContainer,
-      )
-      return nextNode === item.node ? item : { ...item, node: nextNode }
+    if (!edits.size || !Array.from(edits.values()).some(entry => !entry.before)) return reconciledItems
+    return reconciledItems.map(item => {
+      if (item.kind !== 'committed' || !item.node.placementId || !editingOwners.has(item.node.placementId)) return item
+      const node = projectDraft(edits, rootKey(item.node.placementId), item.node)
+      return node === item.node ? item : { ...item, node }
     })
-  }, [reconciledItems, activeGroupEdit, resolvedActiveGroup])
+  }, [edits, editingOwners, reconciledItems])
 
   const committedItems = useMemo(
     () => effectiveReconciledItems.filter((it): it is Extract<typeof it, { kind: 'committed' }> => it.kind === 'committed'),
     [effectiveReconciledItems],
   )
 
-  const updateActiveGroupEdit = useCallback((next: ActiveGroupEditSession | null) => {
-    activeGroupEditRef.current = next
-    setActiveGroupEdit(next)
-  }, [])
-
-  // Auto-close group edit frame if the edited group itself is deleted, ungrouped, or folded away.
   useEffect(() => {
-    if (activeGroupEdit && !resolvedActiveGroup) {
-      updateActiveGroupEdit(null)
-      setInlineEditingSubgroupKey(null)
-      groupChildLivePayloadGetterRef.current = null
-    }
-  }, [activeGroupEdit, resolvedActiveGroup, updateActiveGroupEdit])
+    setEdits(emptySession)
+    lastFocus.current = undefined
+    restoreFocus.current = undefined
+  }, [sessionId])
 
-  const flushOpenGroupChildEdit = useCallback((): ActiveGroupEditSession | null => {
-    const session = activeGroupEditRef.current
-    const resolved = resolvedActiveGroupRef.current
-    const curEdit = editingTargetRef.current
-    const getter = groupChildLivePayloadGetterRef.current
-    if (!session || !resolved || !curEdit || !getter) return session
-    const rel = getRelativeStepsInActiveGroupEdit(resolved, curEdit.ownerPlacementId, curEdit.childStepPath)
-    if (!rel || rel.length === 0) return session
-    const latestPayload = getter()
-    const nextSession: ActiveGroupEditSession = {
-      ...session,
-      pendingChildPatches: {
-        ...session.pendingChildPatches,
-        [curEdit.nodeId]: latestPayload,
-      },
-    }
-    updateActiveGroupEdit(nextSession)
-    return nextSession
-  }, [updateActiveGroupEdit])
-
-  useEffect(() => {
-    updateActiveGroupEdit(null)
-    setEditingTarget(null)
-    setInlineEditingSubgroupKey(null)
-    groupChildLivePayloadGetterRef.current = null
-  }, [sessionId, updateActiveGroupEdit])
+  useLayoutEffect(() => {
+    const saved = restoreFocus.current
+    if (!saved) return
+    restoreFocus.current = undefined
+    const block = rootRef.current?.querySelector(`[data-edit-key="${escapeAttrValue(saved.key)}"]`)
+    const input = block?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')[saved.field]
+    if (!input) return
+    input.focus({ preventScroll: true })
+    if (saved.start !== null) input.setSelectionRange(saved.start, saved.end, saved.direction ?? undefined)
+    input.scrollTop = saved.scrollTop
+  }, [edits])
 
   const activeCursorKey = extractCursorIdFromState(state)
   const contextVersionRef = useRef({
@@ -655,8 +420,8 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     dragSourceRef.current = null
   }, [sessionId, state.revision, activeCursorKey, cancelActiveSeamDrag])
 
-  const selectRangeInScope = useCallback(
-    (scope: SelectionScope, startIdx: number, endIdx: number) => {
+  const rangeIdentity = useCallback(
+    (scope: SelectionScope, startIdx: number, endIdx: number): SelectedIdentity | undefined => {
       const nodes = resolveScopeNodes(committedItems, scope)
       if (!nodes || nodes.length === 0) return
       const lo = Math.max(0, Math.min(startIdx, endIdx))
@@ -669,14 +434,14 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           .map((n) => getRootTargetId(n))
           .filter((id): id is string => Boolean(id))
         if (ids.length === 0) return
-        setSelectedIdentity({
+        return {
           sessionId,
           cursorKey: activeCursorKey,
           baseRevision: state.revision,
           scope: { kind: 'root' },
           scopeKey: 'root',
           targetIds: ids,
-        })
+        }
       } else {
         const childSteps: ChildStepRef[] = []
         for (let i = lo; i <= hi; i += 1) {
@@ -684,18 +449,23 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           if (child) childSteps.push({ index: i, expectedNodeId: child.nodeId })
         }
         if (childSteps.length === 0) return
-        setSelectedIdentity({
+        return {
           sessionId,
           cursorKey: activeCursorKey,
           baseRevision: state.revision,
           scope,
           scopeKey: selectionScopeKey(scope),
           childSteps,
-        })
+        }
       }
     },
     [committedItems, sessionId, activeCursorKey, state.revision],
   )
+
+  const selectRangeInScope = useCallback((scope: SelectionScope, start: number, end: number) => {
+    const identity = rangeIdentity(scope, start, end)
+    if (identity) setSelectedIdentity(identity)
+  }, [rangeIdentity])
 
   const handleHoverBlockPreview = useCallback((key: string | null, intent: HoverPreviewIntent) => {
     setHoverPreview(key && intent ? { key, intent } : null)
@@ -757,7 +527,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
   }, [pendingScrollPlacementId, state.chain, clearPendingScroll])
 
-  const activeSelection = useMemo(() => {
+  const resolveSelection = useCallback((selectedIdentity: SelectedIdentity | null) => {
     if (!selectedIdentity || committedItems.length === 0) return null
     if (
       selectedIdentity.sessionId !== sessionId
@@ -843,7 +613,9 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       canSolidify,
       baseRevision: selectedIdentity.baseRevision,
     }
-  }, [selectedIdentity, committedItems, sessionId, activeCursorKey, state.revision])
+  }, [committedItems, sessionId, activeCursorKey, state.revision])
+
+  const activeSelection = useMemo(() => resolveSelection(selectedIdentity), [resolveSelection, selectedIdentity])
 
   const activeSelectionView = useMemo<ActiveSelectionView | null>(() => {
     if (!activeSelection) return null
@@ -987,69 +759,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
   }, [pasteBlocksAtTarget, showToast])
 
-  const handleInsertAtSeam = useCallback(async (target: DragMoveTarget, kind: ContextNodeKind) => {
-    const defaultTitle =
-      kind === 'user'
-        ? '用户消息'
-        : kind === 'assistant'
-          ? '助手消息'
-          : kind === 'reasoning'
-            ? '思考过程'
-            : kind === 'tool-pair'
-              ? '工具调用'
-              : kind === 'context'
-                ? '上下文注入'
-                : kind === 'file-ref'
-                  ? '文件引用'
-                  : kind === 'tool-exchange'
-                    ? '工具交互'
-                    : kind
-    const kindDefaults = {
-      ...(kind === 'context' ? { messageRole: 'user' as const } : {}),
-      ...(kind === 'file-ref' ? { fileRef: { path: '', mode: 'snapshot' as const } } : {}),
-    }
-    const res = await runMutation(() =>
-      insertBlockAtSeam(
-        sessionId,
-        target.kind === 'topSeam'
-          ? {
-              afterPlacementId: target.afterPlacementId,
-              kind,
-              title: defaultTitle,
-              text: '',
-              keepTail: true,
-              ...kindDefaults,
-            }
-          : {
-              targetContainerId: target.containerNodeId,
-              containerPath: target.containerPath,
-              targetIndex: target.targetIndex,
-              ownerPlacementId: target.ownerPlacementId,
-              kind,
-              title: defaultTitle,
-              text: '',
-              ...kindDefaults,
-            },
-      ),
-    )
-    if (!res) return
-    setState(res.state)
-    const createdSteps: readonly ChildStepRef[] | undefined = target.kind === 'groupSeam'
-      ? [...target.containerPath, { index: target.targetIndex, expectedNodeId: res.nodeId }]
-      : undefined
-    const createdCollapseKey = target.kind === 'topSeam'
-      ? `pl:${res.placementId ?? res.nodeId}`
-      : `grp:${target.ownerPlacementId}/${createdSteps!.map((step) => `${step.index}:${step.expectedNodeId}`).join('/')}`
-    setCollapsedMap((prev) => ({ ...prev, [createdCollapseKey]: false }))
-    setEditingTarget({
-      nodeId: res.nodeId,
-      placementId: target.kind === 'topSeam' ? res.placementId : undefined,
-      ownerPlacementId: target.kind === 'groupSeam' ? target.ownerPlacementId : res.placementId,
-      childStepPath: createdSteps,
-      baseRevision: res.state.revision,
-    })
-  }, [runMutation, sessionId, setState])
-
   const canDropAtTarget = useCallback((target: DragMoveTarget): boolean => {
     const src = dragSourceRef.current
     if (!src || !editable) return false
@@ -1108,77 +817,29 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
   }, [applyOp, editable, showToast])
 
-  const handleStartEdit = useCallback((target: EditingTarget) => {
-    const currentSession = activeGroupEditRef.current
-    const currentResolved = resolvedActiveGroupRef.current
-
+  const handleStartEdit = useCallback((key: string, node: ChainNodeView, target: EditingTarget) => {
+    const focus = bookmark(document.activeElement) ?? lastFocus.current
+    const next = openEdit(edits, key, node, target, focus)
+    if (next === edits) {
+      showToast('片段打开后会话已更新，请先处理当前草稿')
+      return
+    }
     if (target.isGroup) {
-      // Editing a nested sub-group inside the already-active group edit frame -> inline rename its title.
-      if (currentSession && currentResolved && target.ownerPlacementId && target.childStepPath?.length) {
-        const rel = getRelativeStepsInActiveGroupEdit(
-          currentResolved,
-          target.ownerPlacementId,
-          target.childStepPath,
-        )
-        if (rel !== null && rel.length > 0) {
-          flushOpenGroupChildEdit()
-          setEditingTarget(null)
-          const subCollapseKey = `grp:${target.ownerPlacementId}/${target.childStepPath.map((s) => `${s.index}:${s.expectedNodeId}`).join('/')}`
-          setCollapsedMap((prev) => ({ ...prev, [subCollapseKey]: false }))
-          setInlineEditingSubgroupKey(target.occurrenceKey ?? null)
-          return
-        }
-      }
-
-      // Opening a fresh in-place group edit overlay (top-level or nested sub-group)
-      const ownerPid = target.ownerPlacementId ?? target.placementId
-      if (!ownerPid) return
-      const ownerItem = committedItems.find((it) => it.node.placementId === ownerPid)
-      if (!ownerItem || ownerItem.node.kind !== 'container') return
-
-      const isNested = Boolean(target.childStepPath && target.childStepPath.length > 0)
-      const stepPath: readonly ChildStepRef[] = isNested ? target.childStepPath! : []
-      const sourceNode = isNested ? resolveChildAtPath(ownerItem.node, stepPath) : ownerItem.node
-      if (!sourceNode || sourceNode.kind !== 'container') return
-
-      const collapseKey = makeBlockCollapseKey(sourceNode, isNested, ownerPid, isNested ? stepPath : undefined)
-      setCollapsedMap((prev) => ({ ...prev, [collapseKey]: false }))
-      setEditingTarget(null)
+      const collapseKey = makeBlockCollapseKey(node, Boolean(target.childStepPath?.length), target.ownerPlacementId, target.childStepPath)
+      setCollapsedMap(prev => ({ ...prev, [collapseKey]: false }))
       setSelectedIdentity(null)
       setShiftAnchor(null)
       setSeamAnchor(null)
-      setInlineEditingSubgroupKey(null)
-      groupChildLivePayloadGetterRef.current = null
-      updateActiveGroupEdit({
-        targetNodeId: sourceNode.nodeId,
-        ownerPlacementId: ownerPid,
-        containerStepPath: stepPath,
-        insideGroup: isNested,
-        title: sourceNode.title,
-        pendingChildPatches: {},
-        pendingSubgroupTitles: {},
-      })
-      return
     }
+    setEdits(next)
+  }, [edits, showToast])
 
-    // Single block edit (may be inside the active group edit frame or outside)
-    if (currentSession && currentResolved) {
-      const rel = getRelativeStepsInActiveGroupEdit(
-        currentResolved,
-        target.ownerPlacementId,
-        target.childStepPath,
-      )
-      if (rel !== null && rel.length > 0) {
-        flushOpenGroupChildEdit()
-        setInlineEditingSubgroupKey(null)
-        setEditingTarget(target)
-        return
-      }
-    }
-    setEditingTarget(target)
-  }, [committedItems, flushOpenGroupChildEdit, updateActiveGroupEdit])
+  const handleCancelEdit = useCallback((key: string) => {
+    restoreFocus.current = edits.get(key)?.before?.focus
+    setEdits(closeEdit(edits, key, 'cancel'))
+  }, [edits])
 
-  const confirmEdit = useCallback((pid: string, path: readonly ChildStepRef[], action: EditCommitAction) => {
+  const confirmEdit = useCallback((pid: string, path: readonly ChildStepRef[], action: EditCommitAction, inserting = false) => {
     let node = committedItems.find(item => item.node.placementId === pid)?.node
     if (!node) return false
     if (action.mode === 'save' || action.mode === 'replaceSubtree') {
@@ -1197,224 +858,82 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       }
       node = child
     }
+    if (inserting && node.compression) {
+      titles.push(node.title)
+      tokens += node.frozenTokens ?? 0
+    }
     return !titles.length || window.confirm(`将解压「${titles.join('」「')}」再截断后续。恢复原文预计增加约 ${tokens} tokens，是否继续？`)
   }, [committedItems, showToast])
 
-  const handleCommitSingleEdit = useCallback(async (
-    node: ChainNodeView,
-    target: EditingTarget,
-    action: EditCommitAction,
-    payload: BlockEditPayload,
-  ) => {
-    const currentSession = activeGroupEditRef.current
-    const currentResolved = resolvedActiveGroupRef.current
-    if (currentSession && currentResolved && target.ownerPlacementId && target.childStepPath?.length) {
-      const rel = getRelativeStepsInActiveGroupEdit(
-        currentResolved,
-        target.ownerPlacementId,
-        target.childStepPath,
-      )
-      if (rel !== null && rel.length > 0) {
-        updateActiveGroupEdit({
-          ...currentSession,
-          pendingChildPatches: {
-            ...currentSession.pendingChildPatches,
-            [node.nodeId]: payload,
-          },
-        })
-        setEditingTarget(null)
-        return
+  const submitEdit = useCallback(async (key: string, action: EditCommitAction, payload?: BlockEditPayload) => {
+    const entry = edits.get(key)
+    if (!entry?.before || busy) return
+    if (hasOpenParent(edits, key)) {
+      setEdits(closeEdit(edits, key, 'stage'))
+      return
+    }
+    const { target } = entry
+    if (target.insertion) {
+      const { at, node } = target.insertion
+      if (at.kind === 'groupSeam' && !confirmEdit(at.ownerPlacementId, at.containerPath, action, true)) return
+      const nodeId = 'n_' + crypto.randomUUID().slice(0, 8)
+      const create = {
+        type: 'node.create', id: nodeId, kind: node.kind,
+        ...(node.pinned ? { pinned: true } : {}),
+        ...(payload ?? buildPayloadFromFields(entry.fields.read(), node)),
       }
+      const insert = at.kind === 'topSeam'
+        ? { type: 'placement.insertAfter', afterPlacementId: at.afterPlacementId, nodeId, mode: action.mode }
+        : { type: 'group.insertChild', ownerPlacementId: at.ownerPlacementId, containerPath: at.containerPath,
+            targetIndex: at.targetIndex, nodeId, mode: action.mode }
+      const result = await runMutation(() => applyContextOps(sessionId, [create, insert], { expectedRevision: target.baseRevision }))
+      if (result) setState(result.state)
+      return result
     }
-
-    const pid = target.placementId ?? target.ownerPlacementId
+    const pid = target.ownerPlacementId ?? target.placementId
     if (!pid) return
-    if (!confirmEdit(pid, target.childStepPath ?? [], action)) return
-
-    const res = await applyOp(
-      {
-        type: 'placement.editAction',
-        placementId: pid,
-        ...(target.childStepPath?.length ? { path: target.childStepPath } : {}),
-        mode: action.mode,
-        title: payload.title,
-        ...(payload.text !== undefined ? { text: payload.text } : {}),
-        ...(payload.reasoning !== undefined ? { reasoning: payload.reasoning } : {}),
-        ...(payload.managed !== undefined ? { managed: payload.managed } : {}),
-        ...(payload.fileRef !== undefined ? { fileRef: payload.fileRef } : {}),
-        ...(payload.stepId !== undefined ? { stepId: payload.stepId } : {}),
-        ...(payload.toolPair !== undefined ? { toolPair: payload.toolPair } : {}),
-        ...(payload.toolExchange !== undefined ? { toolExchange: payload.toolExchange } : {}),
-        ...(payload.messageRole !== undefined ? { messageRole: payload.messageRole } : {}),
-      },
-      { expectedRevision: target.baseRevision },
-    )
-    if (!res) return
-    setEditingTarget(null)
-    if (action.triggerRun) {
-      await startAgentRun(action.mode === 'branch' ? 'branch' : 'edit', {
-        expectedCursorId: extractCursorIdFromState(res.state),
-        expectedRevision: res.state.revision,
-      })
-    } else if (action.mode === 'branch') {
-      showToast('已切换到新分支')
-    } else if (action.mode === 'cloneBranch') {
-      showToast('已复制并切换到新分支')
+    let node = committedItems.find(item => item.node.placementId === pid)?.node
+    let currentKey = rootKey(pid)
+    const path = target.childStepPath ?? []
+    for (const step of path) {
+      node = node?.children?.[step.index]
+      if (!node) break
+      currentKey = childKey(currentKey, node, step.index)
     }
-  }, [applyOp, confirmEdit, showToast, startAgentRun, updateActiveGroupEdit])
-
-  // U1 / U14: Top-level & nested sub-group draft commit (Contract 3.2)
-  const handleCommitGroupDraft = useCallback(async (
-    target: GroupDraftCommitTarget,
-    action: EditCommitAction,
-    draft: GroupDraftNode,
-  ): Promise<boolean> => {
-    const pid = target.kind === 'groupChild' ? target.ownerPlacementId : target.placementId
-    if (!confirmEdit(pid, target.kind === 'groupChild' ? target.path : [], action)) return false
-    const res = await applyOp(
-      {
-        type: 'group.commitDraft',
-        ...(target.kind === 'groupChild' ? { ownerPlacementId: pid, path: target.path } : { placementId: pid }),
-        mode: action.mode,
-        draft,
-      },
-      { expectedRevision: target.baseRevision },
-    )
-    if (!res) return false
-    setEditingTarget(null)
-    if (action.triggerRun) {
-      await startAgentRun(action.mode === 'branch' ? 'branch' : 'edit', {
-        expectedCursorId: extractCursorIdFromState(res.state),
-        expectedRevision: res.state.revision,
-      })
-    } else if (action.mode === 'branch') {
-      showToast('已切换到新分支')
-    } else if (action.mode === 'cloneBranch') {
-      showToast('已复制并切换到新分支')
+    if (!node || currentKey !== key || (path.length && node.nodeId !== target.nodeId)) {
+      showToast('编辑位置已变化，请重新打开对应片段')
+      return
     }
-    return true
-  }, [applyOp, confirmEdit, showToast, startAgentRun])
-
-  const handleChangeActiveGroupTitle = useCallback((nextTitle: string) => {
-    const session = activeGroupEditRef.current
-    if (!session) return
-    updateActiveGroupEdit({
-      ...session,
-      title: nextTitle,
-    })
-  }, [updateActiveGroupEdit])
-
-  const handleChangeSubgroupTitle = useCallback((subgroupNodeId: string, nextTitle: string) => {
-    const session = activeGroupEditRef.current
-    if (!session) return
-    updateActiveGroupEdit({
-      ...session,
-      pendingSubgroupTitles: {
-        ...session.pendingSubgroupTitles,
-        [subgroupNodeId]: nextTitle,
-      },
-    })
-  }, [updateActiveGroupEdit])
-
-  const handleCancelGroupEdit = useCallback(() => {
-    const resolved = resolvedActiveGroupRef.current
-    const curEdit = editingTargetRef.current
-    if (
-      resolved
-      && curEdit
-      && getRelativeStepsInActiveGroupEdit(resolved, curEdit.ownerPlacementId, curEdit.childStepPath) !== null
-    ) {
-      setEditingTarget(null)
-    }
-    groupChildLivePayloadGetterRef.current = null
-    setInlineEditingSubgroupKey(null)
-    updateActiveGroupEdit(null)
-  }, [updateActiveGroupEdit])
-
-  const handleCommitActiveGroupEdit = useCallback(async (action: EditCommitAction) => {
-    const latestSession = flushOpenGroupChildEdit()
-    const latestResolved = resolvedActiveGroupRef.current
-    if (!latestSession || !latestResolved) return
-    const overlaid = applyGroupEditOverlay(
-      latestResolved.containerNode,
-      latestSession.title,
-      latestSession.pendingChildPatches,
-      latestSession.pendingSubgroupTitles,
-    )
-    const draft = buildGroupDraftFromNode(overlaid)
-    const commitTarget: GroupDraftCommitTarget = latestSession.insideGroup
+    if (!confirmEdit(pid, path, action)) return
+    const op = target.isGroup
       ? {
-          kind: 'groupChild',
-          ownerPlacementId: latestResolved.ownerItem.node.placementId!,
-          path: latestResolved.containerStepPath,
-          baseRevision: state.revision,
+          type: 'group.commitDraft', mode: action.mode,
+          ...(path.length ? { ownerPlacementId: pid, path } : { placementId: pid }),
+          draft: buildGroupDraftFromNode(projectDraft(edits, key, node, true)),
         }
       : {
-          kind: 'placement',
-          placementId: latestResolved.ownerItem.node.placementId!,
-          baseRevision: state.revision,
+          type: 'placement.editAction', mode: action.mode, placementId: pid,
+          ...(path.length ? { path } : {}),
+          ...(payload ?? buildPayloadFromFields(entry.fields.read(), node)),
         }
-    const committed = await handleCommitGroupDraft(commitTarget, action, draft)
-    if (committed) {
-      groupChildLivePayloadGetterRef.current = null
-      setInlineEditingSubgroupKey(null)
-      updateActiveGroupEdit(null)
-    }
-  }, [flushOpenGroupChildEdit, handleCommitGroupDraft, state.revision, updateActiveGroupEdit])
+    return applyOp(op, { expectedRevision: target.isGroup ? state.revision : target.baseRevision })
+  }, [edits, busy, committedItems, confirmEdit, applyOp, state.revision, showToast, sessionId, runMutation, setState])
 
-  const handleExpandChildToTopGroup = useCallback((
-    ownerPlacementId: string,
-    childStepPath: readonly ChildStepRef[],
-    payload: BlockEditPayload,
-    baseRevision: number,
-  ) => {
-    if (baseRevision !== state.revision) {
-      showToast(t('contextOs.expandGroupStale'))
-      return
+  const handleCommitEdit = useCallback(async (key: string, action: EditCommitAction, payload?: BlockEditPayload) => {
+    const res = await submitEdit(key, action, payload)
+    if (!res) return
+    setEdits(prev => closeEdit(prev, key, 'commit'))
+    if (action.triggerRun) {
+      await startAgentRun(action.mode === 'branch' ? 'branch' : 'edit', {
+        expectedCursorId: extractCursorIdFromState(res.state),
+        expectedRevision: res.state.revision,
+      })
+    } else if (action.mode === 'branch') {
+      showToast('已切换到新分支')
+    } else if (action.mode === 'cloneBranch') {
+      showToast('已复制并切换到新分支')
     }
-    const ownerItem = committedItems.find((it) => it.node.placementId === ownerPlacementId)
-    if (!ownerItem || ownerItem.node.kind !== 'container') {
-      showToast(t('contextOs.expandGroupStale'))
-      return
-    }
-    const matchedChild = resolveChildAtPath(ownerItem.node, childStepPath)
-    if (!matchedChild) {
-      showToast(t('contextOs.expandGroupStale'))
-      return
-    }
-
-    // Ensure the top-level group and every intermediate nested sub-group along childStepPath are expanded.
-    const keysToExpand: string[] = [makeBlockCollapseKey(ownerItem.node, false)]
-    for (let depth = 0; depth < childStepPath.length - 1; depth += 1) {
-      const prefix = childStepPath.slice(0, depth + 1)
-      const ancestor = resolveChildAtPath(ownerItem.node, prefix)
-      if (ancestor) {
-        keysToExpand.push(makeBlockCollapseKey(ancestor, true, ownerPlacementId, prefix))
-      }
-    }
-    setCollapsedMap((prev) => {
-      const next = { ...prev }
-      for (const k of keysToExpand) next[k] = false
-      return next
-    })
-    setEditingTarget(null)
-    setSelectedIdentity(null)
-    setShiftAnchor(null)
-    setSeamAnchor(null)
-    setInlineEditingSubgroupKey(null)
-    groupChildLivePayloadGetterRef.current = null
-    updateActiveGroupEdit({
-      targetNodeId: ownerItem.node.nodeId,
-      ownerPlacementId: ownerItem.node.placementId!,
-      containerStepPath: [],
-      insideGroup: false,
-      title: ownerItem.node.title,
-      pendingChildPatches: {
-        [matchedChild.nodeId]: payload,
-      },
-      pendingSubgroupTitles: {},
-    })
-  }, [committedItems, showToast, state.revision, t, updateActiveGroupEdit])
+  }, [submitEdit, showToast, startAgentRun])
 
   // U7: Top-level & nested sub-group ungroup (Contract 3.2)
   const sharedStrategy = useCallback((pid: string): CrossBranchDeleteStrategy | null => {
@@ -1456,7 +975,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       readonly state: ChatFlowContextOsProps['state']
     },
     meta: {
-      readonly toastKind: 'single' | 'forceSingle' | 'batch'
+      readonly toastKind: 'single' | 'batch'
       readonly totalCount: number
       readonly pinnedCount: number
       readonly strategy: CrossBranchDeleteStrategy
@@ -1468,10 +987,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
     if (meta.strategy === 'branchAndDelete') {
       showToast('已分叉并删除所选内容')
-      return
-    }
-    if (meta.toastKind === 'forceSingle') {
-      showToast('已删除钉住片段')
       return
     }
     if (meta.toastKind === 'batch') {
@@ -1489,7 +1004,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     readonly placementIds: readonly string[]
     readonly respectPinned: boolean
     readonly expectedRevision: number
-    readonly toastKind: 'single' | 'forceSingle' | 'batch'
+    readonly toastKind: 'single' | 'batch'
     readonly totalCount: number
     readonly pinnedCount: number
   }): Promise<void> => {
@@ -1632,38 +1147,27 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }, [applyOp, committedItems, state.revision])
 
   const handleDeletePlacement = useCallback((pid: string, node: ChainNodeView) => {
-    if (hasPinnedRecursiveView(node)) {
-      setPendingForceDelete({
-        kind: 'placement',
-        placementId: pid,
-        node,
-        baseRevision: state.revision,
-      })
+    if (deleteSkipsPinned && hasPinnedRecursiveView(node)) {
+      showToast('已跳过钉住的片段')
       return
     }
     void executeTopLevelDelete({
       placementIds: [pid],
-      respectPinned: true,
+      respectPinned: deleteSkipsPinned,
       expectedRevision: state.revision,
       toastKind: 'single',
       totalCount: 1,
       pinnedCount: 0,
     })
-  }, [executeTopLevelDelete, state.revision])
+  }, [executeTopLevelDelete, state.revision, deleteSkipsPinned, showToast])
 
   const handleDeleteGroupChild = useCallback((
     ownerPlacementId: string,
     path: readonly ChildStepRef[],
     node: ChainNodeView,
   ) => {
-    if (hasPinnedRecursiveView(node)) {
-      setPendingForceDelete({
-        kind: 'groupChild',
-        ownerPlacementId,
-        path,
-        node,
-        baseRevision: state.revision,
-      })
+    if (deleteSkipsPinned && hasPinnedRecursiveView(node)) {
+      showToast('已跳过钉住的片段')
       return
     }
     const strategy = sharedStrategy(ownerPlacementId)
@@ -1674,41 +1178,11 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         ...(strategy === 'requireConfirm' ? {} : { crossBranchStrategy: strategy }),
         ownerPlacementId,
         path,
-        respectPinned: true,
+        respectPinned: deleteSkipsPinned,
       },
       { expectedRevision: state.revision },
     )
-  }, [applyOp, sharedStrategy, state.revision])
-
-  const handleConfirmForceDelete = useCallback(async () => {
-    if (!pendingForceDelete) return
-    const target = pendingForceDelete
-    setPendingForceDelete(null)
-    if (target.kind === 'placement') {
-      await executeTopLevelDelete({
-        placementIds: [target.placementId],
-        respectPinned: false,
-        expectedRevision: target.baseRevision,
-        toastKind: 'forceSingle',
-        totalCount: 1,
-        pinnedCount: 1,
-      })
-    } else {
-      const strategy = sharedStrategy(target.ownerPlacementId)
-      if (!strategy) return
-      const res = await applyOp(
-        {
-          type: 'group.removeChild',
-          ...(strategy === 'requireConfirm' ? {} : { crossBranchStrategy: strategy }),
-          ownerPlacementId: target.ownerPlacementId,
-          path: target.path,
-          respectPinned: false,
-        },
-        { expectedRevision: target.baseRevision },
-      )
-      if (res) showToast('已从组中删除钉住片段')
-    }
-  }, [pendingForceDelete, executeTopLevelDelete, applyOp, showToast, sharedStrategy])
+  }, [applyOp, sharedStrategy, state.revision, deleteSkipsPinned, showToast])
 
   // U7: Solidify selection into a top-level group or nested sub-group (Contract 3.2)
   const handleSolidifySelection = useCallback(() => {
@@ -1785,30 +1259,29 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }, [])
 
   // U7: Batch delete for both root placements and nested container children (Contract 3.2)
-  const handleBatchDeleteSelection = useCallback(() => {
+  const deleteSelection = useCallback((sel: typeof activeSelection) => {
     setTempGroupPreview(null)
-    if (!activeSelection) return
-    const sel = activeSelection
+    if (!sel) return
     const totalCount = sel.nodes.length
-    const pinnedNodesCount = sel.nodes.filter((n) => hasPinnedRecursiveView(n)).length
+    const pinnedNodesCount = deleteSkipsPinned ? sel.nodes.filter(hasPinnedRecursiveView).length : 0
 
-    if ('placementIds' in sel) {
-      const { placementIds, pinnedCount: placementPinnedCount } = resolveRootDeleteSources(state, sel.nodes)
+    if (sel.placementIds) {
+      const placementIds = sel.placementIds
       if (placementIds.length === 0) {
         setActionError('选区没有当前分支中可删除的存活原文，请先刷新上下文')
         return
       }
-      if (placementPinnedCount >= placementIds.length) {
+      if (pinnedNodesCount >= placementIds.length) {
         showToast(`所选 ${placementIds.length} 项均已钉住，已全部跳过`)
         return
       }
       void executeTopLevelDelete({
         placementIds,
-        respectPinned: true,
+        respectPinned: deleteSkipsPinned,
         expectedRevision: sel.baseRevision,
         toastKind: 'batch',
         totalCount: placementIds.length,
-        pinnedCount: placementPinnedCount,
+        pinnedCount: pinnedNodesCount,
       })
       return
     }
@@ -1827,7 +1300,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         ownerPlacementId: sel.scope.ownerPlacementId,
         containerPath: sel.scope.containerPath,
         childSteps: sel.childSteps,
-        respectPinned: true,
+        respectPinned: deleteSkipsPinned,
       },
       { expectedRevision: sel.baseRevision },
     ).then((res) => {
@@ -1841,7 +1314,9 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         showToast(`已从组内删除 ${removed} 项`)
       }
     })
-  }, [sharedStrategy, activeSelection, applyOp, executeTopLevelDelete, showToast, state])
+  }, [sharedStrategy, deleteSkipsPinned, applyOp, executeTopLevelDelete, showToast])
+
+  const handleBatchDeleteSelection = useCallback(() => deleteSelection(activeSelection), [activeSelection, deleteSelection])
 
   // Scoped seam drag-selection using rAF-throttled latest clientY midpoint lookup, clamped to current scope
   const computeSeamFromClientY = useCallback((scope: SelectionScope, clientY: number): number => {
@@ -1948,24 +1423,55 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     }
   }, [committedItems, computeSeamFromClientY, selectRangeInScope, buildShiftAnchor])
 
+  const sideRange = useCallback((scope: SelectionScope, seamIdx: number, side: 'above' | 'below') => {
+    const length = scope.kind === 'root' ? committedItems.length : resolveScopeNodes(committedItems, scope)?.length
+    if (!length) return null
+    let start = side === 'above' ? 0 : seamIdx
+    const end = side === 'above' ? seamIdx - 1 : length - 1
+    if (scope.kind === 'root' && side === 'above') {
+      while (start < seamIdx) {
+        const kind = committedItems[start]?.node.kind
+        if (kind !== 'system' && kind !== 'runtime-context') break
+        start++
+      }
+      if (start === seamIdx) start = 0
+    }
+    return end < start ? null : { start, end }
+  }, [committedItems])
+
+  const deletePreview = useMemo(() => {
+    if (!hoveredSeam?.deleteSide || !editable || busy || loading) return null
+    const { scope, scopeKey, seamIndex, deleteSide } = hoveredSeam
+    const range = sideRange(scope, seamIndex, deleteSide)
+    if (!range) return null
+    // A group range touching frozen slots or its summary cannot be deleted.
+    if (scope.kind !== 'root' && !resolveSelection(rangeIdentity(scope, range.start, range.end) ?? null)) return null
+    return { scopeKey, ...range }
+  }, [hoveredSeam, editable, busy, loading, sideRange, rangeIdentity, resolveSelection])
+
+  const handleDeleteSide = useCallback((scope: SelectionScope, seamIdx: number, side: 'above' | 'below') => {
+    if (!editable || busy || loading) return
+    const range = sideRange(scope, seamIdx, side)
+    if (!range) return
+    const selection = resolveSelection(rangeIdentity(scope, range.start, range.end) ?? null)
+    if (!selection) {
+      showToast('该范围包含无法直接删除的片段')
+      return
+    }
+    deleteSelection(selection)
+  }, [editable, busy, loading, sideRange, rangeIdentity, resolveSelection, deleteSelection, showToast])
+
   const handleSelectAbove = useCallback((scope: SelectionScope, seamIdx: number) => {
     if (!editable || seamIdx <= 0) return
     const nodes = resolveScopeNodes(committedItems, scope)
     if (!nodes || nodes.length === 0) return
-    let startIdx = 0
-    if (scope.kind === 'root') {
-      while (
-        startIdx < seamIdx
-        && (nodes[startIdx]?.kind === 'system' || nodes[startIdx]?.kind === 'runtime-context')
-      ) {
-        startIdx += 1
-      }
-      if (startIdx >= seamIdx) startIdx = 0
-    }
-    selectRangeInScope(scope, startIdx, Math.min(nodes.length - 1, seamIdx - 1))
+    const range = sideRange(scope, seamIdx, 'above')
+    if (!range) return
+    const startIdx = range.start
+    selectRangeInScope(scope, startIdx, range.end)
     setShiftAnchor(buildShiftAnchor(scope, selectionScopeKey(scope), nodes[startIdx], startIdx))
     setSeamAnchor(null)
-  }, [editable, committedItems, selectRangeInScope, buildShiftAnchor])
+  }, [editable, committedItems, sideRange, selectRangeInScope, buildShiftAnchor])
 
   const handleSelectBelow = useCallback((scope: SelectionScope, seamIdx: number) => {
     if (!editable) return
@@ -2074,22 +1580,23 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (pendingCrossBranchDelete) { setPendingCrossBranchDelete(null); return }
-        if (pendingForceDelete) { setPendingForceDelete(null); return }
         if (summarizeTarget) { setSummarizeTarget(null); return }
         if (tracesOpen) { setTracesOpen(false); return }
-        if (editingTarget) { setEditingTarget(null); return }
-        if (inlineEditingSubgroupKey) { setInlineEditingSubgroupKey(null); return }
-        if (activeGroupEdit) { handleCancelGroupEdit(); return }
+        const latest = Array.from(edits).reverse().find(([, entry]) => entry.before)
+        if (latest && !busy) { handleCancelEdit(latest[0]); return }
         if (selectedIdentity) { setSelectedIdentity(null); setShiftAnchor(null); setSeamAnchor(null); return }
       }
       if (isEditableElement(e.target)) return
       const mod = e.ctrlKey || e.metaKey
       if (!mod) return
       const key = e.key.toLowerCase()
-      if (key === 'enter' && activeGroupEdit && !editingTarget && !busy) {
-        e.preventDefault()
-        void handleCommitActiveGroupEdit({ mode: 'save', triggerRun: false })
-        return
+      if (key === 'enter' && edits.size && !busy) {
+        const latest = Array.from(edits).reverse().find(([, entry]) => entry.before)
+        if (latest) {
+          e.preventDefault()
+          void handleCommitEdit(latest[0], { mode: 'save', triggerRun: false })
+          return
+        }
       }
       if (key === 'c' && activeSelection) {
         const nativeSel = window.getSelection()?.toString().trim()
@@ -2161,41 +1668,15 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       window.removeEventListener('paste', onPaste)
     }
   }, [
-    pendingCrossBranchDelete, pendingForceDelete, summarizeTarget, tracesOpen,
-    editingTarget, inlineEditingSubgroupKey,
-    activeGroupEdit, busy, selectedIdentity, activeSelection, editable,
+    pendingCrossBranchDelete, summarizeTarget, tracesOpen,
+    edits, busy, selectedIdentity, activeSelection, editable,
     state.undoRedo.canUndo, state.undoRedo.canRedo, hoveredSeam, seamAnchor, committedItems,
-    handleCopyNodes, handleCancelGroupEdit, handleCommitActiveGroupEdit,
+    handleCopyNodes, handleCancelEdit, handleCommitEdit,
     runMutation, sessionId, setState, showToast, pasteBlocksAtTarget,
   ])
 
-  const groupEditControl = useMemo<GroupEditControl | null>(() => {
-    if (!activeGroupEdit || !resolvedActiveGroup) return null
-    return {
-      occurrenceKey: resolvedActiveGroup.occurrenceKey,
-      ownerPlacementId: resolvedActiveGroup.ownerItem.node.placementId!,
-      containerStepPath: resolvedActiveGroup.containerStepPath,
-      insideGroup: activeGroupEdit.insideGroup,
-      title: activeGroupEdit.title,
-      onChangeTitle: handleChangeActiveGroupTitle,
-      onCommit: (action) => { void handleCommitActiveGroupEdit(action) },
-      onCancel: handleCancelGroupEdit,
-      livePayloadGetterRef: groupChildLivePayloadGetterRef,
-      inlineEditingSubgroupKey,
-      onChangeSubgroupTitle: handleChangeSubgroupTitle,
-      onCloseInlineSubgroupTitle: () => setInlineEditingSubgroupKey(null),
-    }
-  }, [
-    activeGroupEdit,
-    resolvedActiveGroup,
-    handleChangeActiveGroupTitle,
-    handleCommitActiveGroupEdit,
-    handleCancelGroupEdit,
-    inlineEditingSubgroupKey,
-    handleChangeSubgroupTitle,
-  ])
-
   const isRootDragActive = seamDrag?.active === true && seamDrag.scopeKey === 'root'
+  const windowed = shouldWindowBlocks(committedItems.length)
   const rootDragLo = isRootDragActive ? Math.min(seamDrag.startSeam, seamDrag.currentSeam) : -1
   const rootDragHi = isRootDragActive ? Math.max(seamDrag.startSeam, seamDrag.currentSeam) : -1
 
@@ -2206,16 +1687,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }
 
   const selectionLayoutVersion = `${state.revision}:${reconciledItems.length}:${Object.keys(collapsedMap).length}`
-
-  const forceDeleteDescription = useMemo(() => {
-    if (!pendingForceDelete) return ''
-    const { node } = pendingForceDelete
-    const pinnedTotal = countPinnedRecursiveView(node)
-    if (node.kind === 'container') {
-      return `分组「${node.title || '分组'}」包含 ${pinnedTotal} 项已钉住的内容。确定要强制删除整个分组吗？`
-    }
-    return `片段「${node.title || node.kind}」已钉住。确定要强制删除吗？`
-  }, [pendingForceDelete])
 
   const rootSelection = useMemo(
     () =>
@@ -2276,17 +1747,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     const startIdx = effectiveMatched[0]!
     const endIdx = effectiveMatched[effectiveMatched.length - 1]!
 
-    // Keep single-focus cleanliness: close any open single-block inline editor when selecting a flow range
-    setEditingTarget(null)
-    setInlineEditingSubgroupKey(null)
-    if (
-      activeGroupEditRef.current
-      && Object.keys(activeGroupEditRef.current.pendingChildPatches).length === 0
-      && Object.keys(activeGroupEditRef.current.pendingSubgroupTitles).length === 0
-    ) {
-      updateActiveGroupEdit(null)
-    }
-
     const rootScope: SelectionScope = { kind: 'root' }
     selectRangeInScope(rootScope, startIdx, endIdx)
     setShiftAnchor(buildShiftAnchor(rootScope, 'root', committedItems[startIdx]?.node, startIdx))
@@ -2313,7 +1773,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     summarizeTarget,
     selectRangeInScope,
     buildShiftAnchor,
-    updateActiveGroupEdit,
   ])
 
   useEffect(() => {
@@ -2357,7 +1816,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }, [setSelection, setActionPreview])
 
   const openCompression = useCallback(() => {
-    if (!activeSelection) return
+    if (!activeSelection || summarizeTarget) return
     const { scope, nodes, start } = activeSelection
     const selection = scope.kind === 'root'
       ? { placementIds: nodes.map(node => node.placementId!) }
@@ -2365,12 +1824,16 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           childSteps: nodes.map((node, i) => ({ index: start + i, expectedNodeId: node.nodeId })) }
     setSummarizeTarget({ selection, baseRevision: state.revision })
     setSelectedIdentity(null)
-  }, [activeSelection, state.revision])
+  }, [activeSelection, state.revision, summarizeTarget])
 
 
   return (
     <div
       ref={rootRef}
+      onBlurCapture={e => {
+        const saved = bookmark(e.target)
+        if (saved) lastFocus.current = saved
+      }}
       className={css.flowRoot}
       data-context-os-flow="true"
       data-context-flow-root="true"
@@ -2418,6 +1881,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           startIndex={rootSelection.start}
           endIndex={rootSelection.end}
           count={rootSelection.nodes.length}
+          deleteSkipsPinned={deleteSkipsPinned}
           pinnedCount={rootSelection.pinnedCount}
           allSelectedDirectlyPinned={rootSelection.allSelectedDirectlyPinned}
           busy={busy}
@@ -2484,7 +1948,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               : null
 
           const afterPid = idx === 0 ? null : findPrevPlacementId(committedItems, idx)
-           const itemKey = item.occurrenceKey
+          const itemKey = item.occurrenceKey
 
           const topLevelForkId =
             item.node.siblings && item.node.siblings.total > 1
@@ -2507,7 +1971,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
             )
           }
 
-          rowElements.push(
+          const renderBlock = () => (
             <ContextBlock
               key={itemKey}
               sessionId={sessionId}
@@ -2539,12 +2003,11 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               loadImage={loadImage}
               collapsedMap={collapsedMap}
               onSetCollapsed={handleSetCollapsed}
-              editingTarget={editingTarget}
-              groupEdit={groupEditControl}
+              editKey={rootKey(item.node.placementId ?? itemKey)}
+              edits={edits}
               onStartEdit={handleStartEdit}
-              onCancelEdit={() => setEditingTarget(null)}
-              onCommitSingleEdit={handleCommitSingleEdit}
-              onExpandChildToTopGroup={handleExpandChildToTopGroup}
+              onCancelEdit={handleCancelEdit}
+              onCommitEdit={handleCommitEdit}
               selectedPosition={selPos}
               dragSelecting={inDrag}
               jumpFlashing={jumpFlashId !== null && item.node.placementId === jumpFlashId}
@@ -2556,14 +2019,16 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               hoveredSeam={hoveredSeam}
               seamAnchor={seamAnchor}
               seamDragState={seamDrag}
-              onHoverSeam={setHoveredSeam}
+              onHoverSeam={handleHoverSeam}
+              deletePreview={deletePreview}
               onSeamDragStart={handleSeamDragStart}
               onSeamPointerMove={handleSeamPointerMove}
               onSeamPointerEnd={handleSeamPointerEnd}
               onSeamClick={handleSeamClick}
+              deleteSkipsPinned={deleteSkipsPinned}
+              onDeleteSide={handleDeleteSide}
               onSelectAbove={handleSelectAbove}
               onSelectBelow={handleSelectBelow}
-              onInsertAtSeam={(target, kind) => void handleInsertAtSeam(target, kind)}
               onPasteAtSeam={(target) => void handlePasteAtSeam(target)}
               onDragSourceStart={(src) => { dragSourceRef.current = src }}
               onDragSourceEnd={() => { dragSourceRef.current = null }}
@@ -2586,10 +2051,31 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               onCopySelection={handleCopySelection}
               onBatchDeleteSelection={handleBatchDeleteSelection}
               onClearSelection={handleClearSelection}
-            />,
+            />
           )
+          const pid = item.node.placementId
+          const editing = pid !== undefined && editingOwners.has(pid)
+          const jumping = pid !== undefined && (pid === pendingScrollPlacementId || pid === jumpFlashId)
+          const selectionEdge = selPos === 'first' || selPos === 'last' || selPos === 'single'
+          rowElements.push(windowed ? (
+            <WindowedBlock key={itemKey} node={item.node} occurrenceKey={itemKey} index={idx}
+              turn={turnByOccurrenceKey?.get(itemKey)} initial={idx >= committedItems.length - 32}
+              retain={editing || jumping || selectionEdge}>
+              {renderBlock}
+            </WindowedBlock>
+          ) : renderBlock())
           return rowElements
         })}
+
+        {state.continuations && (
+          <InlineBranchRow
+            forkPlacementId={state.continuations.parentId ?? '__root__'}
+            items={state.continuations.items}
+            activeIndex={-1}
+            disabled={busy || loading}
+            onSelectTip={handleFallbackSwitchBranch}
+          />
+        )}
 
         {summarizeTarget && (
           <InlineCompressEditor sessionId={sessionId} busy={busy} selection={summarizeTarget.selection}
@@ -2668,26 +2154,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
              。
           </p>
         </Modal>
-      )}
-
-      {pendingForceDelete !== null && (
-        <Modal
-          open
-          onClose={() => setPendingForceDelete(null)}
-          closeLabel={t('close')}
-          title="删除已钉住的内容"
-          description={forceDeleteDescription}
-          footer={(
-            <>
-              <Button variant="outline" onClick={() => setPendingForceDelete(null)}>
-                取消
-              </Button>
-              <Button variant="primary" disabled={busy} onClick={() => void handleConfirmForceDelete()}>
-                确认删除
-              </Button>
-            </>
-          )}
-        />
       )}
 
       {tracesOpen && <RunTraceDrawer sessionId={sessionId} onClose={() => setTracesOpen(false)} />}

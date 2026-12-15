@@ -302,8 +302,7 @@ describe('ContextOS R2 UI architecture', () => {
       fireEvent.click(userPrimary)
       expect(onCommit).toHaveBeenLastCalledWith({ mode: 'branch', triggerRun: true }, expect.any(Object))
 
-      // Open upper menu on user right column via ArrowUp -> shows 复制并分支 & 分支
-      fireEvent.keyDown(userPrimary, { key: 'ArrowUp' })
+      fireEvent.keyDown(userPrimary, { key: 'ArrowDown' })
       expect(screen.getByRole('menuitem', { name: /复制并分支/ })).toBeTruthy()
       fireEvent.click(screen.getByRole('menuitem', { name: /⑂ 分支/ }))
       expect(onCommit).toHaveBeenLastCalledWith({ mode: 'branch', triggerRun: false }, expect.any(Object))
@@ -322,7 +321,7 @@ describe('ContextOS R2 UI architecture', () => {
       const asstPrimary = screen.getByRole('button', { name: '分支' })
       fireEvent.click(asstPrimary)
       expect(onCommit).toHaveBeenLastCalledWith({ mode: 'branch', triggerRun: false }, expect.any(Object))
-      fireEvent.keyDown(asstPrimary, { key: 'ArrowUp' })
+      fireEvent.keyDown(asstPrimary, { key: 'ArrowDown' })
       fireEvent.click(screen.getByRole('menuitem', { name: /分支生成/ }))
       expect(onCommit).toHaveBeenLastCalledWith({ mode: 'branch', triggerRun: true }, expect.any(Object))
 

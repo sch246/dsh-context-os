@@ -1,6 +1,8 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { ReactElement } from 'react'
-import css from './context-os/ContextOS.module.css'
+import { useSyncExternalStore, type ReactElement } from 'react'
+import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { DefaultPinSettingsProps } from './DefaultPinSettings.tsx'
+import css from './ContextSettings.module.css'
 
 export type SupplementalHandleVisibility = 'hover' | 'always'
 
@@ -11,25 +13,19 @@ export function createHandleVisibilityPreference() {
   })
 }
 
-export interface HandleVisibilitySettingProps {
-  readonly useVisibility: <T>(selector: (value: SupplementalHandleVisibility) => T) => T
-  readonly setVisibility: (value: SupplementalHandleVisibility) => void
-}
+export type VisibilityPreference = ReturnType<typeof createHandleVisibilityPreference>
 
-/** A single additive preference row in the host General settings page. */
-export function HandleVisibilitySetting({ useVisibility, setVisibility }: HandleVisibilitySettingProps): ReactElement {
-  const visibility = useVisibility((value) => value)
-  return (
-    <label className={css.handleVisibilitySetting}>
-      <span>ContextOS 把手</span>
-      <select
-        aria-label="ContextOS 把手显示方式"
-        value={visibility === 'always' ? 'always' : 'hover'}
-        onChange={(event) => setVisibility(event.currentTarget.value === 'always' ? 'always' : 'hover')}
-      >
-        <option value="hover">悬浮才显示</option>
-        <option value="always">始终显示</option>
-      </select>
-    </label>
-  )
+export function HandleVisibilitySetting({ preference, t }: {
+  preference: VisibilityPreference
+  t: DefaultPinSettingsProps['t']
+}): ReactElement {
+  const visibility = useSyncExternalStore(preference.subscribe, preference.getSnapshot)
+  return <div className={css.row}>
+    <div>
+      {t('handles')}
+      <p className={css.hint}>{t('handlesHint')}</p>
+    </div>
+    <Switch label={t('handles')} checked={visibility === 'always'}
+      onChange={always => preference.set(always ? 'always' : 'hover')} />
+  </div>
 }

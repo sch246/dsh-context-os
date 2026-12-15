@@ -1110,11 +1110,11 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
     })
   })
 
-  it('R2: isolates shared-ancestor save edits, implements atomic group.removeChild, pinned removeRange meta/override, user reasoning cleanup, and cloned origin', () => {
+  it('R2: saves shared ancestors in place, removes group children atomically, protects pins and cleans up reasoning', () => {
     withTempDir((dir) => {
       const store = ContextWorkspaceStore.create(dir)
 
-      // 1. Shared ancestor placement.editAction(save) & group.commitDraft(save) MUST NOT pollute sibling branch
+      // 1. Every continuation of the same placement sees a save.
       const nSys = store.applyOp({ type: 'node.create', kind: 'system', title: 'Sys', text: 'S' }).createdId!
       const pSys = store.applyOp({ type: 'placement.append', nodeId: nSys }).createdId!
       const nSharedUser = store.applyOp({
@@ -1131,28 +1131,29 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
       const nA2 = store.applyOp({ type: 'node.create', kind: 'assistant', title: 'A2', text: 'Branch 2 reply' }).createdId!
       const pA2 = store.applyOp({ type: 'placement.branch', fromPlacementId: pShared, nodeId: nA2, moveCursor: false }).createdId!
 
-      // Active cursor is pA1 (Branch 1). Save-editing shared ancestor pShared must isolate Branch 1!
+      const before = store.getGraph()
       const savedPid = store.applyOp({
-        type: 'placement.editAction',
-        placementId: pShared,
-        mode: 'save',
-        text: 'Edited only on Branch 1',
+        type: 'placement.editAction', placementId: pShared, mode: 'save', text: 'Edited shared prompt',
       }).createdId!
-      assert.notEqual(savedPid, pShared)
-      assert.deepEqual(
-        store.materialize().messages.map((m) => m.content),
-        ['S', 'Edited only on Branch 1', 'Branch 1 reply'],
-      )
-      // Cloned node on Branch 1 is marked origin.cloned = true; original on Branch 2 stays cloned = undefined
-      const savedNodeId = store.getGraph().placements[savedPid]!.nodeId
-      assert.equal(store.getGraph().nodes[savedNodeId]!.origin?.cloned, true)
+      assert.equal(savedPid, pShared)
+      const checkBranches = (prompt: string) => {
+        const graph = store.getGraph()
+        assert.deepEqual(graph.placements, before.placements)
+        assert.deepEqual(graph.activeCursor, { kind: 'placement', placementId: pA1 })
+        for (const [placementId, reply] of [[pA1, 'Branch 1 reply'], [pA2, 'Branch 2 reply']] as const) {
+          assert.deepEqual(
+            store.materialize({ cursor: { kind: 'placement', placementId } }).messages.map(m => m.content),
+            ['S', prompt, reply],
+          )
+        }
+      }
+      checkBranches('Edited shared prompt')
       assert.equal(store.getGraph().nodes[nSharedUser]!.origin?.cloned, undefined)
-      // Branch 2 is 100% untouched!
-      assert.deepEqual(
-        store.materialize({ cursor: { kind: 'placement', placementId: pA2 } }).messages.map((m) => m.content),
-        ['S', 'Original shared prompt', 'Branch 2 reply'],
-      )
-      assert.ok(pSys && pA1)
+      assert.equal(store.undo(), true)
+      checkBranches('Original shared prompt')
+      assert.equal(store.redo(), true)
+      checkBranches('Edited shared prompt')
+      assert.ok(pSys)
 
       // 2. group.removeChild: nested removal, autoGroup stat recompute, CoW isolation, empty dissolution, pinned protection, undo
       const nCtx1 = store.applyOp({

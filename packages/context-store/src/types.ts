@@ -237,6 +237,8 @@ export type CanonicalMessage =
       originalCallId?: string
       name: string
       content: string
+      /** Rich result blocks validated against this exact tool call and body during materialization. */
+      contentBlocks?: unknown[]
       isError?: boolean
       nodeId: string
     }
@@ -445,12 +447,21 @@ export type ContextOp =
     }
   | {
       type: 'placement.insertAfter'
+      mode?: EditCommitMode
       /** Placement to insert immediately after, or null to insert at the very head of the active chain. */
       afterPlacementId: string | null
       nodeId: string
       label?: string
       /** If true (default), re-attaches the active chain continuation after the inserted placement. */
       keepTail?: boolean
+    }
+  | {
+      type: 'group.insertChild'
+      ownerPlacementId: string
+      containerPath: readonly ChildStepRef[]
+      targetIndex: number
+      nodeId: string
+      mode: EditCommitMode
     }
   | {
       type: 'placement.branch'

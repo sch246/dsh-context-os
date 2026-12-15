@@ -1080,7 +1080,7 @@ export function GlobalContextTreePanel({
     async (session: GlobalTreeSessionNode, node: GlobalTreePlacementNode, e: MouseEvent) => {
       e.stopPropagation()
       if (!session.capabilities.editable) return
-      if (node.pinned) {
+      if (payload?.deleteSkipsPinned && node.pinned) {
         showNotice('warn', '该节点已钉住，请先取消钉住再删除')
         return
       }
@@ -1090,7 +1090,7 @@ export function GlobalContextTreePanel({
         await applyContextOp(session.sessionId, {
           type: 'placement.removeRange',
           placementIds: [node.placementId],
-          respectPinned: true,
+          respectPinned: payload?.deleteSkipsPinned === true,
         })
         emitChanged(session.sessionId)
         await refresh()
@@ -1101,7 +1101,7 @@ export function GlobalContextTreePanel({
         setBusyKey(null)
       }
     },
-    [emitChanged, refresh, showNotice],
+    [emitChanged, refresh, showNotice, payload?.deleteSkipsPinned],
   )
 
   const normalizedQuery = query.trim().toLowerCase()
@@ -1321,7 +1321,7 @@ export function GlobalContextTreePanel({
                 type="button"
                 className="dsh-gtree-act-btn dsh-gtree-act-btn-danger"
                 disabled={isBusy}
-                title={node.pinned ? '已钉住，需先解除钉住' : '删除此节点'}
+                title={payload?.deleteSkipsPinned && node.pinned ? '已钉住，需先解除钉住' : '删除此节点'}
                 onClick={(e) => {
                   void handleDeleteNode(session, node, e)
                 }}

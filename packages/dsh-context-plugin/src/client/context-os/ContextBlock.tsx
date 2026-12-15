@@ -9,7 +9,6 @@ import {
   useState,
   type DragEvent,
   type MouseEvent,
-  type MutableRefObject,
   type ReactElement,
   type ReactNode,
 } from 'react'
@@ -47,7 +46,11 @@ import {
   ActionMatrix2x2,
   BlockEditor,
   type ToolExchangeEditFocus,
+  createEmptyDraftChild,
+  draftTreeNodeToChainNodeView,
 } from './BlockEditor.tsx'
+import { childKey, hasOpenParent, insertionKey, type EditSession } from './edit-session.ts'
+import { useFields, type Fields } from './editor-fields.ts'
 import { resolveBlockHighlight, useContextHighlight } from './highlight.ts'
 import css from './ContextOS.module.css'
 import { EditActionCluster, type DeletePopoverPlacement } from './EditActionCluster.tsx'
@@ -76,6 +79,20 @@ import type {
   SelectionScope,
 } from './types.ts'
 
+// A tool exchange can have several independent rails inside one context block.
+function scrollToStickyHandleStart(trigger: HTMLElement): boolean {
+  const rail = trigger.closest<HTMLElement>('[data-handle-rail], [data-leading-handle-rail]')
+  if (!rail) return false
+  // Both rails inset the button by 1px. Allow for fractional scroll positions.
+  if (trigger.getBoundingClientRect().top <= rail.getBoundingClientRect().top + 2) return false
+  rail.scrollIntoView({
+    block: 'start',
+    inline: 'nearest',
+    behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+  })
+  return true
+}
+
 export type DragMoveSource =
   | { readonly kind: 'placement'; readonly placementIds: readonly string[]; readonly baseRevision: number }
   | {
@@ -99,6 +116,7 @@ export type DragMoveTarget =
     }
 
 export interface EditingTarget {
+  readonly insertion?: { node: ChainNodeView; at: DragMoveTarget }
   readonly occurrenceKey?: string | undefined
   readonly nodeId: string
   readonly placementId?: string | undefined
@@ -110,29 +128,15 @@ export interface EditingTarget {
   readonly initialToolFocus?: ToolExchangeEditFocus | undefined
 }
 
-export interface GroupEditControl {
-  readonly occurrenceKey: string
-  readonly ownerPlacementId: string
-  readonly containerStepPath: readonly ChildStepRef[]
-  readonly insideGroup: boolean
-  readonly title: string
-  readonly onChangeTitle: (nextTitle: string) => void
-  readonly onCommit: (action: EditCommitAction) => void
-  readonly onCancel: () => void
-  readonly livePayloadGetterRef: MutableRefObject<(() => BlockEditPayload) | null>
-  readonly inlineEditingSubgroupKey: string | null
-  readonly onChangeSubgroupTitle: (subgroupNodeId: string, nextTitle: string) => void
-  readonly onCloseInlineSubgroupTitle: () => void
+function GroupTitle({ fields, inside }: { fields: Fields; inside: boolean }) {
+  const value = useFields(fields)
+  const label = inside ? '子组标题' : '固化组标题'
+  return (
+    <input type="text" className={css.groupEditTitleInput} value={value.title}
+      onChange={e => fields.write({ ...value, title: e.target.value })}
+      placeholder={label} aria-label={label} />
+  )
 }
-
-export type GroupDraftCommitTarget =
-  | { readonly kind: 'placement'; readonly placementId: string; readonly baseRevision: number }
-  | {
-      readonly kind: 'groupChild'
-      readonly ownerPlacementId: string
-      readonly path: readonly ChildStepRef[]
-      readonly baseRevision: number
-    }
 
 export type UngroupTarget =
   | { readonly kind: 'placement'; readonly placementId: string }
@@ -207,22 +211,11 @@ export interface ContextBlockProps {
   readonly loadImage: ChatFlowSlotProps['loadImage']
   readonly collapsedMap: Readonly<Record<string, boolean>>
   readonly onSetCollapsed: (collapseKey: string, collapsed: boolean) => void
-  readonly editingTarget: EditingTarget | null
-  readonly groupEdit: GroupEditControl | null
-  readonly onStartEdit: (target: EditingTarget) => void
-  readonly onCancelEdit: () => void
-  readonly onCommitSingleEdit: (
-    node: ChainNodeView,
-    target: EditingTarget,
-    action: EditCommitAction,
-    payload: BlockEditPayload,
-  ) => Promise<void>
-  readonly onExpandChildToTopGroup: (
-    ownerPlacementId: string,
-    childStepPath: readonly ChildStepRef[],
-    payload: BlockEditPayload,
-    baseRevision: number,
-  ) => void
+  readonly edits: EditSession
+  readonly editKey: string
+  readonly onStartEdit: (key: string, node: ChainNodeView, target: EditingTarget) => void
+  readonly onCancelEdit: (key: string) => void
+  readonly onCommitEdit: (key: string, action: EditCommitAction, payload?: BlockEditPayload) => void
   readonly selectedPosition?: 'none' | 'single' | 'first' | 'middle' | 'last' | undefined
   readonly dragSelecting?: boolean | undefined
   readonly jumpFlashing?: boolean | undefined
@@ -234,14 +227,16 @@ export interface ContextBlockProps {
   readonly hoveredSeam: ScopedSeamRef | null
   readonly seamAnchor: ScopedSeamRef | null
   readonly seamDragState: ScopedSeamDrag | null
-  readonly onHoverSeam: (seam: ScopedSeamRef | null) => void
+  readonly onHoverSeam: (seam: ScopedSeamRef | null, deleteSide?: 'above' | 'below') => void
+  readonly deletePreview?: { scopeKey: string; start: number; end: number } | null
   readonly onSeamDragStart: (scope: SelectionScope, seamIdx: number, clientY: number, pointerId: number) => void
   readonly onSeamPointerMove: (scope: SelectionScope, seamIdx: number, clientY: number) => void
   readonly onSeamPointerEnd: (scope: SelectionScope, seamIdx: number, cancelled: boolean, clientY?: number) => void
   readonly onSeamClick: (seam: ScopedSeamRef, e: MouseEvent<HTMLDivElement>) => void
+  readonly deleteSkipsPinned?: boolean
+  readonly onDeleteSide: (scope: SelectionScope, seamIdx: number, side: 'above' | 'below') => void
   readonly onSelectAbove: (scope: SelectionScope, seamIdx: number) => void
   readonly onSelectBelow: (scope: SelectionScope, seamIdx: number) => void
-  readonly onInsertAtSeam: (target: DragMoveTarget, kind: ContextNodeKind) => void
   readonly onPasteAtSeam: (target: DragMoveTarget) => void
   readonly onDragSourceStart: (source: DragMoveSource) => void
   readonly onDragSourceEnd: () => void
@@ -278,42 +273,6 @@ const MENU_HOVER_OPEN_MS = 180
 const MENU_HOVER_CLOSE_MS = 150
 const HANDLE_RETAIN_GRACE_MS = 180
 const ROOT_SCOPE: SelectionScope = { kind: 'root' }
-
-function sameStepPath(
-  a: readonly ChildStepRef[] | undefined,
-  b: readonly ChildStepRef[] | undefined,
-): boolean {
-  if (!a || !b || a.length !== b.length) return false
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i]!.index !== b[i]!.index || a[i]!.expectedNodeId !== b[i]!.expectedNodeId) {
-      return false
-    }
-  }
-  return true
-}
-
-function getRelativeStepsInGroupEdit(
-  groupEdit: GroupEditControl | null,
-  insideGroup: boolean,
-  ownerPlacementId: string | undefined,
-  childStepPath: readonly ChildStepRef[] | undefined,
-): readonly ChildStepRef[] | null {
-  if (!groupEdit || !insideGroup || !ownerPlacementId || ownerPlacementId !== groupEdit.ownerPlacementId) {
-    return null
-  }
-  const path = childStepPath ?? []
-  const prefix = groupEdit.containerStepPath
-  if (path.length <= prefix.length) return null
-  for (let i = 0; i < prefix.length; i += 1) {
-    if (
-      path[i]!.index !== prefix[i]!.index
-      || path[i]!.expectedNodeId !== prefix[i]!.expectedNodeId
-    ) {
-      return null
-    }
-  }
-  return path.slice(prefix.length)
-}
 
 type UserImageBlock = Extract<UserMessageNode['content'][number], { type: 'image' }>
 type UserFileBlock = Extract<UserMessageNode['content'][number], { type: 'file' }>
@@ -597,14 +556,13 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     blockScope, blockIndex,
     editable, busy, hasClipboard, nodeStore, liveNodeIndex, renderSlot, renderFactorySlot, useGroupAction,
     t, cwd, openFile, inspectCall, forkAt, loadImage,
-    collapsedMap, onSetCollapsed, editingTarget, groupEdit, onStartEdit, onCancelEdit,
-    onCommitSingleEdit, onExpandChildToTopGroup,
+    collapsedMap, onSetCollapsed, edits, editKey, onStartEdit, onCancelEdit, onCommitEdit,
     selectedPosition = 'none', dragSelecting = false, jumpFlashing = false,
     previewIntent = null,
     activeSelection, hoverPreviewKey, hoverPreviewIntent, selectionLayoutVersion,
     hoveredSeam, seamAnchor, seamDragState,
     onHoverSeam, onSeamDragStart, onSeamPointerMove, onSeamPointerEnd, onSeamClick,
-    onSelectAbove, onSelectBelow, onInsertAtSeam, onPasteAtSeam,
+    deleteSkipsPinned, onDeleteSide, onSelectAbove, onSelectBelow, onPasteAtSeam,
     onDragSourceStart, onDragSourceEnd, canDropAtTarget, onDropAtTarget, baseRevision,
     onBlockClick, onRecordShiftAnchor,
     onTogglePin, onUngroup, onSummarizeSelection, onDecompress, summaryOwner,
@@ -743,31 +701,52 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const effectiveBlockScope: SelectionScope | undefined = blockScope ?? (!insideGroup ? ROOT_SCOPE : undefined)
   const effectiveBlockIndex: number | undefined = blockIndex ?? (!insideGroup ? topIndex : childIndex)
 
-  const relativeStepsInGroupEdit = getRelativeStepsInGroupEdit(
-    groupEdit,
-    insideGroup,
-    effectiveOwnerPlacementId,
-    childStepPath,
-  )
-  const isInsideActiveGroupDraft = relativeStepsInGroupEdit !== null
-  const isGroupEditingThis =
-    node.kind === 'container'
-    && groupEdit !== null
-    && groupEdit.occurrenceKey === occurrenceKey
-  const isInlineSubgroupTitleEditing =
-    !isGroupEditingThis
-    && isInsideActiveGroupDraft
-    && node.kind === 'container'
-    && groupEdit !== null
-    && groupEdit.inlineEditingSubgroupKey === occurrenceKey
+  const entry = edits.get(editKey)
+  const editingTarget = entry?.before ? entry.target : undefined
+  const isEditingThis = Boolean(editingTarget && !editingTarget.isGroup)
+  const isGroupEditingThis = Boolean(editingTarget?.isGroup)
+  const insideDraft = Boolean(editingTarget && hasOpenParent(edits, editKey))
 
-  const isEditingThis = editingTarget !== null && !editingTarget.isGroup && (
-    editingTarget.occurrenceKey !== undefined
-      ? editingTarget.occurrenceKey === occurrenceKey
-      : editingTarget.nodeId === node.nodeId
-        && (editingTarget.placementId === undefined || editingTarget.placementId === node.placementId)
-        && (editingTarget.childStepPath === undefined || sameStepPath(editingTarget.childStepPath, childStepPath))
-  )
+  function onInsertAtSeam(at: DragMoveTarget, kind: ContextNodeKind) {
+    const position = at.kind === 'groupSeam' ? at.targetIndex : at.afterPlacementId === node.placementId ? 'after' : 'before'
+    const key = insertionKey(editKey, position)
+    const existing = edits.get(key)
+    if (existing) return
+    const draft = createEmptyDraftChild(kind)
+    if (kind === 'user') draft.pinned = true
+    if (draft.toolPair) {
+      const callId = 'call_' + crypto.randomUUID()
+      draft.toolPair = { call: { ...draft.toolPair.call, callId }, result: { ...draft.toolPair.result, callId } }
+    }
+    const initial = draftTreeNodeToChainNodeView(draft)
+    onStartEdit(key, initial, {
+      insertion: { node: initial, at }, nodeId: initial.nodeId, baseRevision,
+      ownerPlacementId: at.kind === 'groupSeam' ? at.ownerPlacementId : node.placementId,
+    })
+  }
+
+  function renderInsertion(position: number | 'before' | 'after') {
+    if (!edits.size) return null
+    const key = insertionKey(editKey, position)
+    const draft = edits.get(key)
+    const initial = draft?.target.insertion?.node
+    if (!draft || !initial) return null
+    return (
+      <div data-edit-key={key} data-insertion="" key={key}>
+        {draft.before ? (
+          <BlockEditor node={initial} source={draft.fields} sessionId={sessionId} t={t}
+            busy={busy || !editable} draftMode={hasOpenParent(edits, key)}
+            onOpenFile={p => openFile(p)} onCancel={() => onCancelEdit(key)}
+            onCommit={(action, payload) => onCommitEdit(key, action, payload)} />
+        ) : (
+          <button type="button" className={css.btn} disabled={busy || !editable}
+            onClick={() => onStartEdit(key, initial, draft.target)}>
+            {draft.fields.read().text.slice(0, 80) || draft.fields.read().title}
+          </button>
+        )}
+      </div>
+    )
+  }
 
   const mdLabels = useMemo(() => markdownLabels(t), [markdownLabels, t])
   const nodeHookContext = useMemo<ChatNodeHookContext>(() => ({
@@ -856,7 +835,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const openEditorWithFocus = useCallback((initialToolFocus?: ToolExchangeEditFocus) => {
     if (!editable || busy || node.implicit) return
     closeMenuImmediate()
-    onStartEdit({
+    onStartEdit(editKey, node, {
       occurrenceKey,
       nodeId: node.nodeId,
       placementId: insideGroup ? undefined : node.placementId,
@@ -869,7 +848,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     })
   }, [
     editable, busy, node.implicit, node.nodeId, node.placementId, node.kind,
-    closeMenuImmediate, onStartEdit, occurrenceKey, insideGroup,
+    closeMenuImmediate, onStartEdit, editKey, node, occurrenceKey, insideGroup,
     effectiveOwnerPlacementId, currentChildPath, childStepPath, baseRevision,
   ])
 
@@ -947,6 +926,11 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   }, [onDragSourceEnd])
 
   const handleTriggerClick = useCallback((e: MouseEvent<HTMLElement>, disclosure?: { readonly key: string; readonly open: boolean }) => {
+    if (!e.shiftKey && scrollToStickyHandleStart(e.currentTarget)) {
+      e.stopPropagation()
+      closeMenuImmediate()
+      return
+    }
     if ((e.nativeEvent as PointerEvent).pointerType === 'touch' && hasHandleMenuItems && !touchOpen.current) {
       e.stopPropagation()
       touchOpen.current = true
@@ -972,7 +956,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     }
     if (disclosure) onSetCollapsed(disclosure.key, disclosure.open)
     else toggleBlockDisclosure()
-  }, [clearMenuTimers, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, node.kind, hasHandleMenuItems, menuOpen, openMenuAt, onBlockClick, onRecordShiftAnchor, onSetCollapsed, toggleBlockDisclosure])
+  }, [clearMenuTimers, closeMenuImmediate, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, node.kind, hasHandleMenuItems, openMenuAt, onBlockClick, onRecordShiftAnchor, onSetCollapsed, toggleBlockDisclosure])
 
   const hasTypeIconHandle = node.kind === 'system'
     || node.kind === 'runtime-context'
@@ -1006,8 +990,10 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     </Tooltip>
   )
   const showLeftStickyRail = showHandle && !hasHostLeadingHandle
+  const handleTitle = '吸顶时回到片段开头 · 原位点击折叠/展开' + (hasHandleMenuItems ? ' · 拖拽移动 · ← 操作' : '')
+  const handleLabel = `上下文把手（${handleTitle}）`
   const hostLeadingHandle: LeadingHandleOptions | undefined = showHandle && hasHostLeadingHandle ? {
-    label: hasHandleMenuItems ? '上下文把手（点击折叠/展开、拖拽移动、按左方向键选择操作）' : '上下文把手（点击折叠/展开）',
+    label: handleLabel,
     pinned: node.pinned,
     style: {
       '--dsh-leading-handle-sticky-top': 'var(--dsh-context-sticky-top, 46px)',
@@ -1018,7 +1004,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       '--dsh-leading-handle-pinned-color': '#22c55e',
     },
     buttonProps: {
-      title: hasHandleMenuItems ? '点击折叠/展开 · 拖拽移动 · ← 操作' : '点击折叠/展开',
+      title: handleTitle,
       onClick: handleTriggerClick,
       onMouseEnter: (event) => scheduleOpenMenuAt(event.currentTarget),
       onMouseLeave: () => { releaseHandleSoon(); scheduleCloseMenu() },
@@ -1052,13 +1038,15 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     inSelection: selectedPosition !== 'none',
     fallbackIntent: previewIntent,
   })
-  const effectivePreviewIntent = blockHighlight.previewIntent
+  const { deletePreview } = props
+  const inDeleteRange = deletePreview && effectiveBlockScope && effectiveBlockIndex !== undefined
+    && effectiveBlockIndex >= deletePreview.start && effectiveBlockIndex <= deletePreview.end
+    && selectionScopeKey(effectiveBlockScope) === deletePreview.scopeKey
+  const effectivePreviewIntent = inDeleteRange ? 'delete' : blockHighlight.previewIntent
 
-  // Single-block delete hover always shows the red delete preview outline (single trash click deletes directly);
-  // green pinned shield applies to group-level protections (batch multi-select delete & summarize).
   const showShield = pinnedProtected && (
     effectivePreviewIntent === 'summarize'
-    || (effectivePreviewIntent === 'delete' && selectedPosition !== 'none')
+    || (effectivePreviewIntent === 'delete' && deleteSkipsPinned)
   )
   const overlayClass = showShield
     ? css.pinnedShield
@@ -1213,6 +1201,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             startIndex={activeSelection.start}
             endIndex={activeSelection.end}
             count={activeSelection.count}
+            deleteSkipsPinned={deleteSkipsPinned === true}
             pinnedCount={activeSelection.pinnedCount}
             allSelectedDirectlyPinned={activeSelection.allSelectedDirectlyPinned}
             busy={busy}
@@ -1231,6 +1220,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
         {children.length === 0 ? (
           effectiveOwnerPlacementId && editable && childScope && childScopeKey ? (
             <div className={css.emptyGroupDropZone}>
+              {renderInsertion(0)}
               <Seam
                 seamIndex={0}
                 afterPlacementId={null}
@@ -1348,12 +1338,13 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
 
             return (
               <div
-                key={`${node.nodeId}:${child.nodeId}:${cIdx}`}
+                key={child.slotId ?? `${node.nodeId}:${child.nodeId}:${cIdx}`}
                 className={css.groupChildItem}
                 hidden={Boolean(run && run.start !== cIdx && !revealed)}
                 data-scope-key={childScopeKey ?? undefined}
                 data-scope-index={cIdx}
               >
+                {renderInsertion(cIdx)}
                 {(!run || cIdx === run.start) && effectiveOwnerPlacementId && editable && childScope && childScopeKey && (
                   <Seam
                     seamIndex={cIdx}
@@ -1368,7 +1359,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                     isActiveTarget={hoveredSeam?.scopeKey === childScopeKey && hoveredSeam.seamIndex === cIdx}
                     isAnchor={seamAnchor?.scopeKey === childScopeKey && seamAnchor.seamIndex === cIdx}
                     disabled={busy}
-                    onHoverSeam={(idx) =>
+                    onHoverSeam={(idx, side) =>
                       onHoverSeam(
                         idx === null
                           ? null
@@ -1379,6 +1370,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                               containerNodeId: node.nodeId,
                               containerPath,
                             },
+                        side,
                       )
                     }
                     onSeamDragStart={(idx, y, pid) => onSeamDragStart(childScope, idx, y, pid)}
@@ -1396,6 +1388,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                         e,
                       )
                     }
+                    onDeleteSide={(idx, side) => onDeleteSide(childScope, idx, side)}
                     onSelectAbove={(idx) => onSelectAbove(childScope, idx)}
                     onSelectBelow={(idx) => onSelectBelow(childScope, idx)}
                     onInsert={(kind) =>
@@ -1458,6 +1451,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                   editable={editable && !frozenHere}
                   summaryOwner={isSummary ? node : undefined}
                   occurrenceKey={childOccKey}
+                  editKey={childKey(editKey, child, cIdx)}
                   node={child}
                   topIndex={undefined}
                   chatTurn={undefined}
@@ -1478,6 +1472,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                   jumpFlashing={false}
                   previewIntent={childPreview}
                 />}
+                {cIdx === children.length - 1 && renderInsertion(children.length)}
                 {effectiveOwnerPlacementId && editable && childScope && childScopeKey && cIdx === children.length - 1 && (
                   <Seam
                     seamIndex={children.length}
@@ -1493,7 +1488,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                     isActiveTarget={hoveredSeam?.scopeKey === childScopeKey && hoveredSeam.seamIndex === children.length}
                     isAnchor={seamAnchor?.scopeKey === childScopeKey && seamAnchor.seamIndex === children.length}
                     disabled={busy}
-                    onHoverSeam={(idx) =>
+                    onHoverSeam={(idx, side) =>
                       onHoverSeam(
                         idx === null
                           ? null
@@ -1504,6 +1499,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                               containerNodeId: node.nodeId,
                               containerPath,
                             },
+                        side,
                       )
                     }
                     onSeamDragStart={(idx, y, pid) => onSeamDragStart(childScope, idx, y, pid)}
@@ -1521,6 +1517,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                         e,
                       )
                     }
+                    onDeleteSide={(idx, side) => onDeleteSide(childScope, idx, side)}
                     onSelectAbove={(idx) => onSelectAbove(childScope, idx)}
                     onInsert={(kind) =>
                       onInsertAtSeam(
@@ -1575,36 +1572,21 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   }
 
   const renderBody = (): ReactElement => {
-    if (isEditingThis && editingTarget) {
+    if (isEditingThis && editingTarget && entry) {
       return (
         <BlockEditor
           node={node}
           sessionId={sessionId}
-          insideGroup={insideGroup}
-          allowBranchActions={!isInsideActiveGroupDraft}
+          source={entry.fields}
+          draftMode={insideDraft}
           summaryMember={Boolean(summaryOwner)}
           busy={busy}
-          {...(isInsideActiveGroupDraft && groupEdit
-            ? { livePayloadGetterRef: groupEdit.livePayloadGetterRef }
-            : {})}
           {...(editingTarget.initialToolFocus !== undefined
             ? { initialToolFocus: editingTarget.initialToolFocus }
             : {})}
-          {...(!isInsideActiveGroupDraft && insideGroup && effectiveOwnerPlacementId && childStepPath && childStepPath.length > 0
-            ? {
-                onExpandToTopGroup: (payload: BlockEditPayload) =>
-                  onExpandChildToTopGroup(
-                    effectiveOwnerPlacementId,
-                    childStepPath,
-                    payload,
-                    editingTarget.baseRevision,
-                  ),
-              }
-            : {})}
           onOpenFile={(p) => openFile(p)}
-          onCancel={onCancelEdit}
-          onDelete={canDeleteBlock ? handleDeleteBlock : undefined}
-          onCommit={(action, payload) => onCommitSingleEdit(node, editingTarget, action, payload)}
+          onCancel={() => onCancelEdit(editKey)}
+          onCommit={(action, payload) => onCommitEdit(editKey, action, payload)}
           t={t}
         />
       )
@@ -1993,24 +1975,24 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       // In-place group edit (U14) adds only a thin outline and swaps the top-right action slot
       // without replacing renderGroupChildren, Seams, selection, or drag-and-drop.
       const effectiveGroupCollapsed = isGroupEditingThis ? false : collapsed
-      const isEditingHeader = isGroupEditingThis || isInlineSubgroupTitleEditing
+      const isEditingHeader = isGroupEditingThis
 
       return (
         <div
           className={isGroupEditingThis ? `${css.turnProcessWrap} ${css.turnProcessWrapEditing}` : css.turnProcessWrap}
           data-container-style="unified"
           data-group-edit-frame={isGroupEditingThis ? 'true' : undefined}
-          onKeyDown={isGroupEditingThis && groupEdit ? (e) => {
+          onKeyDown={isGroupEditingThis ? (e) => {
             if (e.key === 'Escape') {
               e.preventDefault()
               e.stopPropagation()
-              if (!busy) groupEdit.onCancel()
+              if (!busy) onCancelEdit(editKey)
               return
             }
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
               e.preventDefault()
               e.stopPropagation()
-              if (!busy) groupEdit.onCommit({ mode: 'save', triggerRun: false })
+              if (!busy) onCommitEdit(editKey, { mode: 'save', triggerRun: false })
             }
           } : undefined}
         >
@@ -2021,47 +2003,13 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             onDragStart={!isEditingHeader ? handleDragStart : undefined}
             onDragEnd={!isEditingHeader ? handleDragEnd : undefined}
           >
-            {isGroupEditingThis && groupEdit ? (
+            {isGroupEditingThis && entry ? (
               <div
                 className={css.turnProcessEditTitleWrap}
                 data-text-interaction-exclude=""
                 onClick={(e) => e.stopPropagation()}
               >
-                <input
-                  type="text"
-                  className={css.groupEditTitleInput}
-                  value={groupEdit.title}
-                  onChange={(e) => groupEdit.onChangeTitle(e.target.value)}
-                  placeholder={insideGroup ? '子组标题' : '固化组标题'}
-                  aria-label={insideGroup ? '子组标题' : '固化组标题'}
-                />
-                <span className={css.turnProcessMeta}>
-                  {children.length} 项 · ~{formatTokens(node.estimatedTokens)} tok
-                </span>
-              </div>
-            ) : isInlineSubgroupTitleEditing && groupEdit ? (
-              <div
-                className={css.turnProcessEditTitleWrap}
-                data-text-interaction-exclude=""
-                onClick={(e) => e.stopPropagation()}
-              >
-                <input
-                  type="text"
-                  className={css.groupEditTitleInput}
-                  value={node.title}
-                  autoFocus
-                  onChange={(e) => groupEdit.onChangeSubgroupTitle(node.nodeId, e.target.value)}
-                  onBlur={() => groupEdit.onCloseInlineSubgroupTitle()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === 'Escape') {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      groupEdit.onCloseInlineSubgroupTitle()
-                    }
-                  }}
-                  placeholder="子组标题"
-                  aria-label="子组标题"
-                />
+                <GroupTitle fields={entry.fields} inside={Boolean(insideGroup)} />
                 <span className={css.turnProcessMeta}>
                   {children.length} 项 · ~{formatTokens(node.estimatedTokens)} tok
                 </span>
@@ -2112,18 +2060,17 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               data-text-interaction-exclude=""
               onClick={(e) => e.stopPropagation()}
             >
-              {isGroupEditingThis && groupEdit ? (
+              {isGroupEditingThis ? insideDraft ? (
+                <>
+                  <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnGhost}`} disabled={busy}
+                    onClick={() => onCancelEdit(editKey)}>取消</button>
+                  <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnPrimary}`} disabled={busy}
+                    onClick={() => onCommitEdit(editKey, { mode: 'save', triggerRun: false })}>完成</button>
+                </>
+              ) : (
                 <ActionMatrix2x2 nodeKind="container" busy={busy} inline placement="header" align="end"
-                  onSelect={groupEdit.onCommit} onDelete={canDeleteBlock ? handleDeleteBlock : undefined} onCancel={groupEdit.onCancel} />
-              ) : isInlineSubgroupTitleEditing && groupEdit ? (
-                <button
-                  type="button"
-                  className={`${css.btn} ${css.btnSm} ${css.btnGhost}`}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => groupEdit.onCloseInlineSubgroupTitle()}
-                >
-                  完成
-                </button>
+                  onSelect={action => onCommitEdit(editKey, action)}
+                  onCancel={() => onCancelEdit(editKey)} />
               ) : (
                 renderFragmentActionCluster('编辑组')
               )}
@@ -2188,10 +2135,13 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   }
 
   return (
+    <>
+    {!insideGroup && renderInsertion('before')}
     <div
       ref={blockRef}
       className={blockClasses}
       data-context-block={occurrenceKey}
+      data-edit-key={editingTarget ? editKey : undefined}
       data-chat-anchor-key={occurrenceKey}
       data-chat-flow-key={occurrenceKey}
       {...(node.placementId ? { 'data-placement-id': node.placementId } : {})}
@@ -2239,13 +2189,14 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           isActiveTarget={hoveredSeam?.scopeKey === 'root' && hoveredSeam.seamIndex === topIndex}
           isAnchor={seamAnchor?.scopeKey === 'root' && seamAnchor.seamIndex === topIndex}
           disabled={busy}
-          onHoverSeam={(idx) =>
-            onHoverSeam(idx === null ? null : { scope: ROOT_SCOPE, scopeKey: 'root', seamIndex: idx })
+          onHoverSeam={(idx, side) =>
+            onHoverSeam(idx === null ? null : { scope: ROOT_SCOPE, scopeKey: 'root', seamIndex: idx }, side)
           }
           onSeamDragStart={(idx, y, pid) => onSeamDragStart(ROOT_SCOPE, idx, y, pid)}
           onSeamPointerMove={(idx, y) => onSeamPointerMove(ROOT_SCOPE, idx, y)}
           onSeamPointerEnd={(idx, cancelled, y) => onSeamPointerEnd(ROOT_SCOPE, idx, cancelled, y)}
           onSeamClick={(idx, e) => onSeamClick({ scope: ROOT_SCOPE, scopeKey: 'root', seamIndex: idx }, e)}
+          onDeleteSide={(idx, side) => onDeleteSide(ROOT_SCOPE, idx, side)}
           onSelectAbove={(idx) => onSelectAbove(ROOT_SCOPE, idx)}
           onSelectBelow={(idx) => onSelectBelow(ROOT_SCOPE, idx)}
           onInsert={(kind) => onInsertAtSeam({ kind: 'topSeam', afterPlacementId }, kind)}
@@ -2281,9 +2232,9 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                 menuOpen ? css.handleBtnActive : '',
               ].filter(Boolean).join(' ')}
               draggable={canDragBlock}
-              aria-label={hasHandleMenuItems ? '上下文把手（点击折叠/展开、拖拽移动、按左方向键选择操作）' : '上下文把手（点击折叠/展开）'}
+              aria-label={handleLabel}
               aria-expanded={hasHandleMenuItems && menuOpen ? true : effectiveOpen}
-              title={hasHandleMenuItems ? '点击折叠/展开 · 拖拽移动 · ← 操作' : '点击折叠/展开'}
+              title={handleTitle}
               onMouseEnter={(e) => scheduleOpenMenuAt(e.currentTarget)}
               onMouseLeave={scheduleCloseMenu}
               {...handleAccess}
@@ -2344,13 +2295,14 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           isActiveTarget={hoveredSeam?.scopeKey === 'root' && hoveredSeam.seamIndex === topIndex + 1}
           isAnchor={seamAnchor?.scopeKey === 'root' && seamAnchor.seamIndex === topIndex + 1}
           disabled={busy}
-          onHoverSeam={(idx) =>
-            onHoverSeam(idx === null ? null : { scope: ROOT_SCOPE, scopeKey: 'root', seamIndex: idx })
+          onHoverSeam={(idx, side) =>
+            onHoverSeam(idx === null ? null : { scope: ROOT_SCOPE, scopeKey: 'root', seamIndex: idx }, side)
           }
           onSeamDragStart={(idx, y, pid) => onSeamDragStart(ROOT_SCOPE, idx, y, pid)}
           onSeamPointerMove={(idx, y) => onSeamPointerMove(ROOT_SCOPE, idx, y)}
           onSeamPointerEnd={(idx, cancelled, y) => onSeamPointerEnd(ROOT_SCOPE, idx, cancelled, y)}
           onSeamClick={(idx, e) => onSeamClick({ scope: ROOT_SCOPE, scopeKey: 'root', seamIndex: idx }, e)}
+          onDeleteSide={(idx, side) => onDeleteSide(ROOT_SCOPE, idx, side)}
           onSelectAbove={(idx) => onSelectAbove(ROOT_SCOPE, idx)}
           onInsert={(kind) => onInsertAtSeam({ kind: 'topSeam', afterPlacementId: node.placementId ?? null }, kind)}
           onPaste={() => onPasteAtSeam({ kind: 'topSeam', afterPlacementId: node.placementId ?? null })}
@@ -2361,5 +2313,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
         />
       )}
     </div>
+    {!insideGroup && renderInsertion('after')}
+    </>
   )
 })

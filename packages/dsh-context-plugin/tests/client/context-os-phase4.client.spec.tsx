@@ -230,7 +230,7 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete', () => {
       expect(opBody.op).toEqual({
         type: 'placement.removeRange',
         placementIds: ['pl-1'],
-        respectPinned: true,
+        respectPinned: false,
         crossBranchStrategy: 'forceDelete',
       })
     })
@@ -296,7 +296,7 @@ describe('ContextOS R3 Phase ④: Cross-Branch Delete', () => {
       expect(branchOpBody.op).toEqual({
         type: 'placement.removeRange',
         placementIds: ['pl-1'],
-        respectPinned: true,
+        respectPinned: false,
         crossBranchStrategy: 'branchAndDelete',
       })
 

@@ -47,7 +47,7 @@ const CLIENT_EXTERNALS = [
 
 export default [
   {
-    entry: ['src/index.ts'],
+    entry: ['src/index.ts', 'src/history-worker.ts'],
     outDir: 'lib',
     format: ['esm'],
     platform: 'node',

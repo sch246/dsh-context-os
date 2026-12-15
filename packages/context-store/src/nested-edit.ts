@@ -1,9 +1,11 @@
 import type { ChildStepRef, ContextNodeMeta, ContextWorkspaceGraph, EditCommitMode } from './types.ts'
+import { allocateSlotId } from './slot-ids.ts'
 
 interface NestedEditPlan {
   nodeIds: string[]
   childIndices: number[]
   truncate: boolean
+  insert?: boolean
   /** Ancestors whose summaries must be removed, in outer-to-inner order. */
   decompressNodeIds: string[]
 }
@@ -14,8 +16,9 @@ export function planNestedEdit(
   path: readonly ChildStepRef[],
   mode: EditCommitMode,
   conflict: (message: string) => Error,
+  insertion?: { targetIndex: number; nodeId: string },
 ): NestedEditPlan {
-  if (path.length === 0) throw conflict('Nested edit requires a non-empty child path')
+  if (!path.length && !insertion) throw conflict('Nested edit requires a non-empty child path')
   const plan: NestedEditPlan = {
     nodeIds: [ownerNodeId],
     childIndices: [],
@@ -50,6 +53,19 @@ export function planNestedEdit(
     plan.childIndices.push(index)
     parentId = expectedNodeId
   }
+  if (insertion) {
+    const parent = graph.nodes[parentId]
+    const { targetIndex, nodeId } = insertion
+    if (parent?.kind !== 'container' || !Number.isInteger(targetIndex) ||
+        targetIndex < 0 || targetIndex > (parent.children?.length ?? 0) ||
+        !graph.nodes[nodeId] || graph.nodes[nodeId]?.kind === 'container') {
+      throw conflict('Invalid group insertion')
+    }
+    if (parent.compression && plan.truncate) plan.decompressNodeIds.push(parentId)
+    plan.insert = true
+    plan.childIndices.push(targetIndex)
+    plan.nodeIds.push(nodeId)
+  }
   return plan
 }
 
@@ -81,10 +97,21 @@ export function applyNestedEditPath(
   for (let depth = parentCount - 1; depth >= 0; depth--) {
     const parent = graph.nodes[isolatedPath[depth]!]!
     const cutIndex = childIndices[depth]!
-    const children = [...parent.children!]
-    children[cutIndex] = childId
+    const children = [...(parent.children ?? [])]
+    const inserting = plan.insert && depth === parentCount - 1
+    if (!inserting && !truncate && children[cutIndex] === childId) {
+      writes.updateParent(parent)
+      childId = parent.id
+      continue
+    }
+    const slots = inserting ? [...writes.childSlots(parent)] : writes.childSlots(parent)
+    if (inserting) {
+      children.splice(cutIndex, 0, childId)
+      slots.splice(cutIndex, 0, allocateSlotId(graph))
+    } else {
+      children[cutIndex] = childId
+    }
     if (truncate) {
-      const slots = writes.childSlots(parent)
       // CoW can change slot IDs. Read the summary slot from the isolated parent.
       const compression = parent.compression
       const frozenSlots = new Set(compression?.frozenSlotIds)
@@ -101,8 +128,8 @@ export function applyNestedEditPath(
       delete parent.compression
       if (restoredIndices.length) writes.restoreFrozenChildren(retainedChildren, restoredIndices)
       writes.setChildren(parent, retainedChildren, retainedSlots)
-    } else if (parent.children![cutIndex] !== childId) {
-      writes.setChildren(parent, children, writes.childSlots(parent))
+    } else {
+      writes.setChildren(parent, children, slots)
     }
     writes.updateParent(parent)
     childId = parent.id

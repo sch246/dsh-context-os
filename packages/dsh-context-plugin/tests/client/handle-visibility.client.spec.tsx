@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { PortalMenu } from '../../src/client/context-os/PortalMenu.tsx'
 import { apply } from '../../src/client/index.ts'
-import type { HandleVisibilitySettingProps } from '../../src/client/HandleVisibilitySetting.tsx'
+import type { DefaultPinSettingsProps } from '../../src/client/DefaultPinSettings.tsx'
+import { zh } from '../../src/client/default-pin-settings-locales.ts'
 import type { ComponentType } from 'react'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -73,35 +74,28 @@ describe('left-start portal menus', () => {
   })
 })
 
-it('registers a General preference, updates global handle opacity, and disposes its resources', () => {
+it('registers handle preferences only on the plugin page, updates global handle opacity, and disposes its resources', () => {
   const disposers: Array<() => void> = []
-  const registrations = new Map<string, { descriptor: Record<string, unknown>; component: ComponentType<HandleVisibilitySettingProps> }>()
+  const registrations = new Map<string, { descriptor: Record<string, unknown>; component: ComponentType<DefaultPinSettingsProps> }>()
   apply({
     effect: (setup) => { const dispose = setup(); if (dispose) disposers.push(dispose); return () => dispose?.() },
     slots: {
       inject: (_name, setup) => { const dispose = setup(); disposers.push(dispose); return dispose },
       register: (descriptor, component) => {
         const id = String(descriptor.id ?? descriptor.name)
-        registrations.set(id, { descriptor, component: component as ComponentType<HandleVisibilitySettingProps> })
+        registrations.set(id, { descriptor, component: component as ComponentType<DefaultPinSettingsProps> })
         return () => { registrations.delete(id) }
       },
     },
   })
-  const registration = registrations.get('context-os-handle-visibility')!
-  expect(registration.descriptor.name).toBe('settings.general.item')
-  const injected = (registration.descriptor.inject as () => {
-    hooks: { visibility: { getSnapshot: () => 'hover' | 'always' } }
-    setVisibility: HandleVisibilitySettingProps['setVisibility']
-  })()
-  const Setting = registration.component
-  const props: HandleVisibilitySettingProps = { useVisibility: (selector) => selector(injected.hooks.visibility.getSnapshot()), setVisibility: injected.setVisibility }
-  const view = render(<Setting {...props} />)
-  const select = screen.getByRole('combobox', { name: 'ContextOS 把手显示方式' }) as HTMLSelectElement
-  expect(select.value).toBe('always')
+  expect(registrations.has('context-os-handle-visibility')).toBe(false)
+  const Setting = registrations.get('plugins.row.config')!.component
+  render(<Setting view="page" t={key => zh[key]} />)
+  const toggle = screen.getByRole('switch', { name: zh.handles })
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
   expect(document.documentElement.style.getPropertyValue('--dsh-context-supplemental-handle-opacity')).toBe('0.72')
-  fireEvent.change(select, { target: { value: 'hover' } })
-  view.rerender(<Setting {...props} />)
-  expect(select.value).toBe('hover')
+  fireEvent.click(toggle)
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
   expect(document.documentElement.style.getPropertyValue('--dsh-context-supplemental-handle-opacity')).toBe('0')
   for (const dispose of disposers.reverse()) dispose()
   expect(registrations.size).toBe(0)

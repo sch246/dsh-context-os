@@ -322,7 +322,7 @@ function normalizeRelBodyPath(workspaceDir: string, input: string): string {
   return relative(absRoot, absTarget).replace(/\\/g, '/')
 }
 
-function parseRawBodyFile(
+export function parseRawBodyFile(
   nodeId: string,
   kind: ContextNodeKind,
   relPath: string,

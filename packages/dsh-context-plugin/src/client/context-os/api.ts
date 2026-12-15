@@ -2,17 +2,12 @@ import type { CompressionSelection } from './InlineCompressEditor.tsx'
 /** Browser HTTP & clipboard bridge for ContextOS routes inside ui-chat. */
 import type {
   AvailableToolInfo,
-  ChildStepRef,
-  ContextNodeKind,
   ContextOsErrorDiagnostics,
-  FileRefConfig,
   PendingContextJump,
   ReadWorkspaceFileResult,
   RemoveRangePlan,
   SerializedBlock,
   SessionCapabilityHint,
-  ToolExchangeBody,
-  ToolPairBody,
   TraceDetailRecord,
   TraceSummaryItem,
   WorkspaceViewState,
@@ -149,12 +144,16 @@ export function fetchWorkspaceState(
   hint?: SessionCapabilityHint,
   signal?: AbortSignal,
 ): Promise<WorkspaceViewState> {
-  const params = new URLSearchParams({ sessionId })
+  const params = new URLSearchParams({ sessionId, view: 'chat' })
   if (hint?.agentPreset) params.set('agentPreset', hint.agentPreset)
   if (hint?.mode) params.set('mode', hint.mode)
   if (hint?.isAcp) params.set('isAcp', '1')
   if (hint?.blank) params.set('blank', '1')
-  return requestJson<WorkspaceViewState>(`./api/context-os.state?${params.toString()}`, signal ? { signal } : undefined)
+  const open = !hint?.blank && !hint?.isAcp && readSessionDisplayMode(sessionId) !== 'raw'
+  return requestJson<WorkspaceViewState>(`./api/context-os.state?${params.toString()}`, {
+    ...(open ? { method: 'POST', body: '{}' } : {}),
+    ...(signal ? { signal } : {}),
+  })
 }
 
 export async function applyContextOp(
@@ -268,43 +267,18 @@ export function previewCompression(sessionId: string, selection: CompressionSele
 }
 
 
-export async function insertBlockAtSeam(
-  sessionId: string,
-  payload: {
-    readonly afterPlacementId?: string | null
-    readonly targetContainerId?: string
-    readonly containerPath?: readonly ChildStepRef[]
-    readonly targetIndex?: number
-    readonly ownerPlacementId?: string
-    readonly kind: ContextNodeKind
-    readonly title?: string
-    readonly text?: string
-    readonly messageRole?: 'user' | 'developer'
-    readonly fileRef?: FileRefConfig
-    readonly stepId?: string
-    readonly toolPair?: ToolPairBody
-    readonly toolExchange?: ToolExchangeBody
-    readonly keepTail?: boolean
-    readonly expectedRevision?: number
-  },
-): Promise<{ nodeId: string; placementId?: string; state: WorkspaceViewState }> {
-  const res = await requestJson<{ ok: boolean; nodeId: string; placementId?: string; state: WorkspaceViewState }>(
-    './api/context-os.insert',
-    {
-      method: 'POST',
-      body: JSON.stringify({ sessionId, ...payload }),
-    },
-  )
-  notifyContextChanged(sessionId)
-  return res
-}
-
 export async function serializeNodes(sessionId: string, nodeIds: readonly string[]): Promise<SerializedBlock[]> {
   const res = await requestJson<{ ok: boolean; blocks: SerializedBlock[] }>('./api/context-os.serialize', {
     method: 'POST',
     body: JSON.stringify({ sessionId, nodeIds }),
   })
   return res.blocks
+}
+
+export function runDraftTool(sessionId: string, name: string, args: string, signal: AbortSignal) {
+  return requestJson<{ content: string; isError: boolean }>('./api/context-os.runTool', {
+    method: 'POST', body: JSON.stringify({ sessionId, name, arguments: args }), signal,
+  })
 }
 
 export async function triggerAgentRun(
