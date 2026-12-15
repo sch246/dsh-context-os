@@ -996,7 +996,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     label: handleLabel,
     pinned: node.pinned,
     style: {
-      '--dsh-leading-handle-sticky-top': 'var(--dsh-context-sticky-top, 46px)',
+      '--dsh-leading-handle-sticky-top': 'var(--dsh-context-sticky-top, 8px)',
       '--dsh-leading-handle-left': '-28px',
       '--dsh-leading-handle-narrow-left': '-26px',
       '--dsh-leading-handle-narrow-inset': '0px',

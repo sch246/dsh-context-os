@@ -79,7 +79,7 @@ describe('host leading handle integration', () => {
     expect(handle).toBeTruthy()
     expect(handle.hasAttribute('data-pinned')).toBe(true)
     expect(handle.draggable).toBe(true)
-    expect(handle.closest<HTMLElement>('[data-leading-handle-rail]')!.style.getPropertyValue('--dsh-leading-handle-sticky-top')).toBe('var(--dsh-context-sticky-top, 46px)')
+    expect(handle.closest<HTMLElement>('[data-leading-handle-rail]')!.style.getPropertyValue('--dsh-leading-handle-sticky-top')).toBe('var(--dsh-context-sticky-top, 8px)')
     fireEvent.click(handle)
     expect(props.onSetCollapsed).toHaveBeenCalledOnce()
     expect(props.onRecordShiftAnchor).toHaveBeenCalledOnce()
