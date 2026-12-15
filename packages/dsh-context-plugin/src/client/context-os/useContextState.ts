@@ -20,6 +20,7 @@ export interface UseContextStateOptions {
   readonly sessionId: string
   readonly running: boolean
   readonly blank?: boolean | undefined
+  readonly selectedProvider?: string | undefined
   readonly sessionHint?: SessionCapabilityHint | undefined
   readonly latestTurn?: number | undefined
   readonly latestChatOrderLen?: number | undefined
@@ -183,6 +184,7 @@ export function useContextState({
   running,
   blank,
   sessionHint,
+  selectedProvider,
   latestChatOrderLen,
   latestTurn,
 }: UseContextStateOptions): UseContextStateResult {
@@ -214,13 +216,9 @@ export function useContextState({
   const jumpRetryCountRef = useRef(0)
   const lastJumpKeyRef = useRef<string | null>(null)
 
-  const knownAcpByHint = Boolean(
-    sessionHint?.isAcp
-    || sessionHint?.mode === 'external'
-    || (sessionHint?.agentPreset && sessionHint.agentPreset.toLowerCase().includes('acp')),
-  )
+  const knownAcpByHint = Boolean(sessionHint?.isAcp || sessionHint?.mode === 'external')
 
-  const hintKey = `${sessionHint?.agentPreset ?? ''}|${sessionHint?.mode ?? ''}|${sessionHint?.isAcp ? '1' : '0'}|${blank ?? sessionHint?.blank ? '1' : '0'}`
+  const hintKey = `${selectedProvider ?? ''}|${sessionHint?.agentPreset ?? ''}|${sessionHint?.mode ?? ''}|${sessionHint?.isAcp ? '1' : '0'}|${blank ?? sessionHint?.blank ? '1' : '0'}`
   const effectiveHint = useMemo<SessionCapabilityHint | undefined>(() => {
     const resolvedBlank = blank ?? sessionHint?.blank
     if (
@@ -410,9 +408,9 @@ export function useContextState({
   useEffect(() => {
     if (prevHintKeyRef.current === hintKey) return
     prevHintKeyRef.current = hintKey
-    if (!sessionId || !liveSyncActive) return
+    if (!sessionId || knownAcpByHint) return
     void refresh(true)
-  }, [hintKey, sessionId, liveSyncActive, refresh])
+  }, [hintKey, sessionId, knownAcpByHint, refresh])
 
   // Re-fetch when user switches from raw back to context mode without fresh state.
   const prevPreferredModeRef = useRef(preferredMode)

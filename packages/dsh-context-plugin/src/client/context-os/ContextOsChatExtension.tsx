@@ -99,7 +99,7 @@ function sessionCapabilityHint(input: ChatViewExtensionWrapperProps['input']): S
   const agentPreset = typeof rawPreset === 'string' && rawPreset.length > 0 ? rawPreset : undefined
   const rawMode = row?.projectionValues?.mode ?? row?.projections?.mode
   const mode = typeof rawMode === 'string' && rawMode.length > 0 ? rawMode : undefined
-  const isAcp = mode === 'external' || Boolean(agentPreset?.toLowerCase().includes('acp'))
+  const isAcp = mode === 'external'
   return {
     ...(input.blank ? { blank: true } : {}),
     ...(agentPreset ? { agentPreset } : {}),
@@ -116,6 +116,8 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     running: input.running,
     blank: input.blank,
     sessionHint,
+    selectedProvider: (input.sessionRow as { projectionValues?: { modelSelection?: { next?: { provider?: string } } } } | undefined)
+      ?.projectionValues?.modelSelection?.next?.provider,
     latestChatOrderLen: input.order.length,
     latestTurn: input.chatSnapshot.timeline.turnOrder.at(-1),
   })

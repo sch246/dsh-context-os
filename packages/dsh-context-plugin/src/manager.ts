@@ -73,6 +73,7 @@ export interface HostSessionMetadata {
 }
 
 export interface HostSessionInspector {
+  takeStepOwner?: (sessionId: string) => boolean | undefined
   /** Fast synchronous lookup for live in-memory sessions/agents. */
   inspectSync?: (sessionId: string) => HostSessionMetadata | undefined
   /** Authoritative async lookup consulting durable session persistence + preset registry. */
@@ -723,15 +724,6 @@ function indexSiblings(graph: ContextWorkspaceGraph): Map<string | null, Placeme
   return groups
 }
 
-function isAcpPresetName(preset?: string): boolean {
-  const lower = (preset ?? '').toLowerCase()
-  return (
-    lower.includes('acp')
-    || lower.startsWith('claude-code')
-    || lower.startsWith('codex-acp')
-  )
-}
-
 const MAX_RECENT_COMMITS = 20
 
 export class DshContextManager {
@@ -742,8 +734,6 @@ export class DshContextManager {
   private readonly lastModel = new Map<string, { provider: string; model: string; reasoningEffort?: string }>()
   /** Recent commit receipts per session for zero-flicker streaming handoff in native ui-chat. */
   private readonly recentCommitsBySession = new Map<string, CommitReceipt[]>()
-  /** Tracks authoritative ACP sessions verified via host services (never polluted by unverified client hints). */
-  private readonly authoritativeAcpSessions = new Set<string>()
   /** Tracks authoritative host metadata cache keyed by sessionId. */
   private readonly hostMetaCache = new Map<string, HostSessionMetadata>()
   /** Idempotency registry for onStepCommitted keyed by commitKey -> resulting nextCursorId. */
@@ -807,7 +797,7 @@ export class DshContextManager {
   async compactSession(input: ContextCompactSessionInput): Promise<ContextCompactSessionOutput | null> {
     input.signal.throwIfAborted()
     const { sessionId, trigger } = input
-    if (!this.handlesSession(sessionId) || !this.hasWorkspace(sessionId) || trigger === 'pressure') return null
+    if (this.isExternalSession(sessionId) || !this.hasWorkspace(sessionId) || trigger === 'pressure') return null
 
     const store = this.getStore(sessionId)
     store.reload()
@@ -978,45 +968,21 @@ export class DshContextManager {
   }
 
   handlesSession(sessionId: string): boolean {
+    const stepExternal = this.hostInspector?.takeStepOwner?.(sessionId)
+    return stepExternal === undefined ? !this.isExternalSession(sessionId) : !stepExternal
+  }
+
+  private isExternalSession(sessionId: string): boolean {
     const meta = this.hostInspector?.inspectSync?.(sessionId) ?? this.hostMetaCache.get(sessionId)
-    if (meta) {
-      this.hostMetaCache.set(sessionId, meta)
-      if (meta.isAcp || isAcpPresetName(meta.agentPreset)) {
-        this.authoritativeAcpSessions.add(sessionId)
-        return false
-      }
-    }
-    if (this.authoritativeAcpSessions.has(sessionId)) {
-      return false
-    }
-    return true
+    if (meta) this.hostMetaCache.set(sessionId, meta)
+    return Boolean(meta?.isAcp)
   }
 
   async inspectHostSession(sessionId: string): Promise<HostSessionMetadata | undefined> {
     assertValidSessionId(sessionId)
-    const syncMeta = this.hostInspector?.inspectSync?.(sessionId)
-    if (syncMeta) {
-      this.hostMetaCache.set(sessionId, syncMeta)
-      if (syncMeta.isAcp || isAcpPresetName(syncMeta.agentPreset)) {
-        this.authoritativeAcpSessions.add(sessionId)
-      }
-      return syncMeta
-    }
-    if (this.hostInspector?.inspect) {
-      try {
-        const asyncMeta = await this.hostInspector.inspect(sessionId)
-        if (asyncMeta) {
-          this.hostMetaCache.set(sessionId, asyncMeta)
-          if (asyncMeta.isAcp || isAcpPresetName(asyncMeta.agentPreset)) {
-            this.authoritativeAcpSessions.add(sessionId)
-          }
-          return asyncMeta
-        }
-      } catch {
-        // Fall through to cached state on transient inspection failure
-      }
-    }
-    return this.hostMetaCache.get(sessionId)
+    const meta = this.hostInspector?.inspectSync?.(sessionId) ?? await this.hostInspector?.inspect?.(sessionId)
+    if (meta) this.hostMetaCache.set(sessionId, meta)
+    return meta ?? this.hostMetaCache.get(sessionId)
   }
 
   /**
@@ -3202,7 +3168,7 @@ export class DshContextManager {
 
   previewCompression(sessionId: string, input: SummarizeTargetInput) {
     assertValidSessionId(sessionId)
-    if (!this.handlesSession(sessionId) || !this.hasWorkspace(sessionId)) throw new ContextForbiddenError('此会话无法压缩')
+    if (this.isExternalSession(sessionId) || !this.hasWorkspace(sessionId)) throw new ContextForbiddenError('此会话无法压缩')
     const store = this.getStore(sessionId)
     const graph = store.getGraph()
     const revision = graph.revision ?? 0
@@ -3258,7 +3224,7 @@ export class DshContextManager {
       throw new Error('Missing placementIds')
     }
     assertValidSessionId(sessionId)
-    if (!this.handlesSession(sessionId)) {
+    if (this.isExternalSession(sessionId)) {
       throw new ContextForbiddenError('ACP 外部代理会话不支持上下文总结')
     }
     if (!this.hasWorkspace(sessionId)) {
@@ -3586,23 +3552,8 @@ export class DshContextManager {
 
   resolveSessionCapabilities(sessionId: string, hint?: WorkspaceSessionHint): SessionCapabilities {
     const initialized = this.hasWorkspace(sessionId)
-    const hostMeta = this.hostInspector?.inspectSync?.(sessionId) ?? this.hostMetaCache.get(sessionId)
-    if (hostMeta) {
-      this.hostMetaCache.set(sessionId, hostMeta)
-      if (hostMeta.isAcp || isAcpPresetName(hostMeta.agentPreset)) {
-        this.authoritativeAcpSessions.add(sessionId)
-      }
-    }
-    const authoritativeAcp =
-      this.authoritativeAcpSessions.has(sessionId)
-      || Boolean(hostMeta?.isAcp || isAcpPresetName(hostMeta?.agentPreset))
-    // Client hints may mark ACP for the current read/display call ONLY without poisoning process-wide cache
-    const hintAcp = Boolean(
-      hint?.isAcp
-      || hint?.mode === 'external'
-      || isAcpPresetName(hint?.agentPreset),
-    )
-    if (authoritativeAcp || hintAcp) {
+    // Client hints only restrict this call. Route switches must immediately lift old restrictions.
+    if (this.isExternalSession(sessionId) || hint?.isAcp || hint?.mode === 'external') {
       return {
         editable: false,
         branchable: false,

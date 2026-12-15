@@ -232,8 +232,7 @@ function buildHintFromList(
 
   const mode = catalogHit?.entry.mode
   const isSubagent = summary?.origin === 'subagent' || Boolean(catalogHit)
-  const isAcp =
-    mode === 'external' || (typeof agentPreset === 'string' && /acp/i.test(agentPreset))
+  const isAcp = mode === 'external'
 
   let spawnKind: 'spawn' | 'fork' | undefined
   if (mode === 'fork') {

@@ -105,6 +105,8 @@ interface CordisLikeContext {
   provide(name: string, value: unknown): void
   effect(fn: () => (() => void) | void, label?: string): void
   get?(serviceName: string): unknown
+  on?(event: 'agent/pre-step', fn: (payload: { agent: { session: { id: string } }; modelSelection: { provider: string } }, next: () => Promise<{ kind: string }>) => Promise<{ kind: string }>): void
+  on?(event: 'llm/adapters-updated', fn: () => void): void
   inject?(services: string[], callback: (scope: CordisLikeContext & { connection?: ConnectionLike }) => void): void
   tools: {
     register(tool: unknown): () => void
@@ -130,13 +132,23 @@ interface CordisLikeContext {
   }
 }
 
-function isAcpPreset(preset?: string): boolean {
-  const lower = (preset ?? '').toLowerCase()
-  return (
-    lower.includes('acp')
-    || lower.startsWith('claude-code')
-    || lower.startsWith('codex-acp')
-  )
+type Selection = { provider: string; model: string; reasoningEffort?: string }
+type AcpRoutes = { ownedProviderRoutes(): Promise<{ providers: string[] }> }
+
+async function savedSelection(ctx: CordisLikeContext, id: string) {
+  const query = ctx.get?.('sessionQuery') as {
+    observeSession?(id: string, opts: { projectionMode: 'all' }): Promise<{
+      projections?: { values: { modelSelection?: { next?: Selection } } }
+      [Symbol.dispose](): void
+    }>
+  } | undefined
+  const observation = await query?.observeSession?.(id, { projectionMode: 'all' })
+  if (!observation) return undefined
+  try {
+    return observation.projections?.values.modelSelection?.next
+  } finally {
+    observation[Symbol.dispose]()
+  }
 }
 
 function buildHostInspector(ctx: CordisLikeContext) {
@@ -148,10 +160,53 @@ function buildHostInspector(ctx: CordisLikeContext) {
     }
   }
 
+  // handlesSession is synchronous. Resolve the adapter's live registrations before
+  // AgentLoop reaches that gate, including the first step of a newly opened session.
+  let routes: Set<string> | undefined
+  let loading: Promise<void> | undefined
+  let generation = 0
+  ctx.on?.('llm/adapters-updated', () => {
+    generation++
+    routes = undefined
+    loading = undefined
+  })
+  const loadRoutes = async () => {
+    while (!routes) {
+      const acp = getService<AcpRoutes>('dshAcp')
+      if (!acp?.ownedProviderRoutes) return
+      const version = generation
+      loading ??= acp.ownedProviderRoutes().then(({ providers }) => {
+        if (generation === version) routes = new Set(providers)
+      }).finally(() => {
+        if (generation === version) loading = undefined
+      })
+      await loading
+    }
+  }
+  // The decision's route is fixed for this step even if a new model is queued
+  // during pre-step. Only use this snapshot at the synchronous AgentLoop gate.
+  const stepOwners = new Map<string, boolean>()
+  ctx.on?.('agent/pre-step', async ({ agent, modelSelection }, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject') return decision
+    await loadRoutes()
+    if (routes) stepOwners.set(agent.session.id, routes.has(modelSelection.provider))
+    else stepOwners.delete(agent.session.id)
+    return decision
+  })
+
+  const isExternal = (provider: string | undefined, preset: string | undefined) => {
+    if (provider) return routes?.has(provider) ?? false
+    // Reserved presets are a fallback only when there is no selected route.
+    return preset === 'acp-adapter' || preset === 'acp-minimal'
+  }
+
   const extractFromLiveAgent = (sessionId: string) => {
     const agents = getService<{
       get?: (id: string) => {
+        model?: { current?(): Selection | undefined }
         session?: {
+          requestHeader?(): { config?: { provider?: string } } | undefined
           header?: {
             agentPreset?: string
             parentSession?: string
@@ -167,7 +222,8 @@ function buildHostInspector(ctx: CordisLikeContext) {
     const presets = getService<{ presetForSession?: (session: unknown) => string | undefined }>('agentPresets')
     const header = live.session.header
     const agentPreset = presets?.presetForSession?.(live.session) ?? header?.agentPreset
-    const isAcp = isAcpPreset(agentPreset)
+    const provider = live.model?.current?.()?.provider ?? live.session.requestHeader?.()?.config?.provider
+    const isAcp = isExternal(provider, agentPreset)
     return {
       sessionId,
       ...(agentPreset !== undefined ? { agentPreset } : {}),
@@ -180,10 +236,17 @@ function buildHostInspector(ctx: CordisLikeContext) {
   }
 
   return {
+    takeStepOwner(sessionId: string) {
+      const owner = stepOwners.get(sessionId)
+      stepOwners.delete(sessionId)
+      return owner
+    },
     inspectSync(sessionId: string) {
+      if (!routes && getService<AcpRoutes>('dshAcp')?.ownedProviderRoutes) return undefined
       return extractFromLiveAgent(sessionId)
     },
     async inspect(sessionId: string) {
+      await loadRoutes()
       const liveMeta = extractFromLiveAgent(sessionId)
       if (liveMeta) return liveMeta
       const persistence = getService<{
@@ -198,23 +261,19 @@ function buildHostInspector(ctx: CordisLikeContext) {
         } | undefined>
       }>('sessionPersistence')
       if (!persistence?.stat) return undefined
-      try {
-        const snap = await persistence.stat(sessionId)
-        const header = snap?.header
-        if (!header) return undefined
-        const agentPreset = header.agentPreset
-        const isAcp = isAcpPreset(agentPreset)
-        return {
-          sessionId,
-          ...(agentPreset !== undefined ? { agentPreset } : {}),
-          ...(isAcp ? { isAcp: true } : {}),
-          ...(header.parentSession !== undefined ? { parentSessionId: header.parentSession } : {}),
-          ...(header.isSeeded !== undefined ? { isSeeded: header.isSeeded } : {}),
-          ...(header.origin !== undefined ? { origin: header.origin } : {}),
-          ...(header.cwd !== undefined ? { cwd: header.cwd } : {}),
-        }
-      } catch {
-        return undefined
+      const snap = await persistence.stat(sessionId).catch(() => undefined)
+      const header = snap?.header
+      if (!header) return undefined
+      const selected = routes?.size ? await savedSelection(ctx, sessionId) : undefined
+      const agentPreset = header.agentPreset
+      return {
+        sessionId,
+        ...(agentPreset !== undefined ? { agentPreset } : {}),
+        ...(isExternal(selected?.provider, agentPreset) ? { isAcp: true } : {}),
+        ...(header.parentSession !== undefined ? { parentSessionId: header.parentSession } : {}),
+        ...(header.isSeeded !== undefined ? { isSeeded: header.isSeeded } : {}),
+        ...(header.origin !== undefined ? { origin: header.origin } : {}),
+        ...(header.cwd !== undefined ? { cwd: header.cwd } : {}),
       }
     },
   }
@@ -241,15 +300,12 @@ function buildRuntimeBridge(
       const query = getService<{
         inspectSession<T>(id: string, read: (session: Session) => T): Promise<T>
       }>('sessionQuery')
-      const presets = getService<{ presetForSession(session: Session): string | undefined }>('agentPresets')
+      if ((await hostInspector.inspect(sessionId))?.isAcp) return undefined
       return query?.inspectSession(sessionId, session => {
-        const preset = presets?.presetForSession?.(session) ?? session.header.agentPreset
-        if (isAcpPreset(preset)) return undefined
         return { messages: session.deriveMessages(), cwd: session.header.cwd }
       })
     },
     async getEditBudgetFacts(sessionId: string) {
-      type Selection = { provider: string; model: string; reasoningEffort?: string }
       type Live = {
         model?: { current(): Selection | undefined }
         session?: { requestHeader?(): Parameters<typeof createEditBudgetFacts>[2] }
@@ -258,26 +314,13 @@ function buildRuntimeBridge(
       const agents = getService<{ get(id: string): Live | undefined }>('agents')
       const llm = getService<{ resolveModelInfo(provider: string, model: string): Promise<Parameters<typeof createEditBudgetFacts>[1]> }>('llm')
       if (!llm?.resolveModelInfo) return undefined
-      const savedSelection = async () => {
-        const query = getService<{ observeSession(id: string, opts: { projectionMode: 'all' }): Promise<{
-          projections?: { values: { modelSelection?: { next?: Selection } } }
-          [Symbol.dispose](): void
-        }> }>('sessionQuery')
-        const observation = await query?.observeSession(sessionId, { projectionMode: 'all' })
-        if (!observation) return undefined
-        try {
-          return observation.projections?.values.modelSelection?.next
-        } finally {
-          observation[Symbol.dispose]()
-        }
-      }
       try {
         const live = agents?.get(sessionId)
-        const selected = live ? live.model?.current() : await savedSelection()
+        const selected = live ? live.model?.current() : await savedSelection(ctx, sessionId)
         if (!selected?.provider || !selected.model) return undefined
         const { provider, model, reasoningEffort } = selected
         const info = await llm.resolveModelInfo(provider, model)
-        const current = live ? live.model?.current() : await savedSelection()
+        const current = live ? live.model?.current() : await savedSelection(ctx, sessionId)
         if (agents?.get(sessionId) !== live || current?.provider !== provider || current.model !== model ||
             current.reasoningEffort !== reasoningEffort) return undefined
         const header = live?.session?.requestHeader?.()
