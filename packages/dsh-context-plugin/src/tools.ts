@@ -75,22 +75,26 @@ export function createContextTools(manager: DshContextManager) {
     {
       name: 'context_map',
       description:
-        'Inspect the current context, including placement IDs, nested child slots, token estimates, tool call IDs, and KV cache reuse. Compressed groups list a target for context_read_frozen.',
+        'Map [slot] placement, nested slots, tokens, calls, KV reuse and context_read_frozen targets.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
+          detailed: {
+            type: 'boolean',
+            description: 'Add node IDs, paths, full titles and slices.',
+          },
           includeOmitted: {
             type: 'boolean',
-            description: 'Include omitted placements (default false).',
+            description: 'Include omitted placements.',
           },
           tail: {
             type: 'number',
-            description: 'Only list the last N matching rows (keeps header summary intact).',
+            description: 'Last N matching rows.',
           },
           minTokens: {
             type: 'number',
-            description: 'Only list rows whose estimated token count is >= minTokens (great for spotting large nodes).',
+            description: 'Minimum estimated tokens per row.',
           },
         },
       },
@@ -107,7 +111,7 @@ export function createContextTools(manager: DshContextManager) {
         render: (_args: unknown, value: { text: string }) => [{ type: 'text', text: value.text }],
       },
       async execute(
-        args: { includeOmitted?: boolean; tail?: number; minTokens?: number } = {},
+        args: { includeOmitted?: boolean; tail?: number; minTokens?: number; detailed?: boolean } = {},
         exec?: ExecContext,
       ) {
         const sessionId = requireSessionId(exec)

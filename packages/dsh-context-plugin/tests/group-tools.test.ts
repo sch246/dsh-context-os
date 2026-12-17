@@ -12,6 +12,7 @@ import {
 } from '@dsh-context-os/context-store'
 import { DshContextManager } from '../src/manager.ts'
 import { createContextTools } from '../src/tools.ts'
+import { renderAskMap } from '../src/ask-map.ts'
 
 const sessionId = 'session'
 const time = { createdAt: 1, updatedAt: 1 }
@@ -84,6 +85,19 @@ interface ReadPage {
   total: number
   nextCursor: string | null
 }
+
+it('annotates a retained child by physical index without listing frozen siblings', t => {
+  const { manager } = fixture(t)
+  seedFrozen(manager)
+  const ask = renderAskMap(manager.inspectContextMap(sessionId).data, [
+    { placementIds: ['main'], childIndexPath: [2], label: 'REMOVE' },
+  ])
+  assert.equal(ask, [
+    '[c11] main container "outer"',
+    '  KEEP [c1] main[0] context "summary"',
+    '  REMOVE [c3] main[2] user "Current pinned text"',
+  ].join('\n'))
+})
 
 it('reads physical frozen order with resumable text and nested targets while leaving context intact', async (t) => {
   const { manager, execute } = fixture(t)

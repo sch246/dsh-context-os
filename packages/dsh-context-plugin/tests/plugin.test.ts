@@ -437,11 +437,11 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
       assert.equal(pinnedJson.segmentCount, 1)
       assert.equal(pinnedJson.suggestedTitle, 'Key Findings')
       assert.match(pinnedJson.summaryText, /Distilled summary/)
-      // Prompt for pinned item must annotate [RETAIN-VERBATIM / PINNED]
+      // Pinned items remain visible
       const pinnedPromptMsg = seenLlmMessages[0]![seenLlmMessages[0]!.length - 1] as {
         content?: Array<{ text?: string }>
       }
-      assert.match(pinnedPromptMsg.content?.[0]?.text ?? '', /\[RETAIN-VERBATIM \/ PINNED\]/)
+      assert.match(pinnedPromptMsg.content?.[0]?.text ?? '', /KEEP/)
 
       // Unpin u2 (or summarize an unpinned segment) -> contextual summarize succeeds with full prefix
       manager.getStore(sid).applyOp({
@@ -2642,9 +2642,9 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
       assert.equal(okZh.json['ok'], true)
       assert.equal(okZh.json['suggestedTitle'], '排查结论')
       assert.equal(okZh.json['summaryText'], '已完成根因定位与修复。SECRET_SUMMARY_BODY')
-      // Verify maxTokens raised to 4096 & sessionId forwarded
+      // Verify maxTokens raised to 4096 and a distinct isolated session
       assert.equal(seenCalls[0]?.maxTokens, 4096)
-      assert.equal(seenCalls[0]?.sessionId, sid)
+      assert.match(seenCalls[0]?.sessionId ?? '', /^context-ask-/)
 
       // 3. Normal English generation via end_turn
       currentChunks = [
@@ -6562,7 +6562,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
     })
   })
 
-  it('Phase 4 E2E #5: POST /api/context-os.summarize includes prefix + subsequent_context, keeps earlier originals frozen, preserves tool args/4000-char budget/attachments, and accepts all-pinned and nested selections', async () => {
+  it('Phase 4 E2E #5: POST /api/context-os.summarize preserves active history, appends annotated map and custom instructions, and accepts all-pinned and nested selections', async () => {
     await withTempDir(async (dir) => {
       const manager = new DshContextManager(dir)
       const routes = new Map<string, ConnectionFetchRegistration>()
@@ -6669,6 +6669,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
             body: JSON.stringify({
               sessionId: sid,
               placementIds: [pPinUser, pTool, pMid],
+              instruction: '只保留证据和关键路径',
             }),
           }),
         )
@@ -6688,14 +6689,13 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
         assert.ok(!serializedAll.includes('SECRET_HIDDEN_OLD_TEXT'), 'collapsed hidden source must NEVER leak into summarize prompt')
 
         const promptText = call1Msgs[call1Msgs.length - 1]!.content[0]!.text ?? ''
-        assert.match(promptText, /\[RETAIN-VERBATIM \/ PINNED\]/)
-        assert.match(promptText, /\[REPLACE\]/)
-        assert.ok(promptText.includes('{"pattern":"FOLD_MAGIC","path":"src/"}'), 'tool arguments must be preserved')
-        assert.ok(promptText.includes('truncated, total 5000 chars'), 'verbose tool output must be budgeted to 4000 chars')
-        assert.ok(promptText.includes('image×1'), 'non-text contentBlocks must be annotated')
-        assert.ok(promptText.includes('<subsequent_context>'), 'subsequent context must be included')
-        assert.ok(promptText.includes('POST_CONTEXT_DEPENDENCY_1'))
-        assert.ok(promptText.includes('POST_CONTEXT_DEPENDENCY_2'))
+        assert.match(promptText, /KEEP .*Check this screenshot/)
+        assert.match(promptText, /REMOVE .*grep\(call_grep_1\)/)
+        assert.match(promptText, /只保留证据和关键路径$/)
+        assert.doesNotMatch(promptText, /<subsequent_context>|<target_segment>|truncated, total/)
+        const inherited = JSON.stringify(call1Msgs.slice(0, -1))
+        assert.match(inherited, /FOLD_MAGIC/)
+        assert.match(inherited, /POST_CONTEXT_DEPENDENCY_1.*POST_CONTEXT_DEPENDENCY_2/)
 
         // 2. All-pinned selection succeeds without ALL_PINNED error
         const res2 = await sumRoute.fetch(
@@ -6728,7 +6728,7 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
         assert.equal(json3['ok'], true)
         assert.equal(json3['targetCount'], 2)
         const call3Msgs = capturedCalls[2] as Array<{ content: Array<{ text?: string }> }>
-        const prompt3 = call3Msgs[call3Msgs.length - 1]!.content[0]!.text ?? ''
+        const prompt3 = JSON.stringify(call3Msgs.slice(0, -1))
         assert.ok(prompt3.includes('EARLIER_FOLD_SUMMARY_ONLY'))
         assert.ok(prompt3.includes('PREFIX_CONTEXT_MARKER'))
         assert.ok(!prompt3.includes('SECRET_HIDDEN_OLD_TEXT'))

@@ -12,6 +12,7 @@ import {
 import { DshContextManager, type DshMessage } from './manager.ts'
 import { normalizeDefaultPinRules, type DefaultPinRule } from './default-pin-rules.ts'
 import { createContextTools } from './tools.ts'
+export type { ContextAnnotation, ContextAskInput, ContextAskResult } from './context-ask.ts'
 
 export {
   ContextForbiddenError,

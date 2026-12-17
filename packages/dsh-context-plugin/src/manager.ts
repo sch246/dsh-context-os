@@ -49,6 +49,8 @@ import { RunTraceStore } from '@dsh-context-os/run-trace'
 import { foldSnapshot, type FoldMapRow, type FoldSnapshot } from './fold-range.ts'
 import { normalizeDefaultPinRules, type DefaultPinRule } from './default-pin-rules.ts'
 import { collectLlmTextStream, isValidModelSelection, parseSummarizeProtocolOutput, type HostRuntimeBridge } from './http.ts'
+import { askTask, isolatedTurn, compressionPrompt, type ContextAnnotation, type ContextAskInput, type ContextAskResult } from './context-ask.ts'
+import { renderAskMap } from './ask-map.ts'
 
 export type ContextCompactionTrigger = 'manual' | 'pressure' | 'context-overflow'
 
@@ -830,6 +832,53 @@ export class DshContextManager {
     this.compactKeepRecentTurns = turns
   }
 
+  /** Ask about the active view without appending a turn or moving its cursor. */
+  async ask(input: ContextAskInput): Promise<ContextAskResult> {
+    const { sessionId } = input
+    input.signal?.throwIfAborted()
+    assertValidSessionId(sessionId)
+    if (!input.prompt.trim()) throw new Error('Missing context question')
+    if (this.isExternalSession(sessionId)) throw new ContextForbiddenError('外部代理会话不支持独立上下文推理')
+    if (!this.hasWorkspace(sessionId)) throw new Error(`Workspace "${sessionId}" not initialized`)
+    const runtime = this.runtimeBridge
+    if (!runtime?.streamLlm) throw new Error('Context ask requires the host LLM streaming service')
+    const selection = input.model ?? [
+      runtime.getAgent?.(sessionId)?.model?.current?.(),
+      this.getLastModelSelection(sessionId),
+      runtime.getDefaultModel?.(),
+    ].find(isValidModelSelection)
+    if (!isValidModelSelection(selection)) throw new ContextSummarizeError('No model available for context ask', 'NO_MODEL_AVAILABLE')
+    const store = this.getStore(sessionId)
+    // Finish the read transaction before starting any asynchronous work.
+    const { sourceRevision, messages } = store.runInReadSnapshot(() => this.readAsk(store, input, selection))
+    const signal = input.signal ?? new AbortController().signal
+    const { text, finishReason, usage } = await collectLlmTextStream(runtime.streamLlm({
+      ...selection, ...isolatedTurn(sessionId), messages, signal,
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+    }))
+    signal.throwIfAborted()
+    return { sourceRevision, text, ...(finishReason && { finishReason }), ...(usage && { usage }) }
+  }
+
+  private readAsk(store: ContextWorkspaceStore, input: ContextAskInput, fallbackModel: { provider: string; model: string }) {
+    const sourceRevision = store.getGraph().revision ?? 0
+    if (input.expectedRevision !== undefined && input.expectedRevision !== sourceRevision) {
+      throw new ContextConflictError('上下文已更新，请重新预览')
+    }
+    const { mat } = this.buildEffectiveMaterialization(store, { fallbackModel })
+    const messages = mat.messages.map(m => this.toDshMessage(m, store, fallbackModel))
+      .filter((m): m is DshMessage => m !== null)
+    let mapText: string | undefined
+    if (input.map) {
+      const full = input.map.mode === 'full'
+      const map = this.readContextMap(store, input.sessionId, { detailed: full })
+      const annotated = input.map.annotations?.length ? renderAskMap(map.data, input.map.annotations) : undefined
+      mapText = annotated && full ? `${annotated}\n${map.text}` : annotated ?? map.text
+    }
+    messages.push(askTask(input.prompt, sourceRevision, mapText))
+    return { sourceRevision, messages }
+  }
+
   /** Compress older active entries without modifying shared history. */
   async compactSession(input: ContextCompactSessionInput): Promise<ContextCompactSessionOutput | null> {
     input.signal.throwIfAborted()
@@ -879,31 +928,24 @@ export class DshContextManager {
     const beforeTokens = materialized.items.reduce((sum, item) =>
       targetSet.has(item.placementId ?? '') ? sum + item.estimatedTokens : sum, 0)
 
-    const runtime = this.runtimeBridge
-    if (!runtime?.streamLlm) {
-      throw new Error('Context compaction requires the host LLM streaming service')
-    }
-    const selection = [
-      runtime.getAgent?.(sessionId)?.model?.current?.(),
-      this.getLastModelSelection(sessionId),
-      runtime.getDefaultModel?.(),
-    ].find(isValidModelSelection)
-    if (!selection) throw new ContextSummarizeError('No model available for context compaction; select a session model first', 'NO_MODEL_AVAILABLE')
-    const built = this.buildSummarizeMessages(sessionId, { placementIds, expectedRevision })
+    const retained = entries.flatMap(entry => entry.kind === 'placement' && !targetSet.has(entry.placementId) ? [entry.placementId] : [])
+    const collected = await this.ask({
+      sessionId, expectedRevision, signal: input.signal, maxTokens: 4096,
+      prompt: compressionPrompt(),
+      map: { mode: 'compact', annotations: [
+        { label: 'REMOVE', placementIds: plan.frozenPlacementIds },
+        { label: 'KEEP', placementIds: retained },
+      ] },
+    })
     input.signal.throwIfAborted()
-    const collected = await collectLlmTextStream(runtime.streamLlm({
-      ...selection,
-      messages: built.messages,
-      maxTokens: 4096,
-      sessionId,
-      signal: input.signal,
-    }))
-    input.signal.throwIfAborted()
-    const finishKind = collected.finishReason?.kind
-    if (!finishKind || !['stop', 'end_turn', 'end-turn', 'completed'].includes(finishKind)) {
-      throw new ContextSummarizeError(`Context compaction summary did not complete (${finishKind ?? 'incomplete stream'})`, 'LLM_ERROR')
+    const reason = collected.finishReason
+    if (!reason || !['stop', 'end_turn', 'end-turn', 'completed'].includes(reason.kind)) {
+      const detail = reason?.failure?.message?.trim() || reason?.message?.trim() || reason?.error?.trim()
+      const code = reason?.failure?.code
+      const fallback = `Context compaction summary did not complete (${reason?.kind ?? 'incomplete stream'})`
+      throw new ContextSummarizeError(`${code ? `[${code}] ` : ''}${detail || fallback}`, code || 'LLM_ERROR', reason?.failure?.status)
     }
-    const parsed = parseSummarizeProtocolOutput(collected.text.trim(), built.defaultTitle, built.segmentCount)
+    const parsed = parseSummarizeProtocolOutput(collected.text.trim(), `Summary (${plan.frozenCount} items)`, 1)
     if (!parsed?.summaryText.trim()) {
       throw new ContextSummarizeError('Context compaction returned an empty summary', 'EMPTY_OUTPUT')
     }
@@ -2754,7 +2796,7 @@ export class DshContextManager {
   /** Build a compact, low-token context map including relative paths, tool callIds, nested child slotIds, and KV cache diff. */
   inspectContextMap(
     sessionId: string,
-    options: { includeOmitted?: boolean; tail?: number; minTokens?: number } = {},
+    options: { includeOmitted?: boolean; tail?: number; minTokens?: number; detailed?: boolean } = {},
   ): { text: string; data: Record<string, unknown>; snapshot: FoldSnapshot } {
     const store = this.getStore(sessionId)
     return store.runInReadSnapshot(() => this.readContextMap(store, sessionId, options))
@@ -2763,7 +2805,7 @@ export class DshContextManager {
   private readContextMap(
     store: ContextWorkspaceStore,
     sessionId: string,
-    options: { includeOmitted?: boolean; tail?: number; minTokens?: number },
+    options: { includeOmitted?: boolean; tail?: number; minTokens?: number; detailed?: boolean },
   ) {
     const traceStore = this.getTraceStore(sessionId)
     const graph = store.getGraph()
@@ -2868,6 +2910,11 @@ export class DshContextManager {
       return { node: tree, tokens: tok, children: [] }
     }
 
+    const preview = (text: string) => {
+      const chars = Array.from(text.trimStart().slice(0, 160).replace(/\s+/g, ' ').trimEnd())
+      return chars.length > 48 ? `${chars.slice(0, 48).join('')}…` : chars.join('')
+    }
+
     const emitResolvedTree = (resolved: ResolvedTreeTokens): void => {
       const occ = resolved.node.occurrence
       const node = graph.nodes[occ.nodeId]
@@ -2921,14 +2968,27 @@ export class DshContextManager {
             : `#${(occ.sliceIndex ?? 0) + 1}${idxSuffix}`
       }
 
-      const line =
-        `${indent}${slotTag}${locationLabel} | ${occ.nodeId} | ${node.kind} | ~${tok}t`
-        + (flags.length > 0 ? ` | [${flags.join(',')}]` : '')
-        + (relFile ? ` | ${relFile}` : '')
-        + ` | ${node.title}`
-        + (toolInfo?.suffix ?? '')
+      const title = preview(node.title)
+      const original = occ.visible && (node.kind === 'user' || node.kind === 'assistant')
+        ? store.getNodeBody(node.id)?.text ?? node.inlineText
+        : undefined
+      const anchor = (original && preview(original)) || title
+      // Indentation and slot IDs identify children. Filtered views may omit the parent.
+      const showOwner = !occ.depth || !slotTag || tail !== undefined || minTokens !== undefined
+      const compactFlags = flags.filter(flag => !flag.startsWith('src:') && !flag.startsWith('autoGroup:')
+        && (showOwner || !flag.startsWith('in:')))
+      const line = options.detailed
+        ? `${indent}${slotTag}${locationLabel} | ${occ.nodeId} | ${node.kind} | ~${tok}t`
+          + (flags.length > 0 ? ` | [${flags.join(',')}]` : '')
+          + (relFile ? ` | ${relFile}` : '')
+          + ` | ${node.title}`
+          + (toolInfo?.suffix ?? '')
+        : `${indent}${slotTag}${showOwner ? `${locationLabel} ` : ''}${node.kind} ~${tok}t`
+          + (compactFlags.length ? ` [${compactFlags.join(',')}]` : '')
+          + (toolInfo?.suffix || ` ${title || anchor}`)
 
       const rowData: FoldMapRow = {
+        anchor,
         ...(compression ? { compression } : {}),
         ...(occ.childSlotPath ? { childSlotPath: occ.childSlotPath } : {}),
         ...(occ.depth === 0 && occ.placementId !== undefined ? { placementId: occ.placementId } : {}),
@@ -3031,7 +3091,7 @@ export class DshContextManager {
           : 'empty'
 
     const lines: string[] = []
-    lines.push(`workspace: ${store.dir}`)
+    if (options.detailed) lines.push(`workspace: ${store.dir}`)
     lines.push(
       `cursor: ${cursorLabel} | tokens: ~${mat.totalEstimatedTokens} | kvReuse: ${kvDiff.reusableMessages} msgs (~${kvDiff.reusableTokens} tok)`
       + (kvDiff.invalidatedFromIndex !== null ? ` | kvBreakAt: #${kvDiff.invalidatedFromIndex}` : ''),
@@ -3054,7 +3114,7 @@ export class DshContextManager {
       title: s.title,
       itemCount: s.nodeIds.length,
     }))
-    if (slices.length > 0) {
+    if (options.detailed && slices.length > 0) {
       lines.push(`slices: ${slices.map((s) => `${s.id}:${s.title}(${s.itemCount})`).join(', ')}`)
     }
 
@@ -3231,16 +3291,7 @@ export class DshContextManager {
       warnings: frozen.some(id => hasPinnedRecursive(graph, id)) ? ['选中组内的钉住项也会随组冻结。'] : [] }
   }
 
-  /**
-   * Build messages for contextual AI summarization on the frozen compiled active view:
-   * - Includes full preceding effective context as prefix messages (preserving KV cache & keeping earlier folds collapsed)
-   * - Includes clearly delimited `<target_segment>` annotating each item as `[RETAIN-VERBATIM / PINNED]` or `[REPLACE]`
-   *   without splitting around pinned items or rejecting all-pinned selections
-   * - Includes `<subsequent_context>` when entries follow the target range as read-only reference for disambiguation/dependencies
-   * - Enforces a strict scope firewall (prefix/system/runtime/subsequent are read-only), historical tense + open-objectives
-   *   carry-forward, KEEP VERBATIM/DROP fidelity rules, language preservation, and automatic Tier 2 distillation for nested folds
-   * - Preserves full tool call arguments, budgets verbose tool outputs to 4000 chars, and annotates non-text contentBlocks.
-   */
+  /** Prepare the same isolated turn for an editable, streaming selection preview. */
   buildSummarizeMessages(
     sessionId: string,
     targetOrPlacementIds: readonly string[] | SummarizeTargetInput,
@@ -3315,262 +3366,44 @@ export class DshContextManager {
       throw new ContextConflictError(`Placement "${pid}" is not on the active chain`)
     }
 
-    const orderedTargetIndices = [...selectedEntryIndices].sort((a, b) => a - b)
-    if (orderedTargetIndices.length === 0) {
+    if (selectedEntryIndices.size === 0) {
       throw new Error('No active targets selected to summarize')
     }
 
-    const firstTargetIdx = orderedTargetIndices[0]!
-    const lastTargetIdx = orderedTargetIndices[orderedTargetIndices.length - 1]!
-    const fallbackModel = this.getLastModelSelection(sessionId) ?? { provider: 'unknown', model: 'unknown' }
-
-    // Build prefix messages from the frozen compiled active view (keeping earlier folds collapsed)
-    const prefixMessages: DshMessage[] = []
-    if (firstTargetIdx > 0) {
-      const { mat, implicitRuntime } = this.buildEffectiveMaterialization(store, { fallbackModel })
-      for (const item of mat.items) {
-        if (implicitRuntime && item === implicitRuntime.item) {
-          for (const m of item.messages) {
-            const converted = this.toDshMessage(m, store, fallbackModel)
-            if (converted) prefixMessages.push(converted)
-          }
-          continue
-        }
-        const entryIdx =
-          item.placementId !== undefined
-              ? placementEntryIdx.get(item.placementId)
-              : undefined
-        if (entryIdx !== undefined && entryIdx < firstTargetIdx) {
-          for (const m of item.messages) {
-            const converted = this.toDshMessage(m, store, fallbackModel)
-            if (converted) prefixMessages.push(converted)
-          }
-        }
-      }
-    }
-
-    const MAX_TOOL_RESULT_CHARS = 4000
-    const formatBudgetedToolOutput = (raw: string): string => {
-      if (raw.length <= MAX_TOOL_RESULT_CHARS) return raw
-      return `${raw.slice(0, MAX_TOOL_RESULT_CHARS)}\n...[truncated, total ${raw.length} chars]`
-    }
-
-    const formatNonTextBlocksSummary = (blocks: readonly unknown[] | undefined): string => {
-      if (!Array.isArray(blocks) || blocks.length === 0) return ''
-      const counts = new Map<string, number>()
-      for (const blk of blocks) {
-        if (!blk || typeof blk !== 'object') continue
-        const t = (blk as { type?: unknown }).type
-        if (typeof t !== 'string' || t === 'text' || t === 'reasoning' || t === 'tool-call') continue
-        counts.set(t, (counts.get(t) ?? 0) + 1)
-      }
-      if (counts.size === 0) return ''
-      const parts = [...counts.entries()].map(([type, count]) => `${type}×${count}`)
-      return `[Non-text blocks: ${parts.join(', ')}]`
-    }
-
-    const renderNodeRecursive = (nodeId: string, depth = 0): string => {
-      const node = graph.nodes[nodeId]
-      if (!node) return ''
-      const indent = '  '.repeat(depth)
-      if (node.kind === 'container') {
-        const inner = effectiveChildren(node)
-          .map((cid) => renderNodeRecursive(cid, depth + 1))
-          .filter((s) => s.length > 0)
-          .join('\n')
-        return `${indent}[Group: ${node.title}]\n${inner}`
-      }
-      const loaded = store.getNodeBody(nodeId)
-      if (node.kind === 'tool-pair' && loaded?.toolPair) {
-        const pair = loaded.toolPair
-        const name = pair.call.name || pair.result.name || 'tool'
-        const validMeta = filterValidToolMeta(node, pair)
-        const attachNote = formatNonTextBlocksSummary(validMeta?.[pair.call.callId]?.contentBlocks)
-        const errTag = pair.result.isError ? ' [ERROR]' : ''
-        const lines = [
-          `${indent}[tool-pair: ${node.title}]`,
-          `${indent}Call: ${name}(${pair.call.arguments})`,
-          `${indent}Result${errTag}: ${formatBudgetedToolOutput(pair.result.content)}`,
-        ]
-        if (attachNote) lines.push(`${indent}${attachNote}`)
-        return lines.join('\n')
-      }
-      if (node.kind === 'tool-exchange' && loaded?.toolExchange) {
-        const ex = loaded.toolExchange
-        const validMeta = filterValidToolMeta(node, ex)
-        const resultByCallId = new Map(ex.results.map((r) => [r.callId, r]))
-        const matchedCallIds = new Set<string>()
-        const lines: string[] = [`${indent}[tool-exchange: ${node.title}]`]
-        if (ex.assistantText) lines.push(`${indent}Assistant: ${ex.assistantText}`)
-        for (const call of ex.calls) {
-          matchedCallIds.add(call.callId)
-          const res = resultByCallId.get(call.callId)
-          const errTag = res?.isError ? ' [ERROR]' : ''
-          lines.push(`${indent}Call: ${call.name}(${call.arguments})`)
-          if (res) {
-            lines.push(`${indent}Result${errTag}: ${formatBudgetedToolOutput(res.content)}`)
-          }
-          const attachNote = formatNonTextBlocksSummary(validMeta?.[call.callId]?.contentBlocks)
-          if (attachNote) lines.push(`${indent}${attachNote}`)
-        }
-        for (const res of ex.results) {
-          if (matchedCallIds.has(res.callId)) continue
-          const errTag = res.isError ? ' [ERROR]' : ''
-          lines.push(`${indent}Result(${res.name || res.callId})${errTag}: ${formatBudgetedToolOutput(res.content)}`)
-          const attachNote = formatNonTextBlocksSummary(validMeta?.[res.callId]?.contentBlocks)
-          if (attachNote) lines.push(`${indent}${attachNote}`)
-        }
-        return lines.join('\n')
-      }
-      const text = loaded?.text ?? node.inlineText ?? ''
-      const attachNote = formatNonTextBlocksSummary(node.contentBlocks)
-      const lines = [`${indent}[${node.kind}: ${node.title}]`]
-      if (text.length > 0) lines.push(text)
-      if (attachNote) lines.push(`${indent}${attachNote}`)
-      return lines.join('\n')
-    }
-
-    const targetSections: string[] = []
+    const annotations: ContextAnnotation[] = []
     let pinnedCount = 0
-    let targetCount = 0
-    let nestedSummaryCount = 0
-    let rawTargetCount = 0
-    let replaceCount = 0
-
-    for (const idx of orderedTargetIndices) {
-      const entry = compiledView.entries[idx]!
-      for (const id of selectedChildren ?? [entry.nodeId]) {
-        const node = graph.nodes[id]
-        if (!node) throw new ContextConflictError('选区成员已不存在')
-        targetCount += 1
-        if (node.compression) nestedSummaryCount += 1
-        else rawTargetCount += 1
-        const pinned = retainForCompression(graph, id)
-        if (pinned) pinnedCount += 1
-        else replaceCount += 1
-        const tag = pinned ? '[RETAIN-VERBATIM / PINNED]' : '[REPLACE]'
-        targetSections.push(`${tag}\n${renderNodeRecursive(id)}`)
+    const remove: string[] = []
+    const pinnedSelection: string[] = []
+    const keep: string[] = []
+    for (const [placementId, idx] of placementEntryIdx) {
+      if (!selectedEntryIndices.has(idx)) {
+        keep.push(placementId)
+      } else if (selectedChildren) {
+        const path = input.containerPath!.map(step => step.index)
+        selectedChildren.forEach((id, i) => {
+          const pinned = retainForCompression(graph, id)
+          if (pinned) pinnedCount++
+          annotations.push({ placementIds: [placementId], label: pinned ? 'KEEP' : 'REMOVE',
+            childIndexPath: [...path, input.childSteps![i]!.index] })
+        })
+      } else if (retainForCompression(graph, compiledView.entries[idx]!.nodeId)) {
+        pinnedCount++
+        pinnedSelection.push(placementId)
+      } else {
+        remove.push(placementId)
       }
     }
-
-    if (targetCount === 0) {
-      throw new Error('No active targets selected to summarize')
-    }
-
-    // Build subsequent context (entries after lastTargetIdx) keeping folds collapsed
-    const subsequentSections: string[] = []
-    for (let i = lastTargetIdx + 1; i < compiledView.entries.length; i += 1) {
-      const entry = compiledView.entries[i]!
-      if (graph.nodes[entry.nodeId]) {
-        subsequentSections.push(renderNodeRecursive(entry.nodeId))
-      }
-    }
-
-    const bodyForPrompt = targetSections.join('\n\n---\n\n')
-    const hasPrefixContext = prefixMessages.length > 0
-    const hasSubsequentContext = subsequentSections.length > 0
-    const hasNestedSummaries = nestedSummaryCount > 0
-    const isPureDistillation = hasNestedSummaries && rawTargetCount === 0
-
-    const subsequentBlock = hasSubsequentContext
-      ? '\n\n以下 <subsequent_context> 为选区之后的只读参照对话（会继续保留在上下文中），仅用于消歧与判断依赖，严禁将其内容写入本摘要：\n'
-        + `<subsequent_context>\n${subsequentSections.join('\n\n---\n\n')}\n</subsequent_context>`
-      : ''
-
-    const outsideSources: string[] = ['系统提示词、运行环境与工具说明']
-    if (hasPrefixContext) outsideSources.push('上面的前文对话')
-    if (hasSubsequentContext) outsideSources.push('下方 <subsequent_context> 中的后续对话')
-
-    const referenceRuleLine =
-      hasPrefixContext && hasSubsequentContext
-        ? '- 只读参照的唯一用途：① 消歧 <target_segment> 中的指代与背景；② 判断 <target_segment> 中哪些细节仍被后文依赖（应保留）或已被后文消耗/推翻（可精简或标明）。'
-        : hasPrefixContext
-          ? '- 只读参照的唯一用途：消歧 <target_segment> 中的指代与背景，切勿将前文内容本身写进本摘要。'
-          : hasSubsequentContext
-            ? '- 只读参照的唯一用途：消歧 <target_segment> 中的指代，并判断 <target_segment> 中哪些细节仍被后文依赖（应保留）或已被后文消耗/推翻（可精简或标明）。'
-            : null
-
-    const itemRoleLines: string[] = []
-    if (replaceCount > 0) {
-      itemRoleLines.push('- [REPLACE] 条目在压缩后将移出后续输入，原文可按需读取，摘要应能独立表达关键信息。')
-    }
-    if (pinnedCount > 0) {
-      itemRoleLines.push('- [RETAIN-VERBATIM / PINNED] 条目将原样保留在组中，摘要只需一笔带过其主题与上下文衔接，不必重复抄写全文。')
-    }
-
-    const scopeFirewallBlock = [
-      '【范围防火墙（最高优先级）】',
-      '- 只总结 <target_segment> 内部实际发生的内容。',
-      `- 位于 <target_segment> 之外的一切内容（包括${outsideSources.join('、')}）都会继续保留在上下文中，仅作为只读参照（READ-ONLY），严禁将其中的设定、环境信息、已有事实、任务或后续进展抄写、概括或固化进本摘要。`,
-      ...(referenceRuleLine ? [referenceRuleLine] : []),
-      '- 按 <target_segment> 的实际信息量如实概括：若选区仅包含简短寒暄、确认或单一微操作，用 1–2 行如实概括即可，严禁为了凑结构而编造章节或从范围外抓取信息充数。',
-    ].join('\n')
-
-    const temporalAndObjectivesBlock = [
-      '【条目语义、历史时态与未完成目标】',
-      ...itemRoleLines,
-      '- 历史时态纪律：摘要记录的是该选区覆盖期间的历史事实，涉及任务进度须标注为历史状态（如「截至本段状态：…」），绝不写成活着的「当前待执行指令」；引用用户短原话须忠实原文，切勿编造或把转述伪装成原话。',
-      '- 未完成目标延续：若 <target_segment> 内存在截至选区末尾仍未完成且未被推翻的用户目标（且未被后续对话完成或取代），须单列一行「未完成目标：」（英文语境用 Open objectives:）清晰列出；若无此类目标则不要输出此行。',
-    ].join('\n')
-
-    const compressionDisciplineBlock = isPureDistillation
-      ? [
-          '【二次蒸馏纪律（Tier 2 Distillation）】',
-          '<target_segment> 中的条目均为已压缩的历史摘要，请进一步蒸馏——只保留对后续工作有长期价值的沉淀，舍弃历史过程：',
-          '- 保留（KEEP）：',
-          '  1. 最终决策及理由（「选 X 而非 Y，因为 Z」，“因为”不可丢）、终态结果（版本/PR/修复或延后结论）、关键教训（「尝试 X，因 Y 失败」）与硬约束；',
-          '  2. 涉及的核心模块路径与函数/类/类型名（足以定位代码即可，不保留细碎行号与完整签名）；',
-          '  3. 探索性内容仅留一行结论；若内容已被推翻或废弃，仅留一行标记（如「[已过时/已被替代：原因]」）并舍弃旧细节；',
-          '  4. 源摘要中所有仍未完成且未被推翻的用户目标，必须原样延续至「未完成目标：」（或 Open objectives:），绝不可在蒸馏中丢失；源摘要中残留的旧「当前任务」须改写为历史状态。',
-          '- 丢弃（DROP）：精确行号、diff 与冗长代码片段、构建/测试/评审过程细节、中间排查步骤与冗长日志。',
-          '- 合并综合：以结果开头而非过程开头；跨源块属于同一主题的内容合并为一组要点并去重。',
-        ].join('\n')
-      : [
-          '【高保真压缩纪律】',
-          '- 高保真保留（KEEP VERBATIM，勿随意改写或省略）：',
-          '  1. 用户目标、硬约束、优先级、验收标准，以及选区内的目标转向（如「原目标 X → 因 Y 转向 Z」）与关键动作的目的；',
-          '  2. 关键决策及其理由（「选 X 而非 Y，因为 Z」，“因为”不可丢），以及核心结论、量化对比数据与机制；',
-          '  3. 精确技术事实：带目录前缀的完整文件路径与行号（不简写为裸文件名）、关键函数/类/类型签名及承载结论的关键代码行、原始报错与关键堆栈、精确版本号/配置键/阈值；',
-          '  4. 仍开放的问题与未决 TODO。',
-          '- 精准丢弃（DROP，提炼信号、舍弃过程容器）：',
-          '  - 已提取出报错或结果的冗长构建/测试/命令日志、重复文件读取与状态检查、已收敛的来回讨论与自我纠错过程；',
-          '  - 死胡同试错仅留一行教训（「尝试 X，因 Y 失败」）；',
-          '  - 丢弃大段工具输出、脚本或长分析时，补一行内容覆盖面说明（说明其覆盖了哪些维度/测试，而不只写路径），便于按相关性决定是否解压回看。',
-          '- 篇幅紧张时的保留优先级：用户目标/转向与硬约束 > 决策与理由 > 精确技术事实（路径/签名/报错/数值） > 结论与发现 > 失败教训。',
-          ...(hasNestedSummaries
-            ? ['- 嵌套摘要处理：选区中包含已压缩的 [summary ...] 块，对它们按蒸馏原则保留最终决策、结论、约束、教训与未完成目标，舍弃旧过程细节，并与选区内的同主题内容合并去重。']
-            : []),
-        ].join('\n')
-
-    const formatBlock = [
-      '【语言与输出格式】',
-      '- 语言保真：使用 <target_segment> 对话的主语言撰写标题与摘要，不擅自翻译；混合语言保留各自语段语言；代码、命令、文件路径、标识符与原始报错保持原样；直接输出真实字符，不要照抄工具输出中的 \\uXXXX 转义串。',
-      '- 表达风格：用紧凑、易扫读的要点表达（多主题时可用简短小标题分组，内容简短时直接 1–2 行概括），不写冗长流水账，不模仿前文旧摘要的格式。',
-      '- 输出协议（严格遵守）：第一行直接以 "TITLE: <不超过20字的简短标题>" 开头（不要加 Markdown 标题符、加粗或代码块围栏），空一行后直接输出摘要正文。',
-      ...(effectiveInstruction
-        ? [`- 附加要求（在遵守上述范围边界与输出协议的前提下优先满足）：${effectiveInstruction}`]
-        : []),
-    ].join('\n')
-
-    const promptText = [
-      '你的唯一任务：仅将下方 <target_segment> 内的内容压缩为一份准确、凝练的摘要。',
-      scopeFirewallBlock,
-      temporalAndObjectivesBlock,
-      compressionDisciplineBlock,
-      formatBlock,
-      `<target_segment>\n${bodyForPrompt}\n</target_segment>${subsequentBlock}`,
-    ].join('\n\n')
-
-    const messages: DshMessage[] = [
-      ...prefixMessages,
-      {
-        id: `ctx_summarize_${randomUUID().slice(0, 8)}`,
-        role: 'user',
-        content: [{ type: 'text', text: promptText }],
-        source: { kind: 'user' },
-      },
-    ]
-
+    const targetCount = selectedChildren?.length ?? selectedEntryIndices.size
+    const pinnedOnly = pinnedCount === targetCount
+    if (pinnedOnly) for (const annotation of annotations) annotation.label = 'KEEP-SELECTED'
+    annotations.push(
+      { label: 'REMOVE', placementIds: remove },
+      { label: pinnedOnly ? 'KEEP-SELECTED' : 'KEEP', placementIds: pinnedSelection },
+      { label: 'KEEP', placementIds: keep },
+    )
+    const { messages } = this.readAsk(store, {
+      sessionId, prompt: compressionPrompt(effectiveInstruction, pinnedOnly), map: { mode: 'compact', annotations },
+    }, this.getLastModelSelection(sessionId) ?? { provider: 'unknown', model: 'unknown' })
     return {
       messages,
       pinnedCount,

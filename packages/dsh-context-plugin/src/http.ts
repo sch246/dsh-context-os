@@ -1,3 +1,4 @@
+import { isolatedTurn } from './context-ask.ts'
 import { estimateEditBudget, isNestedTruncation, EditBudgetExceededError, type EditBudgetFacts } from './edit-budget.ts'
 import { randomUUID } from 'node:crypto'
 import {
@@ -336,6 +337,8 @@ export interface HostRuntimeBridge {
     model: string
     reasoningEffort?: string
     messages: readonly unknown[]
+    execution?: { mode: 'isolated'; sourceSessionId: string }
+    tools?: readonly never[]
     maxTokens?: number
     sessionId?: string
     signal?: AbortSignal
@@ -1355,7 +1358,7 @@ export function registerContextHttpRoutes(
           ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
           messages: built.messages,
           maxTokens: SUMMARIZE_MAX_TOKENS,
-          sessionId,
+          ...isolatedTurn(sessionId),
           signal: abort.signal,
         })
         collected = await collectLlmTextStream(stream, partialOut, emit ? (text) => {

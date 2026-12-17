@@ -73,9 +73,11 @@ test('nested preview, summary and write agree on the last occurrence of A in A B
   const selection = { ownerPlacementId, containerPath: [], childSteps: [{ index: 2, expectedNodeId: a }] }
   const plan = manager.previewCompression(sid, selection)
   assert.equal(plan.frozenCount, 1)
-  const prompt = JSON.stringify(manager.buildSummarizeMessages(sid, selection).messages)
-  assert.match(prompt, /repeat-body/)
-  assert.doesNotMatch(prompt, /unique-body/)
+  const { messages } = manager.buildSummarizeMessages(sid, selection, '保留原始数值')
+  const task = messages.at(-1)!.content[0]!.text as string
+  assert.match(task, /KEEP .*\[1\] context "unique-body"/)
+  assert.match(task, /REMOVE .*\[2\] context "repeat-body"/)
+  assert.match(task, /保留原始数值$/)
   assert.throws(() => manager.previewCompression(sid, { ...selection, childSteps: [{ index: 1, expectedNodeId: a }] }))
   store.applyOp({ ...selection, type: 'group.compress', summaryTitle: 'third', summaryText: 'third-only' }, { expectedRevision: plan.revision })
   const graph = store.getGraph()
