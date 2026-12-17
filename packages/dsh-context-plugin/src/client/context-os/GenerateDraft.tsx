@@ -1,7 +1,9 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { generateDraft } from './api.ts'
 import type { NodeFieldsValue } from './BlockEditor.tsx'
+import { shouldConfirmOverwriteGeneratedFields } from './draft-compare.ts'
 import type { Fields } from './editor-fields.ts'
+import { EMPTY_THINKING_STATE, type ThinkingState } from './ThinkingDisclosure.tsx'
 import type { ToolCallView, ToolPairBody } from './types.ts'
 import css from './ContextOS.module.css'
 
@@ -78,16 +80,28 @@ export function draftEditor(value: NodeFieldsValue, summaryInstruction?: string)
   return { editor, parse }
 }
 
-export function GenerateDraft({ sessionId, source, busy, summaryInstruction }: {
+export function GenerateDraft({ sessionId, source, baseline, busy, summaryInstruction, onReasoningChange }: {
   sessionId: string
   summaryInstruction?: string | undefined
   source: Pick<Fields, 'read' | 'write'>
+  baseline?: NodeFieldsValue | undefined
   busy: boolean
+  onReasoningChange?: ((state: ThinkingState) => void) | undefined
 }) {
   const active = useRef<AbortController | null>(null)
+  const fallbackBaselineRef = useRef<NodeFieldsValue | null>(null)
+  const reasoningRef = useRef('')
+  const onReasoningChangeRef = useRef(onReasoningChange)
+  onReasoningChangeRef.current = onReasoningChange
+  if (fallbackBaselineRef.current === null) {
+    fallbackBaselineRef.current = source.read()
+  }
   const [generating, setGenerating] = useState(false)
   const [error, setError] = useState('')
   useLayoutEffect(() => {
+    fallbackBaselineRef.current = source.read()
+    reasoningRef.current = ''
+    onReasoningChangeRef.current?.(EMPTY_THINKING_STATE)
     setGenerating(false)
     setError('')
     return () => { active.current?.abort(); active.current = null }
@@ -98,15 +112,36 @@ export function GenerateDraft({ sessionId, source, busy, summaryInstruction }: {
       active.current.abort()
       active.current = null
       setGenerating(false)
+      onReasoningChangeRef.current?.({ text: reasoningRef.current, active: false })
       return
+    }
+    const currentValue = source.read()
+    const { editor, parse } = draftEditor(currentValue, summaryInstruction)
+    const baselineValue = baseline ?? fallbackBaselineRef.current ?? currentValue
+    const { editor: baselineEditor } = draftEditor(baselineValue, summaryInstruction)
+    if (shouldConfirmOverwriteGeneratedFields(editor.fields, baselineEditor.fields)) {
+      const confirmed = window.confirm('当前草稿已有未保存修改，自动生成将覆盖当前已修改的草稿内容。确定继续生成吗？')
+      if (!confirmed) return
     }
     const controller = new AbortController()
     active.current = controller
+    reasoningRef.current = ''
+    onReasoningChangeRef.current?.(EMPTY_THINKING_STATE)
     setGenerating(true)
     setError('')
     try {
-      const { editor, parse } = draftEditor(source.read(), summaryInstruction)
-      const { text } = await generateDraft(sessionId, editor, controller.signal)
+      const { text } = await generateDraft(
+        sessionId,
+        editor,
+        controller.signal,
+        onReasoningChangeRef.current ? {
+          onReasoning: (delta) => {
+            if (controller.signal.aborted || active.current !== controller) return
+            reasoningRef.current += delta
+            onReasoningChangeRef.current?.({ text: reasoningRef.current, active: true })
+          },
+        } : undefined,
+      )
       if (!controller.signal.aborted) source.write(parse(text))
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err))
@@ -114,6 +149,7 @@ export function GenerateDraft({ sessionId, source, busy, summaryInstruction }: {
       if (active.current === controller) {
         active.current = null
         setGenerating(false)
+        onReasoningChangeRef.current?.({ text: reasoningRef.current, active: false })
       }
     }
   }

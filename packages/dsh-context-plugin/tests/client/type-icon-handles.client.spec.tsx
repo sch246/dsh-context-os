@@ -3,6 +3,7 @@ import { render } from './fixtures/render.tsx'
 import { act, cleanup, fireEvent, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ContextBlock, type ContextBlockProps } from '../../src/client/context-os/ContextBlock.tsx'
+import { DiagnosticBlockRow } from '../../src/client/context-os/DiagnosticBlockRow.tsx'
 import type { ChainNodeView } from '../../src/client/context-os/types.ts'
 import { NativeLeadingHandle } from './fixtures/leading-handle.tsx'
 import { makeTranslate, zh } from './fixtures/locale.ts'
@@ -47,6 +48,61 @@ function propsFor(kind: ChainNodeView['kind'], pinned = false): ContextBlockProp
     onCopySelection: vi.fn(), onBatchDeleteSelection: vi.fn(), onClearSelection: vi.fn(),
   }
 }
+
+describe('message handles', () => {
+  function message(role: 'user' | 'assistant', height: number) {
+    const props = propsFor(role)
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(height)
+    const { container } = render(
+      <div data-conversation-scroll="">
+        <ContextBlock {...props} collapsedMap={{ 'pl:one': true }}
+          renderFactorySlot={() => <div data-message-bubble="">用户正文</div>}
+          renderSlot={() => <div>助手正文</div>} />
+      </div>,
+    )
+    const handle = screen.getByRole('button', { name: /上下文把手/ })
+    const rail = handle.closest<HTMLElement>('[data-handle-rail]')!
+    rail.scrollIntoView = vi.fn()
+    vi.spyOn(container.firstElementChild!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 80, 600, 400))
+    const position = vi.spyOn(rail, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 79, 28, height))
+    return { props, handle, rail, position, container }
+  }
+
+  it.each(['user', 'assistant'] as const)('locates a scrolled %s before toggling its preview', role => {
+    const { props, handle, rail, position, container } = message(role, 600)
+    if (role === 'user') fireEvent.click(screen.getByRole('button', { name: '展开完整消息' }))
+    expect(screen.queryByRole('button', { name: '收起消息' })).toBeNull()
+    fireEvent.click(handle)
+    expect(rail.scrollIntoView).toHaveBeenCalledOnce()
+    expect(container.querySelector('[data-message-preview]')).toBeNull()
+    position.mockReturnValue(new DOMRect(0, 80, 28, 600))
+    fireEvent.click(handle)
+    expect(container.querySelector('[data-message-preview]')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '展开完整消息' })).toBeTruthy()
+    fireEvent.click(handle)
+    expect(container.querySelector('[data-message-preview]')).toBeNull()
+    expect(props.onSetCollapsed).not.toHaveBeenCalled()
+  })
+
+  it.each([['user', 168], ['assistant', 288]] as const)('only locates %s at the threshold', (role, height) => {
+    const { props, handle, rail, position, container } = message(role, height)
+    position.mockReturnValue(new DOMRect(0, 150, 28, height))
+    fireEvent.click(handle)
+    expect(rail.scrollIntoView).toHaveBeenCalledOnce()
+    expect(handle.hasAttribute('aria-expanded')).toBe(false)
+    expect(container.querySelector('[data-message-bubble], [data-assistant-content]')).toBeTruthy()
+    expect(container.querySelector('[data-message-preview]')).toBeNull()
+    expect(props.onSetCollapsed).not.toHaveBeenCalled()
+  })
+
+  it('offers just one inline dismissal for diagnostics', () => {
+    const dismiss = vi.fn()
+    const { container } = render(<DiagnosticBlockRow occurrenceKey="one" dismissKey="retry" kindLabel="重试" onDismiss={dismiss}>重试中</DiagnosticBlockRow>)
+    expect(container.querySelector('[data-handle-rail]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /删除此重试/ }))
+    expect(dismiss).toHaveBeenCalledWith('retry')
+  })
+})
 
 describe('host leading handle integration', () => {
   const call = (callId: string) => ({ callId, name: 'read', arguments: '{}' })

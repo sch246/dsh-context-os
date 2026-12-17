@@ -1,4 +1,6 @@
-import { useSyncExternalStore } from 'react'
+import { useId, useState, useSyncExternalStore } from 'react'
+import { SegmentedTabs, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { compactNotices, collapseCompressionPreview } from './context-os/compact-preference.ts'
 import { DefaultPinSettings, type DefaultPinSettingsProps } from './DefaultPinSettings.tsx'
 import {
   CollapseLongMessagesSetting,
@@ -45,12 +47,35 @@ export function createSettingsPages(preference: VisibilityPreference, getForms: 
       state: { status: 'ready', value: entry.value, revision: entry.revision, writable: view.writable },
       mutate: (ops, revision) => source.mutate(ops, revision),
     } : props.form
+    const { t } = props
+    const id = useId()
+    const [tab, setTab] = useState<'display' | 'features'>('display')
+    const collapse = useSyncExternalStore(collapseCompressionPreview.subscribe, collapseCompressionPreview.getSnapshot)
+    const notices = useSyncExternalStore(compactNotices.subscribe, compactNotices.getSnapshot)
     return <div className={css.contextSettings}>
-      <HandleVisibilitySetting preference={preference} t={props.t} />
-      <RailJumpAlignSetting t={props.t} />
-      <CollapseLongMessagesSetting role="user" t={props.t} />
-      <CollapseLongMessagesSetting role="assistant" t={props.t} />
-      <DefaultPinSettings {...props} form={form} />
+      <SegmentedTabs label={t('categories')} value={tab} onChange={setTab} items={[
+        { value: 'display', label: t('display'), id: `${id}-display`, panelId: `${id}-display-panel` },
+        { value: 'features', label: t('features'), id: `${id}-features`, panelId: `${id}-features-panel` },
+      ]} />
+      <div role="tabpanel" id={`${id}-display-panel`} aria-labelledby={`${id}-display`} hidden={tab !== 'display'}>
+        <p className={css.scope}>{t('displayHint')}</p>
+        <HandleVisibilitySetting preference={preference} t={t} />
+        <RailJumpAlignSetting t={t} />
+        <CollapseLongMessagesSetting role="user" t={t} />
+        <CollapseLongMessagesSetting role="assistant" t={t} />
+        <div className={css.row}>
+          {t('collapsePreview')}
+          <Switch label={t('collapsePreview')} checked={collapse} onChange={checked => collapseCompressionPreview.set(checked)} />
+        </div>
+        <div className={css.row}>
+          {t('compactNotice')}
+          <Switch label={t('compactNotice')} checked={notices} onChange={checked => compactNotices.set(checked)} />
+        </div>
+      </div>
+      {/* Keep the editor mounted so changing tabs preserves drafts and in-flight saves. */}
+      <div role="tabpanel" id={`${id}-features-panel`} aria-labelledby={`${id}-features`} hidden={tab !== 'features'}>
+        <DefaultPinSettings {...props} form={form} />
+      </div>
     </div>
   }
 

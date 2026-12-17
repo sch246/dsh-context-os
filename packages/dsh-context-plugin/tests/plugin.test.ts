@@ -2642,8 +2642,8 @@ describe('dsh-context-plugin manager, tools, and HTTP API', () => {
       assert.equal(okZh.json['ok'], true)
       assert.equal(okZh.json['suggestedTitle'], '排查结论')
       assert.equal(okZh.json['summaryText'], '已完成根因定位与修复。SECRET_SUMMARY_BODY')
-      // Verify maxTokens raised to 4096 and a distinct isolated session
-      assert.equal(seenCalls[0]?.maxTokens, 4096)
+      // Verify no hardcoded maxTokens cap is sent and a distinct isolated session is used
+      assert.equal(seenCalls[0]?.maxTokens, undefined)
       assert.match(seenCalls[0]?.sessionId ?? '', /^context-ask-/)
 
       // 3. Normal English generation via end_turn

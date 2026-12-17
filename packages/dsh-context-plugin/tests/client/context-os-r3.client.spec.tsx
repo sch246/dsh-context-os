@@ -94,6 +94,7 @@ function buildContextFlowHarnessElement(
   chain: readonly ChainNodeView[],
   onSetState = vi.fn(),
   options?: {
+    readonly sessionId?: string
     readonly revision?: number
     readonly reconciledItems?: readonly ReconciledFlowItem[]
     readonly chatNodes?: ReadonlyMap<string, ChatNode>
@@ -103,7 +104,8 @@ function buildContextFlowHarnessElement(
     readonly translate?: ChatNodeViewProps['t']
   },
 ) {
-  const baseState = makeWorkspaceState(chain, options?.revision ?? 1)
+  const effectiveSessionId = options?.sessionId ?? 'sess-r3'
+  const baseState = { ...makeWorkspaceState(chain, options?.revision ?? 1), sessionId: effectiveSessionId }
   const state: WorkspaceViewState = options?.rawProjection !== undefined
     ? { ...baseState, rawProjection: options.rawProjection }
     : baseState
@@ -203,7 +205,7 @@ function buildContextFlowHarnessElement(
       t={effectiveT}
       contextOs={{
         active: true,
-        sessionId: 'sess-r3',
+        sessionId: effectiveSessionId,
         state,
         reconciledItems,
         turnByOccurrenceKey: scrollOrder.turnByOccurrenceKey,
@@ -3919,13 +3921,14 @@ describe('ContextOS R3 Stage ① + ②', () => {
       fireEvent.click(container.querySelector('[data-group-edit-actions] button[title*="取消"]')!)
       expect(fetchMock).not.toHaveBeenCalled()
       open()
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
       fireEvent.change(screen.getByDisplayValue('正文-S'), { target: { value: '待改写的草稿' } })
       fireEvent.change(screen.getByLabelText('摘要生成要求'), { target: { value: '保留日期' } })
       fireEvent.click(screen.getByRole('button', { name: '自动生成' }))
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
       expect(JSON.parse(fetchMock.mock.calls[0]![1].body).editor).toEqual({
         kind: 'compression-summary', fields: { text: '待改写的草稿' }, instruction: '保留日期',
       })
-      fireEvent.change(screen.getByLabelText('摘要标题'), { target: { value: '手改摘要标题' } })
       fireEvent.change(screen.getByDisplayValue('组标题'), { target: { value: '手改组标题' } })
       pending.resolve(Response.json({ text: '生成的正文' }))
       await screen.findByDisplayValue('生成的正文')
@@ -3934,7 +3937,7 @@ describe('ContextOS R3 Stage ① + ②', () => {
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
       expect(JSON.parse(fetchMock.mock.calls[1]![1].body).op).toMatchObject({
         type: 'group.commitDraft', mode: 'save', placementId: 'p', draft: { title: '手改组标题', children: [
-          { slotId: 'P', text: '正文-P', pinned: true }, { slotId: 'S', title: '手改摘要标题', text: '生成的正文' },
+          { slotId: 'P', text: '正文-P', pinned: true }, { slotId: 'S', title: '手改组标题', text: '生成的正文' },
         ] },
       })
     })
@@ -4091,9 +4094,17 @@ describe('ContextOS R3 Stage ① + ②', () => {
       fireEvent.click(seam.querySelector('[data-seam-slot="below"]')!)
       fireEvent.click(container.querySelector('[data-temp-selection-rail] button')!)
       fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
-      const toggles = await screen.findAllByRole('button', { name: /1 项待压缩/ })
-      expect(toggles).toHaveLength(2)
+      const sourceSummaryToggle = await screen.findByRole('button', { name: /3 项原消息（1 项已钉住保留 · 2 项待压缩）/ })
+      expect(screen.queryByRole('button', { name: /已钉住保留$/ })).toBeNull()
+      expect(container.querySelector('[data-compression-preview] [data-context-node="n-src-0"]')).toBeNull()
+      expect(container.querySelector('[data-compression-preview] [data-context-node="n-src-1"]')).toBeNull()
+      expect(container.querySelector('[data-compression-preview] [data-context-node="n-src-2"]')).toBeNull()
+      // Expanding the single summary toggle reveals pinned items directly and collapses frozen runs on demand
+      fireEvent.click(sourceSummaryToggle)
+      expect(screen.queryByRole('button', { name: /已钉住保留$/ })).toBeNull()
       expect(container.querySelector('[data-compression-preview] [data-context-node="n-src-1"]')).not.toBeNull()
+      const toggles = screen.getAllByRole('button', { name: /1 项待压缩/ })
+      expect(toggles).toHaveLength(2)
       expect(screen.queryByRole('button', { name: '强制压缩' })).toBeNull()
       expect(screen.getByRole('button', { name: '分支后压缩' })).toBeTruthy()
       fireEvent.click(toggles[1]!)
@@ -4102,6 +4113,228 @@ describe('ContextOS R3 Stage ① + ②', () => {
       fireEvent.click(screen.getByRole('button', { name: '取消' }))
       expect(container.querySelector('[data-context-node="n-src-0"]')).not.toBeNull()
       expect(fetchMock.mock.calls.some(([url]) => url.includes('context-os.op'))).toBe(false)
+    })
+
+    it('renders non-editing compression summary without context-injection shell and avoids retained-run fragment buttons in group edit', () => {
+      const normalContext = makeChainNode({
+        placementId: 'pl-normal-ctx',
+        nodeId: 'n-normal-ctx',
+        kind: 'context',
+        title: '普通注入',
+        body: { text: '普通注入正文' },
+      })
+      const children = ['P1', 'F1', 'P2', 'S', 'F2'].map(slotId => makeChainNode({
+        kind: slotId === 'S' ? 'context' : 'user',
+        title: `标题-${slotId}`,
+        nodeId: slotId,
+        slotId,
+        placementId: undefined,
+        pinned: slotId === 'P1' || slotId === 'P2',
+        body: { text: `正文-${slotId}` },
+      }))
+      const group = makeChainNode({
+        kind: 'container',
+        nodeId: 'g-summary-view',
+        placementId: 'pl-summary-view',
+        title: '压缩组视图',
+        children,
+        compression: { summarySlotId: 'S', frozenSlotIds: ['F1', 'F2'] },
+      })
+      const { container } = renderContextFlowHarness([normalContext, group])
+
+      // Normal context block still uses host context slot
+      expect(container.querySelector('[data-context-node="n-normal-ctx"] [data-testid="slot-context"]')).not.toBeNull()
+      expect(container.querySelector('[data-context-node="n-normal-ctx"] [data-summary-view="embedded"]')).toBeNull()
+
+      // Expand compressed group in non-editing mode: summary uses dedicated embedded view (no context shell), retains actions
+      fireEvent.click(screen.getByText('压缩组视图'))
+      const summaryBlock = container.querySelector('[data-context-node="S"]') as HTMLElement
+      expect(summaryBlock).not.toBeNull()
+      expect(summaryBlock.querySelector('[data-summary-view="embedded"]')).not.toBeNull()
+      expect(summaryBlock.querySelector('[data-testid="slot-context"]')).toBeNull()
+      expect(summaryBlock.textContent).toContain('正文-S')
+      expect(summaryBlock.querySelector('button[aria-label="编辑摘要"]')).not.toBeNull()
+      expect(summaryBlock.querySelector('button[aria-label="复制片段"]')).not.toBeNull()
+      expect(summaryBlock.querySelector('button[aria-label="删除"]')).not.toBeNull()
+
+      // Enter group edit mode: pinned members render directly without interleaved "已钉住保留" fragment toggles
+      fireEvent.click(container.querySelector('[data-context-node="g-summary-view"] button[aria-label="编辑组"]') as HTMLButtonElement)
+      expect(container.querySelector('[data-editor-variant="summary-embedded"]')).not.toBeNull()
+      expect(screen.queryByRole('button', { name: /已钉住保留/ })).toBeNull()
+      expect(container.querySelector('[data-context-node="P1"]')).not.toBeNull()
+      expect(container.querySelector('[data-context-node="P2"]')).not.toBeNull()
+      expect(screen.getAllByRole('button', { name: /1 项已压缩/ })).toHaveLength(2)
+    })
+
+    it('keeps the start block top-level fork row outside DraftGroup during compression preview', async () => {
+      const prev = makeChainNode({ kind: 'user', title: '前文', nodeId: 'n-prev', placementId: 'p-prev', body: { text: '前文' } })
+      const startNode = makeChainNode({
+        kind: 'note',
+        title: '分叉起点',
+        nodeId: 'n-fork-start',
+        placementId: 'p-fork-start',
+        body: { text: '分支 A 起点' },
+        siblings: {
+          parentId: 'p-prev',
+          activeIndex: 0,
+          total: 2,
+          items: [
+            { id: 'p-fork-start', nodeId: 'n-fork-start', title: '分支 A', tipPlacementId: 'p-fork-end' },
+            { id: 'p-fork-b', nodeId: 'n-fork-b', title: '分支 B', tipPlacementId: 'p-fork-b' },
+          ],
+        },
+      })
+      const endNode = makeChainNode({ kind: 'note', title: '后续', nodeId: 'n-fork-end', placementId: 'p-fork-end', body: { text: '分支 A 后续' } })
+      const fetchMock = vi.fn(async (url: string) => Response.json(url.includes('compress-preview') ? {
+        revision: 1, frozenCount: 2, retainedCount: 0, frozenIndices: [0, 1], warnings: [],
+        branchImpact: { kind: 'none', affectedBranchCount: 1 },
+      } : {}))
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { container } = renderContextFlowHarness([prev, startNode, endNode], vi.fn(), { revision: 1 })
+      const seam1 = container.querySelector('[data-seam-scope="root"][data-seam-index="1"]')!
+      await revealControls(seam1)
+      fireEvent.click(seam1.querySelector('[data-seam-slot="below"]')!)
+      fireEvent.click(container.querySelector('[data-temp-selection-rail] button')!)
+      fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
+
+      await screen.findByRole('button', { name: /2 项原消息（全部待压缩）/ })
+      const previewEl = container.querySelector('[data-compression-preview="true"]') as HTMLElement
+      const forkRow = container.querySelector('[data-fork-placement-id="p-prev"]') as HTMLElement
+      expect(previewEl).not.toBeNull()
+      expect(forkRow).not.toBeNull()
+      // Fork row must stay visible outside DraftGroup and precede it in DOM order
+      expect(previewEl.contains(forkRow)).toBe(false)
+      expect(Boolean(forkRow.compareDocumentPosition(previewEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+    })
+
+    it('auto-dismisses compression preview cleanly on branch or session switch without clobbering scrollTop, while keeping stale notice on same-branch revision bump and restoring scrollTop on manual cancel', async () => {
+      const branchA = [
+        makeChainNode({ kind: 'note', title: 'A0', nodeId: 'n-a0', placementId: 'p-a0', body: { text: 'A0' } }),
+        makeChainNode({ kind: 'note', title: 'A1', nodeId: 'n-a1', placementId: 'p-a1', body: { text: 'A1' } }),
+      ]
+      const branchB = [
+        makeChainNode({ kind: 'note', title: 'B0', nodeId: 'n-b0', placementId: 'p-b0', body: { text: 'B0' } }),
+      ]
+      let abortedCount = 0
+      const pendingGenerate = Promise.withResolvers<Response>()
+      const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).includes('compress-preview')) {
+          return Response.json({
+            revision: 1, frozenCount: 2, retainedCount: 0, frozenIndices: [0, 1], warnings: [],
+            branchImpact: { kind: 'none', affectedBranchCount: 1 },
+          })
+        }
+        if (String(url).includes('summarize-model')) {
+          return Response.json({ provider: 'p', model: 'm' })
+        }
+        if (String(url).includes('summarize')) {
+          init?.signal?.addEventListener('abort', () => { abortedCount += 1 })
+          return pendingGenerate.promise
+        }
+        return Response.json({})
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const rafQueue: FrameRequestCallback[] = []
+      const origRaf = window.requestAnimationFrame
+      window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+        rafQueue.push(cb)
+        return rafQueue.length
+      }
+      const flushRaf = () => {
+        while (rafQueue.length > 0) rafQueue.shift()!(0)
+      }
+
+      try {
+        const scroller = document.createElement('div')
+        scroller.setAttribute('data-conversation-scroll', 'true')
+        scroller.scrollTop = 320
+        document.body.appendChild(scroller)
+
+        const onSetState = vi.fn()
+        const rendered = render(
+          buildContextFlowHarnessElement(branchA, onSetState, { revision: 1, sessionId: 'sess-1' }),
+          { container: scroller },
+        )
+        const openRootPreview = async () => {
+          const seam = rendered.container.querySelector('[data-seam-scope="root"][data-seam-index="0"]')!
+          await revealControls(seam)
+          fireEvent.click(seam.querySelector('[data-seam-slot="below"]')!)
+          fireEvent.click(rendered.container.querySelector('[data-temp-selection-rail] button')!)
+          fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
+          await screen.findByRole('button', { name: /2 项原消息（全部待压缩）/ })
+        }
+
+        // 1. Open preview, edit draft, start generation, then bump revision on SAME branch -> stays open with stale notice
+        await openRootPreview()
+        fireEvent.change(screen.getByLabelText('摘要正文'), { target: { value: '保留中的草稿' } })
+        rendered.rerender(buildContextFlowHarnessElement(branchA, onSetState, { revision: 2, sessionId: 'sess-1' }))
+        expect(screen.getByRole('region', { name: '上下文压缩内联编辑器' })).toBeTruthy()
+        expect(screen.getByText(/上下文已变化，草稿已保留/)).toBeTruthy()
+        expect((screen.getByLabelText('摘要正文') as HTMLTextAreaElement).value).toBe('保留中的草稿')
+
+        // 2. Manual cancel restores saved scrollTop (320)
+        scroller.scrollTop = 120
+        fireEvent.click(screen.getByRole('button', { name: '取消' }))
+        flushRaf()
+        expect(screen.queryByRole('region', { name: '上下文压缩内联编辑器' })).toBeNull()
+        expect(scroller.scrollTop).toBe(320)
+
+        // 3. Re-open preview on rev 2, start in-flight summarize stream, then switch BRANCH (activeCursorKey changes)
+        fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+          if (String(url).includes('compress-preview')) {
+            return Response.json({
+              revision: 2, frozenCount: 2, retainedCount: 0, frozenIndices: [0, 1], warnings: [],
+              branchImpact: { kind: 'none', affectedBranchCount: 1 },
+            })
+          }
+          if (String(url).includes('summarize-model')) {
+            return Response.json({ provider: 'p', model: 'm' })
+          }
+          if (String(url).includes('summarize')) {
+            init?.signal?.addEventListener('abort', () => { abortedCount += 1 })
+            return pendingGenerate.promise
+          }
+          return Response.json({})
+        })
+        scroller.scrollTop = 320
+        await openRootPreview()
+        fireEvent.click(screen.getByRole('button', { name: '自动生成' }))
+        // Switch branch & set new branch scrollTop = 40
+        scroller.scrollTop = 40
+        rendered.rerender(buildContextFlowHarnessElement(branchB, onSetState, { revision: 3, sessionId: 'sess-1' }))
+        flushRaf()
+        expect(screen.queryByRole('region', { name: '上下文压缩内联编辑器' })).toBeNull()
+        expect(abortedCount).toBeGreaterThanOrEqual(1)
+        expect(scroller.scrollTop).toBe(40)
+        // New branch is immediately editable (not locked)
+        expect(rendered.container.querySelector('[data-context-node="n-b0"] button[aria-label="编辑"]')).not.toBeNull()
+
+        // 4. Re-open preview on branchB, then switch SESSION -> cleanly dismisses without touching scrollTop
+        fetchMock.mockImplementation(async (url: string) => Response.json(url.includes('compress-preview') ? {
+          revision: 3, frozenCount: 1, retainedCount: 0, frozenIndices: [0], warnings: [],
+          branchImpact: { kind: 'none', affectedBranchCount: 1 },
+        } : {}))
+        scroller.scrollTop = 260
+        const seamB = rendered.container.querySelector('[data-seam-scope="root"][data-seam-index="0"]')!
+        await revealControls(seamB)
+        fireEvent.click(seamB.querySelector('[data-seam-slot="below"]')!)
+        fireEvent.click(rendered.container.querySelector('[data-temp-selection-rail] button')!)
+        fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
+        await screen.findByRole('button', { name: /1 项原消息（全部待压缩）/ })
+        scroller.scrollTop = 15
+        rendered.rerender(buildContextFlowHarnessElement(branchB, onSetState, { revision: 3, sessionId: 'sess-2' }))
+        flushRaf()
+        expect(screen.queryByRole('region', { name: '上下文压缩内联编辑器' })).toBeNull()
+        expect(scroller.scrollTop).toBe(15)
+        expect(rendered.container.querySelector('[data-context-node="n-b0"] button[aria-label="编辑"]')).not.toBeNull()
+
+        rendered.unmount()
+        scroller.remove()
+      } finally {
+        window.requestAnimationFrame = origRaf
+      }
     })
 
     it('accepts real drag-in, drag-out, pin, seam multi-select, and summarize while group edit frame is open, tracking latest revision and preserving uncommitted title + pendingChildPatches', async () => {
@@ -4251,11 +4484,15 @@ describe('ContextOS R3 Stage ① + ②', () => {
       fireEvent.click(container.querySelector('[data-temp-selection-rail] button')!)
       fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
       const editor = screen.getByRole('region', { name: '上下文压缩内联编辑器' })
-      const toggle = await screen.findByRole('button', { name: /1 项待压缩/ })
+      const sourceSummary = await screen.findByRole('button', { name: /2 项原消息（1 项已钉住保留 · 1 项待压缩）/ })
       expect(editor.closest('[data-context-node="n-live-grp"]')).not.toBeNull()
       expect(container.querySelector('[data-context-node="n-outside"]')).toBeNull()
-      expect(container.querySelector('[data-context-node="n-live-a"]')).not.toBeNull()
+      expect(container.querySelector('[data-context-node="n-live-a"]')).toBeNull()
       fireEvent.change(editor.querySelector('textarea')!, { target: { value: '预览草稿' } })
+      fireEvent.click(sourceSummary)
+      expect(container.querySelector('[data-context-node="n-outside"]')).toBeNull()
+      expect(container.querySelector('[data-context-node="n-live-a"]')).not.toBeNull()
+      const toggle = screen.getByRole('button', { name: /^1 项待压缩$/ })
       fireEvent.click(toggle)
       expect(container.querySelector('[data-context-node="n-outside"]')).not.toBeNull()
       expect(editor.querySelector('textarea')!.value).toBe('预览草稿')

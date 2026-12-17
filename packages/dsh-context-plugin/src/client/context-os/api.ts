@@ -140,10 +140,26 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T
 }
 
-export function generateDraft(sessionId: string, editor: object, signal: AbortSignal) {
-  return requestJson<{ text: string }>('./api/context-os.generate-draft', {
-    method: 'POST', body: JSON.stringify({ sessionId, editor }), signal,
+export async function generateDraft(
+  sessionId: string,
+  editor: object,
+  signal: AbortSignal,
+  options?: { readonly onReasoning?: (delta: string) => void },
+): Promise<{ text: string }> {
+  if (!options?.onReasoning) {
+    return requestJson<{ text: string }>('./api/context-os.generate-draft', {
+      method: 'POST', body: JSON.stringify({ sessionId, editor }), signal,
+    })
+  }
+  const response = await fetch('./api/context-os.generate-draft', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify({ sessionId, editor }),
+    signal,
   })
+  const data = await readSummaryStream(response, undefined, undefined, options.onReasoning)
+  return { text: typeof data.text === 'string' ? data.text : '' }
 }
 
 export interface ChatPage {
@@ -347,6 +363,7 @@ async function readSummaryStream(
   response: Response,
   onModel?: (selection: SummaryModelSelection) => void,
   onUpdate?: (draft: { suggestedTitle: string; summaryText: string }) => void,
+  onReasoning?: (delta: string) => void,
 ): Promise<Record<string, unknown>> {
   if (!response.headers.get('content-type')?.includes('text/event-stream')) {
     const data = await response.json()
@@ -372,6 +389,7 @@ async function readSummaryStream(
         if (!raw) continue
         const data = JSON.parse(raw)
         if (event === 'model') onModel?.(data)
+        if (event === 'reasoning' && typeof data?.delta === 'string' && data.delta) onReasoning?.(data.delta)
         if (event === 'update') onUpdate?.(data)
         if (event === 'error') throw new ContextOsApiError(data.error || '摘要生成失败', data.status || 502, data.code, data.diagnostics)
         if (event === 'done') result = data
@@ -395,6 +413,7 @@ export async function requestContextualSummary(
     readonly signal?: AbortSignal
     readonly onModel?: (selection: SummaryModelSelection) => void
     readonly onUpdate?: (draft: { suggestedTitle: string; summaryText: string }) => void
+    readonly onReasoning?: (delta: string) => void
   },
 ): Promise<{
   modelSelection?: SummaryModelSelection
@@ -430,14 +449,14 @@ export async function requestContextualSummary(
       ...selection,
       ...(options?.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
       ...(instruction ? { instruction } : {}),
-      ...(options?.onUpdate ? { stream: true } : {}),
+      ...(options?.onUpdate || options?.onReasoning ? { stream: true } : {}),
     }),
   }
-  const streaming = Boolean(options?.onUpdate || options?.onModel)
+  const streaming = Boolean(options?.onUpdate || options?.onModel || options?.onReasoning)
   const res = streaming
     ? await readSummaryStream(await fetch('./api/context-os.summarize', {
         ...init, credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      }), options?.onModel, options?.onUpdate) as unknown as SummaryResponse
+      }), options?.onModel, options?.onUpdate, options?.onReasoning) as unknown as SummaryResponse
     : await requestJson<SummaryResponse>('./api/context-os.summarize', init)
 
   if (res.ok === false) {

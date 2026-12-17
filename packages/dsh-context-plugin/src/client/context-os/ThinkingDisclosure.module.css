@@ -1,0 +1,214 @@
+/* DSH-native compact reasoning disclosure for ContextOS generation flows. */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.headerRow {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  height: calc(24px + var(--dsh-content-font-delta, 0px));
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--dsw-alias-label-tertiary, #8c919a);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  transition: color 100ms ease;
+}
+
+.headerRow:hover,
+.headerRow:focus-visible {
+  color: var(--dsw-alias-label-secondary, #60646c);
+}
+
+.headerRow:focus-visible {
+  outline: 1.5px solid var(--dsw-alias-state-business-primary, #3565cc);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.leading {
+  position: relative;
+  flex: none;
+  width: calc(16px + var(--dsh-content-font-delta, 0px));
+  height: calc(16px + var(--dsh-content-font-delta, 0px));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 6px;
+  color: inherit;
+}
+
+.iconIdle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 1;
+  transition: opacity 100ms ease;
+}
+
+.iconChevron {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+@media (hover: hover) {
+  .headerRow:hover .iconIdle,
+  .headerRow:focus-visible .iconIdle,
+  .root[data-expanded] .iconIdle {
+    opacity: 0;
+  }
+
+  .headerRow:hover .iconChevron,
+  .headerRow:focus-visible .iconChevron,
+  .root[data-expanded] .iconChevron {
+    opacity: 1;
+  }
+}
+
+.root[data-expanded] .iconIdle {
+  opacity: 0;
+}
+
+.root[data-expanded] .iconChevron {
+  opacity: 1;
+}
+
+.title {
+  flex: none;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+  font-weight: 400;
+  color: inherit;
+  white-space: nowrap;
+}
+
+.separator {
+  flex: none;
+  width: 2px;
+  height: 2px;
+  margin: 0 8px;
+  border-radius: 1px;
+  background: var(--dsw-alias-label-caption, currentColor);
+  opacity: 0.85;
+}
+
+.preview {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+  white-space: nowrap;
+}
+
+.previewText {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview[data-streaming] {
+  mask-image: linear-gradient(to right, black calc(100% - 48px), transparent);
+  -webkit-mask-image: linear-gradient(to right, black calc(100% - 48px), transparent);
+}
+
+.preview[data-streaming] .previewText {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+/* Soft oblique shimmer sweep matching DSH TextShimmer while thinking streams. */
+.shimmerWrap {
+  position: relative;
+  display: inline-grid;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: top;
+}
+
+.shimmerOverlay {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  pointer-events: none;
+  user-select: none;
+}
+
+.shimmerSweep {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  color: var(--dsw-alias-label-shimmer, var(--dsw-alias-label-primary, #1f2329));
+  mask-image: linear-gradient(105deg, transparent 0%, black 40% 60%, transparent 100%);
+  -webkit-mask-image: linear-gradient(105deg, transparent 0%, black 40% 60%, transparent 100%);
+  transform: translateX(-100%);
+  animation: thinking-shimmer-sweep 1.5s steps(48, end) 0.25s infinite;
+}
+
+.shimmerHighlight {
+  display: block;
+  width: 100%;
+  height: 100%;
+  white-space: nowrap;
+  transform: translateX(100%);
+  animation: thinking-shimmer-highlight 1.5s steps(48, end) 0.25s infinite;
+}
+
+.shimmerHighlight[data-shimmer-text]::after {
+  content: attr(data-shimmer-text);
+}
+
+@keyframes thinking-shimmer-sweep {
+  0% { transform: translateX(-100%); }
+  66.6667%, 100% { transform: translateX(100%); }
+}
+
+@keyframes thinking-shimmer-highlight {
+  0% { transform: translateX(100%); }
+  66.6667%, 100% { transform: translateX(-100%); }
+}
+
+.body {
+  margin: 2px 0 4px 7px;
+  padding: 4px 8px 4px 14px;
+  border-left: 1.5px solid var(--dsw-alias-border-l2, #dedfe2);
+  max-height: 220px;
+  overflow-y: auto;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary, #60646c);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: 1.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .headerRow,
+  .iconIdle,
+  .iconChevron {
+    transition: none;
+  }
+
+  .shimmerOverlay {
+    display: none;
+  }
+
+  .shimmerSweep,
+  .shimmerHighlight {
+    animation: none;
+  }
+}

@@ -20,11 +20,14 @@ export interface ContextAskInput {
   model?: Selection
   maxTokens?: number
   signal?: AbortSignal
+  onText?: (text: string) => void
+  onReasoning?: (reasoning: string) => void
 }
 
 export interface ContextAskResult {
   sourceRevision: number
   text: string
+  reasoning?: string
   finishReason?: LlmFinishReasonLike
   usage?: LlmTokenUsage
 }

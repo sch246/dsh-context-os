@@ -59,12 +59,27 @@ it('opens the shared settings from a collapsed toolbar and reads the form only o
   expect(getForm).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'ContextOS 设置' }))
   expect(screen.getByRole('switch', { name: '始终显示把手' })).toBeTruthy()
+  expect(screen.getByRole('tabpanel', { name: '显示' }).textContent).toMatch(/4 行.*12 行/)
+  expect(screen.queryByRole('button', { name: '保存设置' })).toBeNull()
+  fireEvent.click(screen.getByRole('tab', { name: '功能' }))
   fireEvent.change(screen.getByLabelText('手动压缩保留的最近轮数'), { target: { value: '0' } })
   fireEvent.click(screen.getByLabelText('删除时跳过已钉住的内容'))
+  fireEvent.click(screen.getByText('压缩提示词'))
+  fireEvent.change(screen.getByLabelText('压缩附加要求'), { target: { value: '保留测试结果' } })
+  fireEvent.click(screen.getByText('上下文注入', { selector: 'summary' }))
+  fireEvent.click(screen.getByRole('button', { name: /时间提醒/ }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '仅用户' }))
+  fireEvent.click(screen.getByRole('tab', { name: '显示' }))
+  fireEvent.click(screen.getByRole('switch', { name: '始终显示把手' }))
+  expect(mutate).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('tab', { name: '功能' }))
+  expect(screen.getByRole('textbox', { name: '压缩附加要求' })).toHaveProperty('value', '保留测试结果')
   fireEvent.click(screen.getByText('保存设置'))
   await screen.findByText('已保存')
   expect(mutate).toHaveBeenCalledWith(expect.arrayContaining([
     { op: 'set', path: ['compactKeepRecentTurns'], value: 0 },
+    { op: 'set', path: ['compactInstruction'], value: '保留测试结果' },
+    { op: 'set', path: ['timeNotice'], value: 'user' },
     { op: 'set', path: ['deleteSkipsPinned'], value: true },
   ]), 3)
   fireEvent.click(screen.getByRole('button', { name: '关闭设置' }))

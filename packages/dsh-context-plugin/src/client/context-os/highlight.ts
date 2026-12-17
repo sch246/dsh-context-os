@@ -8,7 +8,7 @@
  *                   and action previews (edit blue, delete red + pinned green shield, group/summarize).
  */
 import { createContext, useContext } from 'react'
-import type { HoverPreviewIntent } from './types.ts'
+import type { ChildStepRef, HoverPreviewIntent } from './types.ts'
 
 export type HighlightSource = 'flow' | 'rail'
 
@@ -67,12 +67,147 @@ export interface ActionPreviewHighlight {
   readonly intent: HoverPreviewIntent
 }
 
+/** Draft user block currently being inserted at a seam (pure in-memory, unpersisted). */
+export interface DraftUserInsertion {
+  /** Stable edit key matching `[data-edit-key="..."]` in ContextFlow. */
+  readonly id: string
+  readonly kind: 'topSeam' | 'groupSeam'
+  /** For `topSeam`: placementId right before the seam (`null` = before first top-level item). */
+  readonly afterPlacementId?: string | null
+  /** For `groupSeam`: enclosing top-level container placementId. */
+  readonly ownerPlacementId?: string
+  /** For `groupSeam`: container path inside ownerPlacementId. */
+  readonly containerPath?: readonly ChildStepRef[]
+  /** For `groupSeam`: insertion index inside target container. */
+  readonly targetIndex?: number
+  readonly label?: string
+}
+
+/** Source items currently hidden inside a collapsed CompressionPreview `DraftGroup`. */
+export interface DraftCompressionHidden {
+  readonly hiddenPlacementIds: ReadonlySet<string>
+  readonly hiddenOccurrenceKeys: ReadonlySet<string>
+}
+
+/** Ephemeral or mandatory draft branch fork preview (zero RPC, never modifies `branchSignature`). */
+export interface DraftForkPreview {
+  /** Topological fork identifier (`parentId ?? '__root__'`). */
+  readonly forkPlacementId: string
+  /** Top-level placement ID right below this fork point (whose top edge hosts the fork row). */
+  readonly anchorPlacementId?: string
+  /** True when inserting after the very last top-level block (tail seam). */
+  readonly afterLast?: boolean
+  readonly label: string
+  readonly sourceKind: 'edit' | 'compression'
+  readonly editKey?: string
+  /** True when branching is mandatory (e.g. compression `branchImpact.kind === 'middle'`), false for hover previews. */
+  readonly persistent?: boolean
+}
+
+/** Ephemeral downstream truncation preview driven by hovering/focusing truncating actions. */
+export interface DraftTruncatePreview {
+  /** Top-level placement IDs that will be truncated. */
+  readonly truncatedTopPlacementIds: ReadonlySet<string>
+  /** Live-native occurrenceKeys downstream of the cut that will also be truncated. */
+  readonly truncatedLiveOccurrenceKeys: ReadonlySet<string>
+  /** Optional nested truncation boundary inside the edited/inserted container. */
+  readonly nestedCut?: {
+    readonly ownerPlacementId: string
+    /**
+     * Ancestor steps from `ownerPlacementId` down to the edited child (or target container for insertions).
+     * At every ancestor level `d`, siblings with `index > ancestorSteps[d].index` are truncated.
+     */
+    readonly ancestorSteps: readonly ChildStepRef[]
+    /** When inserting into a group seam at `ancestorSteps`, siblings at `index >= leafInsertionIndex` are truncated. */
+    readonly leafInsertionIndex?: number
+  }
+}
+
+/** Unified pure in-memory draft projection shared between ContextFlow and AccordionBranchRail. */
+export interface DraftOverlayState {
+  readonly draftUserInsertions: readonly DraftUserInsertion[]
+  readonly compressionHidden: DraftCompressionHidden | null
+  readonly forkPreview: DraftForkPreview | null
+  readonly truncatePreview: DraftTruncatePreview | null
+}
+
+const EMPTY_DRAFT_INSERTIONS: readonly DraftUserInsertion[] = []
+
+export const EMPTY_DRAFT_OVERLAY: DraftOverlayState = {
+  draftUserInsertions: EMPTY_DRAFT_INSERTIONS,
+  compressionHidden: null,
+  forkPreview: null,
+  truncatePreview: null,
+}
+
+/**
+ * Determine whether a nested child path inside `ownerPlacementId` falls strictly after a nested cut.
+ * When `directOnly` is true (used by ContextBlock so opacity doesn't compound across nested descendants),
+ * returns true only for the highest truncated sibling in the ancestor chain.
+ */
+export function isNestedPathTruncated(
+  nestedCut: NonNullable<DraftTruncatePreview['nestedCut']>,
+  ownerPlacementId: string | undefined,
+  childStepPath: readonly ChildStepRef[] | undefined,
+  directOnly = false,
+): boolean {
+  if (!ownerPlacementId || ownerPlacementId !== nestedCut.ownerPlacementId) return false
+  if (!childStepPath || childStepPath.length === 0) return false
+  const steps = nestedCut.ancestorSteps
+  const commonLen = Math.min(childStepPath.length, steps.length)
+  for (let d = 0; d < commonLen; d += 1) {
+    const curIdx = childStepPath[d]!.index
+    const cutIdx = steps[d]!.index
+    if (curIdx > cutIdx) {
+      return directOnly ? childStepPath.length === d + 1 : true
+    }
+    if (curIdx < cutIdx) return false
+  }
+  if (nestedCut.leafInsertionIndex !== undefined && childStepPath.length > steps.length) {
+    const leafIdx = childStepPath[steps.length]!.index
+    if (leafIdx >= nestedCut.leafInsertionIndex) {
+      return directOnly ? childStepPath.length === steps.length + 1 : true
+    }
+  }
+  return false
+}
+
+/** Determine whether a ContextBlock (top-level or nested) should be dimmed by `DraftTruncatePreview`. */
+export function isBlockTruncatedByDraft(
+  truncatePreview: DraftTruncatePreview | null,
+  target: {
+    readonly insideGroup: boolean
+    readonly placementId?: string
+    readonly ownerPlacementId?: string
+    readonly childStepPath?: readonly ChildStepRef[]
+  },
+): boolean {
+  if (!truncatePreview) return false
+  if (!target.insideGroup) {
+    return Boolean(target.placementId && truncatePreview.truncatedTopPlacementIds.has(target.placementId))
+  }
+  // If the enclosing top-level block is already dimmed, do not compound opacity on nested children.
+  if (target.ownerPlacementId && truncatePreview.truncatedTopPlacementIds.has(target.ownerPlacementId)) {
+    return false
+  }
+  if (!truncatePreview.nestedCut) return false
+  return isNestedPathTruncated(truncatePreview.nestedCut, target.ownerPlacementId, target.childStepPath, true)
+}
+
+/** Synchronous draft guard registered by ContextFlow for branch switches & draft-fork dismissal. */
+export interface DraftGuard {
+  readonly hasDraft: () => boolean
+  readonly isDirty: () => boolean
+  readonly clearAllDrafts: () => void
+}
+
 export interface ContextHighlightState {
   readonly viewport: ViewportVisibleRange
   readonly linkedHover: LinkedHoverTarget | null
   readonly selection: SelectionHighlight | null
   readonly actionPreview: ActionPreviewHighlight | null
   readonly visibleUsers: ReadonlySet<string>
+  readonly draftOverlay: DraftOverlayState
 }
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>()
@@ -83,6 +218,7 @@ export const EMPTY_HIGHLIGHT_STATE: ContextHighlightState = {
   selection: null,
   actionPreview: null,
   visibleUsers: EMPTY_STRING_SET,
+  draftOverlay: EMPTY_DRAFT_OVERLAY,
 }
 
 export interface BlockHighlightResolution {
@@ -312,6 +448,9 @@ export interface ContextHighlightController {
   readonly state: ContextHighlightState
   readonly branchSwitch: BranchSwitchState | null
   readonly requestBranchSwitch: (req: BranchSwitchRequest) => void
+  readonly dismissDraftFork: () => void
+  readonly registerDraftGuard: (guard: DraftGuard | null) => void
+  readonly setDraftOverlay: (next: DraftOverlayState) => void
   readonly selectFlowRange: (target: FlowRangeSelectTarget) => void
   readonly registerSelectFlowRange: (handler: ((target: FlowRangeSelectTarget) => void) | null) => void
   readonly setLinkedHover: (next: LinkedHoverTarget | null) => void
@@ -334,6 +473,9 @@ const DEFAULT_CONTROLLER: ContextHighlightController = {
   state: EMPTY_HIGHLIGHT_STATE,
   branchSwitch: null,
   requestBranchSwitch: () => {},
+  dismissDraftFork: () => {},
+  registerDraftGuard: () => {},
+  setDraftOverlay: () => {},
   selectFlowRange: () => {},
   registerSelectFlowRange: () => {},
   setLinkedHover: () => {},

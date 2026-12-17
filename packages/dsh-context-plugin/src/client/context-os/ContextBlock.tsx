@@ -52,9 +52,10 @@ import {
 } from './BlockEditor.tsx'
 import { childKey, hasOpenParent, insertionKey, type EditSession } from './edit-session.ts'
 import { GenerateDraft } from './GenerateDraft.tsx'
+import { EMPTY_THINKING_STATE, ThinkingDisclosure, type ThinkingState } from './ThinkingDisclosure.tsx'
 import { useFields, type Fields } from './editor-fields.ts'
 import { collectFrozenRuns, previewRows, useCompressionPreview } from './CompressionPreview.tsx'
-import { resolveBlockHighlight, useContextHighlight } from './highlight.ts'
+import { isBlockTruncatedByDraft, resolveBlockHighlight, useContextHighlight } from './highlight.ts'
 import css from './ContextOS.module.css'
 import { EditActionCluster, type DeletePopoverPlacement } from './EditActionCluster.tsx'
 import {
@@ -83,17 +84,20 @@ import type {
 } from './types.ts'
 
 // A tool exchange can have several independent rails inside one context block.
-function scrollToStickyHandleStart(trigger: HTMLElement): boolean {
-  const rail = trigger.closest<HTMLElement>('[data-handle-rail], [data-leading-handle-rail]')
-  if (!rail) return false
-  // Both rails inset the button by 1px. Allow for fractional scroll positions.
-  if (trigger.getBoundingClientRect().top <= rail.getBoundingClientRect().top + 2) return false
+function scrollToHandleStart(rail: HTMLElement): void {
   rail.scrollIntoView({
     block: 'start',
     inline: 'nearest',
     behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
   })
-  return true
+}
+
+function isHandleStuck(trigger: HTMLElement, rail: HTMLElement, message: boolean): boolean {
+  const scroller = message && rail.closest('[data-conversation-scroll]')
+  const top = rail.getBoundingClientRect().top
+  // The button can stick a few pixels before the message actually leaves the viewport.
+  if (scroller) return top < scroller.getBoundingClientRect().top
+  return trigger.getBoundingClientRect().top > top + 2
 }
 
 export type DragMoveSource =
@@ -221,6 +225,7 @@ export interface ContextBlockProps {
   readonly onStartEdit: (key: string, node: ChainNodeView, target: EditingTarget) => void
   readonly onCancelEdit: (key: string) => void
   readonly onCommitEdit: (key: string, action: EditCommitAction, payload?: BlockEditPayload) => void
+  readonly onHoverEditAction?: (key: string, action: EditCommitAction | null) => void
   readonly selectedPosition?: 'none' | 'single' | 'first' | 'middle' | 'last' | undefined
   readonly dragSelecting?: boolean | undefined
   readonly jumpFlashing?: boolean | undefined
@@ -574,7 +579,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     blockScope, blockIndex,
     editable, busy, hasClipboard, nodeStore, liveNodeIndex, renderSlot, renderFactorySlot, useGroupAction,
     t, cwd, openFile, inspectCall, forkAt, loadImage,
-    collapsedMap, onSetCollapsed, onLoadDetail, edits, editKey, onStartEdit, onCancelEdit, onCommitEdit,
+    collapsedMap, onSetCollapsed, onLoadDetail, edits, editKey, onStartEdit, onCancelEdit, onCommitEdit, onHoverEditAction,
     selectedPosition = 'none', dragSelecting = false, jumpFlashing = false,
     previewIntent = null,
     activeSelection, hoverPreviewKey, hoverPreviewIntent, selectionLayoutVersion,
@@ -805,9 +810,11 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     return (
       <div data-edit-key={key} data-insertion="" key={key}>
         {draft.before ? (
-          <BlockEditor node={initial} source={draft.fields} sessionId={sessionId} t={t}
+          <BlockEditor node={initial} source={draft.fields} baseline={draft.initialFields} sessionId={sessionId} t={t}
             busy={busy || !editable} draftMode={hasOpenParent(edits, key)}
-            onOpenFile={p => openFile(p)} onCancel={() => onCancelEdit(key)}
+            onOpenFile={p => openFile(p)}
+            onHoverAction={action => onHoverEditAction?.(key, action)}
+            onCancel={() => onCancelEdit(key)}
             onCommit={(action, payload) => onCommitEdit(key, action, payload)} />
         ) : (
           <button type="button" className={css.btn} disabled={busy || !editable}
@@ -819,6 +826,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     )
   }
 
+  const [groupDraftReasoning, setGroupDraftReasoning] = useState<ThinkingState>(EMPTY_THINKING_STATE)
   const mdLabels = useMemo(() => markdownLabels(t), [markdownLabels, t])
   const nodeHookContext = useMemo<ChatNodeHookContext>(() => ({
     turnData: undefined,
@@ -862,8 +870,8 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     return hasAssistantPart ? buildNativeAssistantNode(node, nodeStore, liveNodeIndex) : null
   }, [node, nodeStore, liveNodeIndex])
   const nativeContext = useMemo(
-    () => (node.kind === 'context' ? buildNativeContextNode(node, nodeStore, liveNodeIndex, hostUtils) : null),
-    [node, nodeStore, liveNodeIndex, hostUtils],
+    () => (node.kind === 'context' && !summaryOwner ? buildNativeContextNode(node, nodeStore, liveNodeIndex, hostUtils) : null),
+    [node, summaryOwner, nodeStore, liveNodeIndex, hostUtils],
   )
 
   const isTurnProcessGroup = node.kind === 'container' && node.autoGroup?.kind === 'turn-process'
@@ -893,13 +901,14 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const primaryToolOpen = primaryToolCallKey !== null
     ? (collapsedMap[primaryToolCallKey] !== undefined ? !collapsedMap[primaryToolCallKey]! : false)
     : false
-  const preview = useMessagePreview(isEditingThis ? null : preparedUser ? 'user' : nativeTurnTail ? 'assistant' : null,
-    preparedUser ?? nativeAssistant)
+  const messageRole = isEditingThis ? null : preparedUser ? 'user' : nativeTurnTail ? 'assistant' : null
+  const preview = useMessagePreview(messageRole, preparedUser ?? nativeAssistant)
+  const locateOnly = Boolean(summaryOwner) || (!!messageRole && !preview.long)
   const effectiveOpen = preview.long ? !preview.collapsed : primaryToolCallKey !== null ? primaryToolOpen : !collapsed
 
   const toggleBlockDisclosure = useCallback(() => {
-    if (preview.long) {
-      preview.toggle()
+    if (messageRole) {
+      if (preview.long) preview.toggle()
       return
     }
     if (primaryToolCallKey !== null) {
@@ -907,7 +916,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       return
     }
     applyCollapse(collapseKey, !collapsed)
-  }, [preview.long, preview.toggle, primaryToolCallKey, primaryToolOpen, collapseKey, collapsed, applyCollapse])
+  }, [messageRole, preview.long, preview.toggle, primaryToolCallKey, primaryToolOpen, collapseKey, collapsed, applyCollapse])
 
   const openEditorWithFocus = useCallback((initialToolFocus?: ToolExchangeEditFocus) => {
     if (!editable || busy || node.implicit) return
@@ -1014,7 +1023,9 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   }, [onDragSourceEnd])
 
   const handleTriggerClick = useCallback((e: MouseEvent<HTMLElement>, disclosure?: { readonly key: string; readonly open: boolean }) => {
-    if (!preview.long && !e.shiftKey && scrollToStickyHandleStart(e.currentTarget)) {
+    const rail = e.currentTarget.closest<HTMLElement>('[data-handle-rail], [data-leading-handle-rail]')
+    if (!e.shiftKey && rail && isHandleStuck(e.currentTarget, rail, !!messageRole)) {
+      scrollToHandleStart(rail)
       e.stopPropagation()
       closeMenuImmediate()
       return
@@ -1042,9 +1053,10 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       const flowRoot = (blockRef.current?.closest('[data-context-flow-root]') as HTMLElement | null) ?? blockRef.current
       flipRegistry.snapshot(flowRoot)
     }
-    if (disclosure) applyCollapse(disclosure.key, disclosure.open)
+    if (locateOnly && rail) scrollToHandleStart(rail)
+    else if (disclosure) applyCollapse(disclosure.key, disclosure.open)
     else toggleBlockDisclosure()
-  }, [preview.long, clearMenuTimers, closeMenuImmediate, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, node.kind, hasHandleMenuItems, openMenuAt, onBlockClick, onRecordShiftAnchor, applyCollapse, toggleBlockDisclosure])
+  }, [messageRole, locateOnly, clearMenuTimers, closeMenuImmediate, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, node.kind, hasHandleMenuItems, openMenuAt, onBlockClick, onRecordShiftAnchor, applyCollapse, toggleBlockDisclosure])
 
   const hasTypeIconHandle = node.kind === 'system'
     || node.kind === 'runtime-context'
@@ -1054,7 +1066,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     || node.kind === 'assistant'
     || node.kind === 'container'
   const nativeToolHasReasoning = nativeToolAssistant?.data.blocks.some((block) => block.kind === 'reasoning') === true
-  const hasHostLeadingHandle = (node.kind === 'context' && nativeContext !== null)
+  const hasHostLeadingHandle = (node.kind === 'context' && !summaryOwner && nativeContext !== null)
     || (node.kind === 'reasoning' && nativeReasoning !== null)
     || (node.kind === 'tool-pair' && nativeToolPair !== null)
     || (node.kind === 'tool-exchange' && (nativeTools.length > 0 || nativeToolHasReasoning))
@@ -1078,7 +1090,10 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     </Tooltip>
   )
   const showLeftStickyRail = showHandle && !hasHostLeadingHandle
-  const handleTitle = (preview.long ? (preview.collapsed ? '展开完整消息' : '收起消息') : '吸顶时回到片段开头 · 原位点击折叠/展开') + (hasHandleMenuItems ? ' · 拖拽移动 · ← 操作' : '')
+  const handleAction = locateOnly ? '回到消息开头'
+    : preview.long ? `吸顶时回到消息开头 · 原位点击${preview.collapsed ? '展开完整消息' : '收起消息'}`
+      : '吸顶时回到片段开头 · 原位点击折叠/展开'
+  const handleTitle = handleAction + (hasHandleMenuItems ? ' · 拖拽移动 · ← 操作' : '')
   const handleLabel = `上下文把手（${handleTitle}）`
   const hostLeadingHandle: LeadingHandleOptions | undefined = showHandle && hasHostLeadingHandle ? {
     label: handleLabel,
@@ -1103,6 +1118,13 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     },
   } : undefined
 
+  const isTruncatedPreview = isBlockTruncatedByDraft(highlight.state.draftOverlay.truncatePreview, {
+    insideGroup,
+    ...(node.placementId !== undefined ? { placementId: node.placementId } : {}),
+    ...(effectiveOwnerPlacementId !== undefined ? { ownerPlacementId: effectiveOwnerPlacementId } : {}),
+    ...(childStepPath !== undefined ? { childStepPath } : {}),
+  })
+
   const blockClasses = [
     css.blockItem,
     showLeftStickyRail ? css.blockItemWithRail : '',
@@ -1110,6 +1132,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     node.omitted ? css.blockItemOmitted : '',
     dragging ? css.blockItemDragging : '',
     jumpFlashing ? css.jumpFlash : '',
+    isTruncatedPreview ? css.blockTruncatePreview : '',
     selectedPosition !== 'none' || dragSelecting ? css.blockSelected : '',
     selectedPosition === 'single' ? css.blockSelectedSingle : '',
     selectedPosition === 'first' ? css.blockSelectedFirst : '',
@@ -1411,6 +1434,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             const frozenHere = run !== undefined
             const runKey = `${collapseKey}:frozen:${run?.slot}`
             const revealed = collapsedMap[runKey] === false
+            const collapsedHere = Boolean(run && !revealed)
             const isSummary = Boolean(node.compression && child.slotId === node.compression.summarySlotId)
             const nextStepPath: readonly ChildStepRef[] = [
               ...(childStepPath ?? []),
@@ -1564,7 +1588,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                     )}
                   </>
                 )}
-                {(!frozenHere || revealed) && <ContextBlock
+                {!collapsedHere && <ContextBlock
                   {...props}
                   frozen={frozen || frozenHere}
                   editable={editable && !frozenHere}
@@ -1697,6 +1721,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           node={node}
           sessionId={sessionId}
           source={entry.fields}
+          baseline={entry.initialFields}
           draftMode={insideDraft}
           summaryMember={Boolean(summaryOwner)}
           busy={busy}
@@ -1704,6 +1729,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             ? { initialToolFocus: editingTarget.initialToolFocus }
             : {})}
           onOpenFile={(p) => openFile(p)}
+          onHoverAction={(action) => onHoverEditAction?.(editKey, action)}
           onCancel={() => onCancelEdit(editKey)}
           onCommit={(action, payload) => onCommitEdit(editKey, action, payload)}
           t={t}
@@ -1711,17 +1737,29 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       )
     }
 
+    if (summaryOwner) {
+      const summaryText = node.effectiveText ?? node.body.text ?? ''
+      return (
+        <div
+          className={css.summaryEmbeddedView}
+          data-summary-view="embedded"
+        >
+          <div className={css.summaryEmbeddedBody}>
+            <MarkdownText text={summaryText || '(空)'} labels={mdLabels} />
+          </div>
+          <div
+            className={css.summaryEmbeddedActions}
+            data-text-interaction-exclude=""
+            onClick={(e) => e.stopPropagation()}
+          >
+            {renderFragmentActionCluster('编辑摘要')}
+          </div>
+        </div>
+      )
+    }
+
     if (node.kind === 'user' && preparedUser) {
-      const firstLine = (preparedUser.text || node.title).split('\n')[0]?.slice(0, 80) || '用户消息'
-      return collapsed && !preview.long ? (
-        renderIntegratedDisclosureHeader({
-          icon: <IconListPenOutlineRegular size={14} />,
-          title: '用户',
-          subtitle: firstLine,
-          open: false,
-          rightControls: renderFragmentActionCluster('编辑'),
-        })
-      ) : (
+      return (
         <div ref={preview.ref} className={`${msgCss.userRow} ${css.userBlockBody}`}
           data-actions-reveal="always" data-message-preview={preview.collapsed || undefined}>
           {renderFactorySlot('conversation.chat.user.content', {
@@ -1796,16 +1834,6 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     }
 
     if (node.kind === 'assistant' && nativeAssistant && nativeTurnTail) {
-      if (collapsed && !preview.long) {
-        return renderIntegratedDisclosureHeader({
-          icon: <IconBrowseOutlineRegular size={14} />,
-          title: '助手',
-          subtitle: (node.effectiveText ?? node.body.text ?? node.title).split('\n')[0]?.slice(0, 80) || '助手回复',
-          open: false,
-          rightControls: renderFragmentActionCluster('编辑'),
-        })
-      }
-
       // U3 + U5: Final assistant reply keeps Edit always visible, placed immediately after Copy
       // (first in extraTailActions) with vertical floating Delete; fallback model hint stays at tail end.
       const isAlwaysVisibleReply = !insideGroup
@@ -2181,7 +2209,15 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               data-text-interaction-exclude=""
               onClick={(e) => e.stopPropagation()}
             >
-              {isGroupEditingThis && entry && !node.compression && <GenerateDraft sessionId={sessionId} source={entry.fields} busy={busy} />}
+              {isGroupEditingThis && entry && !node.compression && (
+                <GenerateDraft
+                  sessionId={sessionId}
+                  source={entry.fields}
+                  baseline={entry.initialFields}
+                  busy={busy}
+                  onReasoningChange={setGroupDraftReasoning}
+                />
+              )}
               {isGroupEditingThis ? insideDraft ? (
                 <>
                   <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnGhost}`} disabled={busy}
@@ -2191,6 +2227,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                 </>
               ) : (
                 <ActionMatrix2x2 nodeKind="container" busy={busy} inline placement="header" align="end"
+                  onHoverAction={action => onHoverEditAction?.(editKey, action)}
                   onSelect={action => onCommitEdit(editKey, action)}
                   onCancel={() => onCancelEdit(editKey)} />
               ) : (
@@ -2198,6 +2235,9 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               )}
             </div>
           </div>
+          {isGroupEditingThis && groupDraftReasoning.text && (
+            <ThinkingDisclosure text={groupDraftReasoning.text} active={groupDraftReasoning.active} />
+          )}
           {!effectiveGroupCollapsed && renderGroupChildren(children, css.turnProcessChildren ?? '')}
         </div>
       )
@@ -2275,6 +2315,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       data-context-node={node.nodeId}
       data-context-kind={node.kind}
       data-linked-hover={blockHighlight.isLinkedHover ? 'true' : undefined}
+      data-truncate-preview={isTruncatedPreview ? 'true' : undefined}
       {...(resolvedTopTurn !== undefined ? { 'data-chat-turn': resolvedTopTurn } : {})}
       data-frozen={frozen ? 'true' : undefined}
       onPointerOver={(event) => {
@@ -2357,7 +2398,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               ].filter(Boolean).join(' ')}
               draggable={canDragBlock}
               aria-label={handleLabel}
-              aria-expanded={preview.long ? effectiveOpen : (hasHandleMenuItems && menuOpen) || effectiveOpen}
+              aria-expanded={locateOnly ? undefined : preview.long ? effectiveOpen : (hasHandleMenuItems && menuOpen) || effectiveOpen}
               title={handleTitle}
               onMouseEnter={(e) => scheduleOpenMenuAt(e.currentTarget)}
               onMouseLeave={scheduleCloseMenu}

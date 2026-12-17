@@ -32,7 +32,20 @@ export function IconTrashOutlineRegular(_props: Record<string, unknown>) { retur
 export function IconUnarchiveOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconWarningOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
 export function IconSettingsOutlineRegular(_props: Record<string, unknown>) { return <span aria-hidden="true" /> }
-export function Menu({ anchor }: { anchor: ReactNode }) { return <>{anchor}</> }
+export function Menu({ anchor, open, items, onSelect }: {
+  anchor: ReactNode; open: boolean; items?: readonly { id: string; label: ReactNode }[]; onSelect?: (id: string) => void
+}) {
+  return <>{anchor}{open && items?.map(item => <button key={item.id} role="menuitem"
+    onClick={() => onSelect?.(item.id)}>{item.label}</button>)}</>
+}
+export function SegmentedTabs({ items, value, onChange, label }: {
+  items: readonly { id: string; panelId: string; value: string; label: ReactNode }[]
+  value: string; onChange: (value: string) => void; label: string
+}) {
+  return <div role="tablist" aria-label={label}>{items.map(item => <button key={item.value} role="tab"
+    id={item.id} aria-controls={item.panelId} aria-selected={item.value === value}
+    onClick={() => onChange(item.value)}>{item.label}</button>)}</div>
+}
 
 interface ToggleProps { label: string; checked: boolean; disabled?: boolean; onChange: (next: boolean) => void }
 export function Switch({ label, checked, disabled, onChange }: ToggleProps) {

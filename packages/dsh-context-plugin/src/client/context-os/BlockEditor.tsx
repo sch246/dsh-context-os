@@ -1,4 +1,5 @@
 import { GenerateDraft } from './GenerateDraft.tsx'
+import { EMPTY_THINKING_STATE, ThinkingDisclosure, type ThinkingState } from './ThinkingDisclosure.tsx'
 import { createFields, useFields, type Fields } from './editor-fields.ts'
 import {
   useCallback,
@@ -76,6 +77,7 @@ export interface BlockEditorProps {
   insideGroup?: boolean
   allowBranchActions?: boolean
   source?: Fields
+  baseline?: NodeFieldsValue | undefined
   summaryMember?: boolean
   /**
    * true = mounted inside a native GroupDraftEditor frame:
@@ -89,6 +91,7 @@ export interface BlockEditorProps {
   /** Optional sub-section focus when editing a tool-exchange block from its assistant or tool sub-row. */
   initialToolFocus?: ToolExchangeEditFocus
   onOpenFile?: (path: string) => void
+  onHoverAction?: ((action: EditCommitAction | null) => void) | undefined
   onCommit: (action: EditCommitAction, payload: BlockEditPayload) => void | Promise<void>
   onCancel: () => void
   t?: ChatFlowSlotProps['t']
@@ -186,7 +189,10 @@ function getCopy(
   params?: Readonly<Record<string, string | number>>,
 ): string {
   if (t !== undefined) {
-    return t(key, params as Record<string, string | number> | undefined)
+    const translated = t(key, params as Record<string, string | number> | undefined)
+    if (translated && translated !== key) {
+      return translated
+    }
   }
   let text: string = DEFAULT_CONTEXT_OS_COPY[key]
   if (params) {
@@ -725,6 +731,7 @@ export interface ActionMatrix2x2Props {
   summaryMember?: boolean | undefined
   onSelect: (action: EditCommitAction) => void
   onCancel: () => void
+  onHoverAction?: ((action: EditCommitAction | null) => void) | undefined
   align?: 'start' | 'end' | 'between'
   borderless?: boolean
   /** Compact inline mode for in-place placement inside a header's right action slot. */
@@ -742,6 +749,7 @@ export function ActionMatrix2x2({
   onSelect,
   summaryMember,
   onCancel,
+  onHoverAction,
   align = 'end',
   borderless = false,
   inline = false,
@@ -755,6 +763,36 @@ export function ActionMatrix2x2({
   const branchPopoverRef = useRef<HTMLDivElement | null>(null)
   const savePrimaryRef = useRef<HTMLButtonElement | null>(null)
   const branchPrimaryRef = useRef<HTMLButtonElement | null>(null)
+  const hoveredActionRef = useRef<EditCommitAction | null>(null)
+  const onHoverActionRef = useRef(onHoverAction)
+  onHoverActionRef.current = onHoverAction
+
+  const reportHoverAction = useCallback((next: EditCommitAction | null) => {
+    const prev = hoveredActionRef.current
+    if (prev === next || (prev && next && prev.mode === next.mode && prev.triggerRun === next.triggerRun)) {
+      return
+    }
+    hoveredActionRef.current = next
+    onHoverActionRef.current?.(next)
+  }, [])
+
+  const clearHoverIfMatches = useCallback((action: EditCommitAction) => {
+    const cur = hoveredActionRef.current
+    if (cur && cur.mode === action.mode && cur.triggerRun === action.triggerRun) {
+      reportHoverAction(null)
+    }
+  }, [reportHoverAction])
+
+  const hoverPropsFor = (action: EditCommitAction) => ({
+    onMouseEnter: () => {
+      if (!busy) reportHoverAction(action)
+    },
+    onMouseLeave: () => clearHoverIfMatches(action),
+    onFocus: () => {
+      if (!busy) reportHoverAction(action)
+    },
+    onBlur: () => clearHoverIfMatches(action),
+  })
 
   const isUserMessage = nodeKind === 'user'
   const effectivePlacement: 'header' | 'footer' = placement ?? (inline ? 'header' : 'footer')
@@ -777,7 +815,21 @@ export function ActionMatrix2x2({
     }
   }, [])
 
-  useEffect(() => clearTimers, [clearTimers])
+  useEffect(() => () => {
+    clearTimers()
+    reportHoverAction(null)
+  }, [clearTimers, reportHoverAction])
+
+  useEffect(() => {
+    if (busy || openCol === null) {
+      const cur = hoveredActionRef.current
+      if (busy) {
+        reportHoverAction(null)
+      } else if (cur && (cur.mode === 'replaceSubtree' || cur.mode === 'cloneBranch')) {
+        reportHoverAction(null)
+      }
+    }
+  }, [busy, openCol, reportHoverAction])
 
   const handleColEnter = (col: MatrixColumn): void => {
     if (leaveTimerRef.current !== null) {
@@ -863,7 +915,15 @@ export function ActionMatrix2x2({
   const selectAction = (action: EditCommitAction): void => {
     clearTimers()
     setOpenCol(null)
+    reportHoverAction(null)
     onSelect(action)
+  }
+
+  const handleCancelClick = (): void => {
+    clearTimers()
+    setOpenCol(null)
+    reportHoverAction(null)
+    onCancel()
   }
 
   const btnSizeClass = inline ? css.btnSm : css.btnCompact
@@ -880,6 +940,12 @@ export function ActionMatrix2x2({
       data-actions-placement={effectivePlacement}
       data-actions-align={align}
       data-popover-side={effectivePopoverSide}
+      onMouseLeave={() => reportHoverAction(null)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          reportHoverAction(null)
+        }
+      }}
     >
       <div className={css.matrix}>
         {generate}
@@ -889,7 +955,9 @@ export function ActionMatrix2x2({
           className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}
           disabled={busy}
           title="取消编辑 (Esc)"
-          onClick={onCancel}
+          onMouseEnter={() => reportHoverAction(null)}
+          onFocus={() => reportHoverAction(null)}
+          onClick={handleCancelClick}
         >
           取消
         </button>
@@ -914,6 +982,7 @@ export function ActionMatrix2x2({
                 role="menuitem"
                 className={`${css.btn} ${css.btnWarn} ${css.matrixPopoverBtn}`}
                 title="保存修改并截断当前分支后续内容，立即触发 Agent 重新生成"
+                {...hoverPropsFor({ mode: 'replaceSubtree', triggerRun: true })}
                 onClick={() => selectAction({ mode: 'replaceSubtree', triggerRun: true })}
               >
                 ↻ 重新生成
@@ -928,6 +997,8 @@ export function ActionMatrix2x2({
             aria-haspopup="menu"
             aria-expanded={openCol === 'save'}
             title="原地保存修改，保留后续子树 (Ctrl/Cmd+Enter)"
+            onMouseEnter={() => reportHoverAction(null)}
+            onFocus={() => reportHoverAction(null)}
             onClick={() => selectAction({ mode: 'save', triggerRun: false })}
             onContextMenu={(e) => {
               e.preventDefault()
@@ -969,6 +1040,7 @@ export function ActionMatrix2x2({
                 role="menuitem"
                 className={`${css.btn} ${css.matrixPopoverBtn}`}
                 title="编辑并创建新分支，写时复制原后续链，不触发生成"
+                {...hoverPropsFor({ mode: 'cloneBranch', triggerRun: false })}
                 onClick={() => selectAction({ mode: 'cloneBranch', triggerRun: false })}
               >
                 ⧉ 复制并分支
@@ -979,6 +1051,7 @@ export function ActionMatrix2x2({
                   role="menuitem"
                   className={`${css.btn} ${css.matrixPopoverBtn}`}
                   title="编辑并创建新分支停在新节点，不自动触发生成"
+                  {...hoverPropsFor({ mode: 'branch', triggerRun: false })}
                   onClick={() => selectAction({ mode: 'branch', triggerRun: false })}
                 >
                   ⑂ 分支
@@ -989,6 +1062,7 @@ export function ActionMatrix2x2({
                   role="menuitem"
                   className={`${css.btn} ${css.matrixPopoverBtn}`}
                   title="编辑并创建新分支，并立即从新分支触发 Agent 生成"
+                  {...hoverPropsFor({ mode: 'branch', triggerRun: true })}
                   onClick={() => selectAction({ mode: 'branch', triggerRun: true })}
                 >
                   ▶ 分支生成
@@ -1008,6 +1082,7 @@ export function ActionMatrix2x2({
                 ? '编辑并创建新分支，立即触发 Agent 生成'
                 : '编辑并创建新分支，不自动触发生成'
             }
+            {...hoverPropsFor({ mode: 'branch', triggerRun: isUserMessage })}
             onClick={() =>
               selectAction({
                 mode: 'branch',
@@ -2324,16 +2399,21 @@ export function BlockEditor({
   busy = false,
   initialToolFocus,
   onOpenFile,
+  onHoverAction,
   source,
+  baseline,
   onCommit,
   onCancel,
   t,
 }: BlockEditorProps): ReactElement {
   const isInsideGroup =
     draftMode || (insideGroup !== undefined ? insideGroup : allowBranchActions === false)
-  const [local] = useState(() => source ?? createFields(buildInitialFieldsFromChain(node)))
+  const [localInitial] = useState<NodeFieldsValue>(() => buildInitialFieldsFromChain(node))
+  const [local] = useState(() => source ?? createFields(localInitial))
+  const effectiveBaseline = baseline ?? localInitial
   const fields = useFields(source ?? local)
   const [summaryInstruction, setSummaryInstruction] = useState('')
+  const [draftReasoning, setDraftReasoning] = useState<ThinkingState>(EMPTY_THINKING_STATE)
   const setFields = (source ?? local).write
   const hadInitialReasoning = Boolean(node.body.reasoning && node.body.reasoning.length > 0)
   const [legacyReasoningOpen, setLegacyReasoningOpen] = useState(hadInitialReasoning)
@@ -2376,6 +2456,10 @@ export function BlockEditor({
     }
   }
 
+  const thinkingNode = draftReasoning.text
+    ? <ThinkingDisclosure text={draftReasoning.text} active={draftReasoning.active} />
+    : null
+
   const renderActionBar = ({
     placement,
     align,
@@ -2385,8 +2469,8 @@ export function BlockEditor({
     align: 'start' | 'end'
     borderless?: boolean
   }): ReactElement => {
-    const generate = sessionId && <GenerateDraft sessionId={sessionId} source={source ?? local} busy={busy}
-      summaryInstruction={summaryMember ? summaryInstruction : undefined} />
+    const generate = sessionId && <GenerateDraft sessionId={sessionId} source={source ?? local} baseline={effectiveBaseline} busy={busy}
+      summaryInstruction={summaryMember ? summaryInstruction : undefined} onReasoningChange={setDraftReasoning} />
     const inline = placement === 'header'
     const btnSizeClass = inline ? css.btnSm : css.btnCompact
     const containerClass = [
@@ -2439,6 +2523,7 @@ export function BlockEditor({
           align={align}
           borderless={borderless}
           summaryMember={summaryMember}
+          onHoverAction={onHoverAction}
           onSelect={submit}
           onCancel={onCancel}
         />
@@ -2536,6 +2621,7 @@ export function BlockEditor({
           )}
         </div>
 
+        {thinkingNode}
         <div className={css.userEditorFooter}>
           {renderActionBar({ placement: 'footer', align: 'end', borderless: true })}
         </div>
@@ -2606,6 +2692,7 @@ export function BlockEditor({
           />
         </div>
 
+        {thinkingNode}
         {renderActionBar({ placement: 'footer', align: 'start', borderless: true })}
       </div>
     )
@@ -2629,6 +2716,7 @@ export function BlockEditor({
             {renderActionBar({ placement: 'header', align: 'end', borderless: true })}
           </div>
         </div>
+        {thinkingNode}
         <div className={css.reasoningFieldWrap} data-editor-section="reasoning">
           <AutoGrowTextarea
             className={css.reasoningInlineTextarea}
@@ -2663,6 +2751,7 @@ export function BlockEditor({
           headerActions={renderActionBar({ placement: 'header', align: 'end', borderless: true })}
           {...(t !== undefined ? { t } : {})}
         />
+        {thinkingNode}
       </div>
     )
   }
@@ -2686,6 +2775,7 @@ export function BlockEditor({
           headerActions={renderActionBar({ placement: 'header', align: 'end', borderless: true })}
           {...(t !== undefined ? { t } : {})}
         />
+        {thinkingNode}
       </div>
     )
   }
@@ -2715,6 +2805,7 @@ export function BlockEditor({
             {renderActionBar({ placement: 'header', align: 'end', borderless: true })}
           </div>
         </div>
+        {thinkingNode}
         <ToolExchangeEditorBody
           toolExchange={fields.toolExchange ?? { calls: [], results: [] }}
           {...(sessionId !== undefined ? { sessionId } : {})}
@@ -2731,6 +2822,75 @@ export function BlockEditor({
   const isManagedKind = node.kind === 'runtime-context'
   const effectiveManaged: ManagedPolicy = fields.managed ?? 'auto'
   const hasLegacyReasoning = fields.reasoning.length > 0
+
+  if (summaryMember && draftMode) {
+    return (
+      <div
+        className={css.summaryEmbeddedEditor}
+        data-editor-variant="summary-embedded"
+        data-text-interaction-exclude=""
+      >
+        <div className={css.editorField} data-editor-section="body">
+          <AutoGrowTextarea
+            className={css.editorTextarea}
+            minRows={4}
+            maxRows={14}
+            aria-label="摘要正文"
+            value={fields.text}
+            onChange={(e) => setFields((prev) => ({ ...prev, text: e.target.value }))}
+            placeholder="输入摘要正文，或点击下方自动生成..."
+            autoFocusEnd
+          />
+        </div>
+
+        {sessionId && (
+          <div className={css.inlineCompressAiBar}>
+            <input
+              type="text"
+              className={css.editorInput}
+              value={summaryInstruction}
+              disabled={busy}
+              aria-label="摘要生成要求"
+              placeholder="生成要求（可选）"
+              onChange={(e) => setSummaryInstruction(e.target.value)}
+            />
+            <div className={css.inlineCompressAiControls}>
+              <GenerateDraft
+                sessionId={sessionId}
+                source={source ?? local}
+                baseline={effectiveBaseline}
+                busy={busy}
+                summaryInstruction={summaryInstruction}
+                onReasoningChange={setDraftReasoning}
+              />
+            </div>
+            {thinkingNode}
+          </div>
+        )}
+
+        {hasLegacyReasoning && (
+          <div className={css.legacyReasoningStrip}>
+            <div className={css.legacyReasoningHead}>
+              <label className={css.editorLabel}>历史残留思考过程（模型不可见）</label>
+              <button
+                type="button"
+                className={`${css.btn} ${css.btnSm} ${css.btnDanger}`}
+                onClick={() => setFields((prev) => ({ ...prev, reasoning: '' }))}
+              >
+                清空
+              </button>
+            </div>
+            <textarea
+              className={`${css.editorTextarea} ${css.editorTextareaSm}`}
+              rows={3}
+              value={fields.reasoning}
+              readOnly
+            />
+          </div>
+        )}
+      </div>
+    )
+  }
 
   return (
     <div
@@ -2752,7 +2912,7 @@ export function BlockEditor({
           aria-label={summaryMember ? '摘要标题' : '片段标题'}
         />
 
-        {isContextKind && (
+        {isContextKind && !summaryMember && (
           <select
             className={`${css.editorSelect} ${css.editorSelectCompact}`}
             aria-label="注入消息角色"
@@ -2790,6 +2950,8 @@ export function BlockEditor({
           {renderActionBar({ placement: 'header', align: 'end', borderless: true })}
         </div>
       </div>
+
+      {thinkingNode}
 
       {isManagedKind && effectiveManaged === 'auto' && (
         <div className={css.editorWarnNote} role="status">
@@ -3847,10 +4009,17 @@ export function GroupDraftEditor({
     }
   }
 
+  const [initialGroupTitle] = useState<NodeFieldsValue>(() => ({
+    kind: 'container',
+    title: node.title,
+    text: '',
+    reasoning: '',
+  }))
   const groupTitle = useMemo<Pick<Fields, 'read' | 'write'>>(() => {
     const read = (): NodeFieldsValue => ({ kind: 'container', title: draftRef.current.title, text: '', reasoning: '' })
     return { read, write: update => renameNode(draftRef.current.uid, (typeof update === 'function' ? update(read()) : update).title) }
   }, [renameNode])
+  const [groupDraftReasoning, setGroupDraftReasoning] = useState<ThinkingState>(EMPTY_THINKING_STATE)
   const directCount = (draft.children ?? []).length
   const totalTokens = estimateDraftTokens(draft)
 
@@ -3901,7 +4070,7 @@ export function GroupDraftEditor({
         <span className={css.groupEditMeta}>
           {directCount} 项 · ~{formatTokensCompact(totalTokens)} tok
         </span>
-        {sessionId && <GenerateDraft sessionId={sessionId} source={groupTitle} busy={busy} />}
+        {sessionId && <GenerateDraft sessionId={sessionId} source={groupTitle} baseline={initialGroupTitle} busy={busy} onReasoningChange={setGroupDraftReasoning} />}
         {!insideGroup ? (
           <ActionMatrix2x2
             nodeKind="container"
@@ -3941,6 +4110,10 @@ export function GroupDraftEditor({
           </div>
         )}
       </div>
+
+      {groupDraftReasoning.text && (
+        <ThinkingDisclosure text={groupDraftReasoning.text} active={groupDraftReasoning.active} />
+      )}
 
       <div className={css.groupEditBody}>
         <StandaloneDraftChildrenList

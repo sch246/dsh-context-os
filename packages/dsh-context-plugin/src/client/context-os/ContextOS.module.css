@@ -348,6 +348,10 @@
 
   .compactRowWrap:hover > .compactRowRight .editClusterHoverOwner,
 .compactRowWrap:hover > .compactRowRight .rowHoverUtilityBtn,
+.summaryEmbeddedView:hover > .summaryEmbeddedActions .editClusterHoverOwner,
+.summaryEmbeddedView:hover > .summaryEmbeddedActions .rowHoverUtilityBtn,
+.summaryEmbeddedView:focus-within > .summaryEmbeddedActions .editClusterHoverOwner,
+.summaryEmbeddedView:focus-within > .summaryEmbeddedActions .rowHoverUtilityBtn,
 .disclosureHeader:hover > .rowRightControls .editClusterHoverOwner,
 .disclosureHeader:hover > .rowRightControls .rowHoverUtilityBtn,
 .turnProcessBarRow:hover > .turnProcessRight .editClusterHoverOwner,
@@ -1911,6 +1915,51 @@
   min-width: 0;
 }
 
+.summaryEmbeddedEditor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 0 4px;
+  color: var(--dsw-alias-label-primary);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  min-width: 0;
+}
+
+.summaryEmbeddedView {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 2px 0 4px;
+  color: var(--dsw-alias-label-primary);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  min-width: 0;
+}
+
+.summaryEmbeddedBody {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.summaryEmbeddedActions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: calc(24px + var(--dsh-content-font-delta, 0px));
+}
+
+.previewSourceBody {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin-top: 4px;
+}
+
 .structuredBody {
   display: flex;
   flex-direction: column;
@@ -3072,6 +3121,56 @@
   animation: cosBranchDotIgnite 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.inlineBranchDotGlyphDraft {
+  width: 7px;
+  height: 7px;
+  border: 1.3px dashed #0ea5e9;
+  background: color-mix(in srgb, #0ea5e9 32%, transparent);
+  animation: cosDraftBranchPulse 1.5s ease-in-out infinite;
+}
+
+.inlineBranchRowEphemeralAnchor {
+  position: relative;
+  height: 0;
+  margin: -2px 0;
+  overflow: visible;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.inlineBranchRowEphemeral {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -6px;
+  margin: 0;
+  pointer-events: auto;
+}
+
+.blockTruncatePreview {
+  opacity: 0.36;
+  filter: saturate(0.25);
+  transition: opacity 140ms ease, filter 140ms ease;
+}
+
+@keyframes cosDraftBranchPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.62;
+    transform: scale(0.92);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inlineBranchDotGlyphDraft {
+    animation: none;
+  }
+}
+
 /* Zero-reflow GPU-composited branch switch flow convergence & reveal (never transforms anchor fork row itself) */
 .flowList > [data-inline-branch-row][data-branch-switch-phase="closing"] ~ * {
   opacity: .4;
@@ -3246,10 +3345,14 @@
   pointer-events: none;
 }
 
+.assistantContent {
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+}
+
 .assistantContent[data-message-preview] {
-  max-height: 4lh;
+  max-height: 12lh;
   overflow: clip;
-  mask-image: linear-gradient(to bottom, black 75%, transparent);
+  mask-image: linear-gradient(to bottom, black 11lh, transparent);
 }
 
 .messagePreviewToggle {
@@ -3278,11 +3381,6 @@
   color: var(--dsw-alias-label-primary);
 }
 
-/* Diagnostic block row (turn-error, model-retry, turn-max-tokens) with handle & delete button */
-.diagnosticBlockItem {
-  position: relative;
-}
-
 .diagnosticBlockBody {
   position: relative;
   padding-right: 36px;
@@ -3296,44 +3394,13 @@
   z-index: 3;
   display: inline-flex;
   align-items: center;
-  opacity: 0.65;
+  opacity: 0;
+  pointer-events: none;
   transition: opacity 120ms ease;
 }
 
-.diagnosticBlockItem:hover .diagnosticInlineActions,
-.diagnosticBlockItem:focus-within .diagnosticInlineActions {
+.diagnosticBlockBody:hover .diagnosticInlineActions,
+.diagnosticBlockBody:focus-within .diagnosticInlineActions {
   opacity: 1;
   pointer-events: auto;
-}
-
-.diagnosticInlineDeleteBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: var(--dsw-alias-bg-surface, var(--dsw-alias-bg-base, rgba(255, 255, 255, 0.85)));
-  color: var(--dsw-alias-label-secondary);
-  cursor: pointer;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.diagnosticInlineDeleteBtn:hover,
-.diagnosticInlineDeleteBtn:focus-visible,
-.diagnosticDeleteBtn:hover,
-.diagnosticDeleteBtn:focus-visible {
-  color: var(--dsw-alias-state-error-primary, #ef4444);
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 10%, var(--dsw-alias-bg-surface, transparent));
-  outline: none;
-}
-
-@media (hover: none) {
-  .diagnosticInlineActions {
-    opacity: 1;
-    pointer-events: auto;
-  }
 }

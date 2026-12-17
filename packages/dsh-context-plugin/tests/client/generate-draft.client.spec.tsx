@@ -5,7 +5,7 @@ import { BlockEditor } from '../../src/client/context-os/BlockEditor.tsx'
 import { draftEditor } from '../../src/client/context-os/GenerateDraft.tsx'
 import type { ChainNodeView } from '../../src/client/context-os/types.ts'
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 const node: ChainNodeView = { kind: 'user', body: { text: '原文' }, nodeId: 'n', title: 'test', pinned: false, omitted: false, updatedAt: 1, estimatedTokens: 1 }
 const generate = () => fireEvent.click(screen.getByRole('button', { name: '自动生成' }))
 const response = (text: string) => Response.json({ text: JSON.stringify({ text }) })
@@ -14,11 +14,13 @@ it('uses the current fields and replaces the draft on success without committing
   const pending = Promise.withResolvers<Response>()
   const fetch = vi.fn((_url: string, _init: RequestInit) => pending.promise)
   vi.stubGlobal('fetch', fetch)
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
   const commit = vi.fn()
   render(<BlockEditor node={node} sessionId="s" onCancel={vi.fn()} onCommit={commit} />)
   const input = screen.getByDisplayValue('原文')
   fireEvent.change(input, { target: { value: '未保存' } })
   generate()
+  expect(confirm).toHaveBeenCalledTimes(1)
   expect(JSON.parse(fetch.mock.calls[0]![1].body as string)).toMatchObject({ sessionId: 's', editor: { kind: 'user', fields: { text: '未保存' } } })
   fireEvent.change(input, { target: { value: '生成中输入' } })
   pending.resolve(response('新稿'))
@@ -71,4 +73,26 @@ it('limits tool edits to text fields and keeps call/result identity and flags', 
     call: { callId: 'c', name: 'new', arguments: '{}' }, result: { callId: 'c', name: 'new', content: '新', isError: true },
   })
   expect(() => parse(JSON.stringify({ ...output, callId: 'override' }))).toThrow()
+})
+
+it('shows collapsible last-line thinking disclosure when generate-draft streams reasoning SSE', async () => {
+  const payload = 'event: reasoning\ndata: {"delta":"步骤一：梳理上下文\\n"}\n\n'
+    + 'event: reasoning\ndata: {"delta":"## 步骤二：润色摘要正文"}\n\n'
+    + 'event: done\ndata: {"text":"新生成的摘要"}\n\n'
+  const sse = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(payload))
+      controller.close()
+    },
+  }), { headers: { 'Content-Type': 'text/event-stream' } })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(sse))
+  render(<BlockEditor node={{ ...node, kind: 'context', title: '摘要', messageRole: 'developer' }}
+    sessionId="s" summaryMember draftMode onCancel={vi.fn()} onCommit={vi.fn()} />)
+  generate()
+  await screen.findByDisplayValue('新生成的摘要')
+  expect(screen.getByText('已思考')).toBeTruthy()
+  expect(document.querySelector('[data-thinking-last-line="true"]')?.textContent).toBe('步骤二：润色摘要正文')
+  fireEvent.click(screen.getByRole('button', { name: '展开已思考内容' }))
+  expect(document.querySelector('[data-thinking-body="true"]')?.textContent).toContain('步骤一：梳理上下文')
+  expect(document.querySelector('[data-thinking-body="true"]')?.textContent).toContain('步骤二：润色摘要正文')
 })

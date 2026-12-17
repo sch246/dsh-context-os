@@ -1,9 +1,11 @@
+import { resolve } from 'node:path'
 import { SqliteContextBackend, hashContent } from '@dsh-context-os/context-store'
 import { brief, catalog, describeUsers, type ReadingSource, type SessionEntry } from './reading-catalog.ts'
 import { graphEntries, nativeEntries, type Entry } from './reading-entries.ts'
 
-export interface WorkspaceOptions { main?: boolean; limit?: number; offset?: number }
+export interface WorkspaceOptions { workspace?: string; main?: boolean; limit?: number; offset?: number }
 export interface ReadOptions {
+  workspace?: string
   main?: boolean
   from?: string[]
   query?: string
@@ -33,7 +35,8 @@ function describe(session: SessionEntry, sessions: SessionEntry[]) {
 }
 
 export async function listReadingSessions(source: ReadingSource, options: WorkspaceOptions) {
-  const { sessions, warnings } = await catalog(source)
+  const workspace = resolve(source.cwd, options.workspace ?? '.')
+  const { sessions, warnings } = await catalog({ ...source, cwd: workspace })
   const filtered = sessions.filter(s => !options.main || !s.subagent)
   const offset = bounded('offset', options.offset ?? 0, 0, Number.MAX_SAFE_INTEGER)
   const limit = bounded('limit', options.limit ?? 10, 1, 100)
@@ -49,7 +52,7 @@ export async function listReadingSessions(source: ReadingSource, options: Worksp
       page.push({ ...info, branches: undefined, userCount: undefined, lastUser: '', parentLabel: undefined })
     }
   }
-  return { sessions: page, total: filtered.length, nextOffset: offset + limit < filtered.length ? offset + limit : null, warnings }
+  return { workspace, sessions: page, total: filtered.length, nextOffset: offset + limit < filtered.length ? offset + limit : null, warnings }
 }
 
 function neighbours(row: Entry, index: Map<string, Entry>, radius: number) {
@@ -77,14 +80,24 @@ export async function readView(source: ReadingSource, options: ReadOptions) {
   const limit = bounded('limit', options.limit ?? 16, 1, 100)
   const budget = bounded('budget', options.budget ?? 6000, 2, 100000)
   const radius = bounded('around', options.around ?? 0, 0, 50)
-  const { sessions, warnings } = await catalog(source)
+  const workspace = resolve(source.cwd, options.workspace ?? '.')
+  const fallbackIds = options.workspace === undefined ? new Set(from.map(ref => ref.split('#')[0]!)) : undefined
+  const { sessions, warnings, findExternal } = await catalog({ ...source, cwd: workspace }, fallbackIds)
   const requested = new Map<string, string[]>()
   const byId = new Map(sessions.map(s => [s.id, s]))
   const byLabel = new Map(sessions.map(s => [label(s.id, sessions), s.id]))
+  const external = await findExternal(byLabel)
   for (const input of from.length ? from : byId.keys()) {
     const key = input.split('#')[0]!
-    const id = byId.has(key) ? key : byLabel.get(key)
-    if (!id) throw new Error(`Unknown or ambiguous session ${key}. Refresh context_sessions.`)
+    let id = byId.has(key) ? key : byLabel.get(key)
+    if (!id) {
+      const candidates = [...(external.get(key)?.values() ?? [])]
+      if (candidates.length > 1) throw new Error(`Ambiguous session ${key}. Set workspace to one of ${candidates.map(s => s.cwd).join(', ')}.`)
+      const match = candidates[0]
+      if (!match) throw new Error(`Unknown or ambiguous session ${key} in ${workspace}. Use context_sessions with the target workspace path and pass the same workspace to context_read, or omit workspace and pass a unique full session ID.`)
+      id = match.id
+      byId.set(id, match)
+    }
     if (options.main && byId.get(id)!.subagent) continue
     const ref = id + input.slice(key.length)
     const list = requested.get(id) ?? []
@@ -175,12 +188,17 @@ export async function readView(source: ReadingSource, options: ReadOptions) {
     start++
     skip = 0
   }
-  return { rows, total: matches.length, sessions: [...used].map(id => describe(byId.get(id)!, sessions)), warnings,
+  return { rows, total: matches.length, sessions: [...used].map(id => {
+    const session = byId.get(id)!
+    const info = describe(session, sessions)
+    return { ...info, workspace: session.cwd, label: session.cwd === workspace ? info.label : id }
+  }), warnings,
     nextCursor: start < matches.length ? `${signature(matches[start]!)}.${skip}` : null }
 }
 
 export function renderSessions(page: Awaited<ReturnType<typeof listReadingSessions>>) {
-  const lines = [`会话 ${page.sessions.length}/${page.total} · 短标签可直接用于 from`]
+  const lines = [`会话 ${page.sessions.length}/${page.total} · workspace=${page.workspace} · 同一工作区的短标签可用于 from`]
+  if (!page.total) lines.push('请核对 workspace 路径和 main 筛选。已知完整会话 ID 时，可省略 workspace，直接用 context_read 的 from 读取。')
   for (const s of page.sessions) {
     const relation = [s.parentLabel && `↑${s.parentLabel}`, s.children.length && `子会话×${s.children.length}`].filter(Boolean)
     const date = new Date(s.updatedAt).toISOString().slice(0, 10)

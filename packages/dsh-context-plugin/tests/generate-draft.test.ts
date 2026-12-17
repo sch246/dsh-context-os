@@ -92,3 +92,45 @@ it('generates a draft through an isolated context ask and rejects incomplete out
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('streams incremental reasoning deltas over SSE when Accept requests text/event-stream', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ctx-generate-draft-sse-'))
+  const manager = new DshContextManager(dir)
+  let route: ConnectionFetchRegistration | undefined
+  const dispose = registerContextHttpRoutes({ fetch: { register(entry) {
+    if (entry.path.endsWith('.generate-draft')) route = entry
+    return () => {}
+  } } }, manager)
+  manager.setRuntimeBridge({
+    getDefaultModel: () => ({ provider: 'p', model: 'm' }),
+    async *streamLlm() {
+      yield { type: 'reasoning-delta', index: 0, text: '第一步思考\n' }
+      yield { type: 'reasoning-delta', index: 0, text: '第二步整理正文' }
+      yield { type: 'text-delta', index: 1, text: '修订后的摘要正文' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  try {
+    const store = manager.getStore('s')
+    const nodeId = store.applyOp({ type: 'node.create', kind: 'user', title: '源', text: '上下文' }).createdId!
+    store.applyOp({ type: 'placement.append', nodeId })
+    const res = await route!.fetch(new Request('http://localhost/api/context-os.generate-draft', {
+      method: 'POST',
+      headers: { Accept: 'text/event-stream' },
+      body: JSON.stringify({ sessionId: 's', editor: { kind: 'compression-summary', fields: { text: '旧摘要' } } }),
+    }))
+    assert.match(res.headers.get('content-type')!, /text\/event-stream/)
+    const frames = (await res.text()).trim().split('\n\n').map((frame) => {
+      const [event, data] = frame.split('\n')
+      return { event: event!.slice(7), data: JSON.parse(data!.slice(6)) }
+    })
+    assert.deepEqual(
+      frames.filter((f) => f.event === 'reasoning').map((f) => f.data.delta),
+      ['第一步思考\n', '第二步整理正文'],
+    )
+    assert.deepEqual(frames.at(-1), { event: 'done', data: { text: '修订后的摘要正文', status: 200 } })
+  } finally {
+    dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -40,6 +40,7 @@ import {
   type AccordionRailModel,
   type RailAtom,
   type RailBarAtom,
+  type RailDraftForkAtom,
   type RailForkAtom,
 } from './rail-model.ts'
 import type { ReconciledFlowItem } from './reconcile-step.ts'
@@ -101,6 +102,7 @@ interface SegmentAnimEntry {
   toH: number
   fromO: number
   toO: number
+  fullH: number
   startTime: number
   expanding: boolean
   settled: boolean
@@ -203,6 +205,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     state: highlightState,
     branchSwitch,
     requestBranchSwitch,
+    dismissDraftFork,
     selectFlowRange,
     setViewportRange,
     setLinkedHover,
@@ -224,11 +227,12 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
   const innerAtomElRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const segmentBandRefs = useRef<Map<number, HTMLDivElement>>(new Map())
 
-  // rAF accordion animation state across scroll-driven segment expand/collapse
+  // rAF accordion animation state across scroll-driven segment expand/collapse & intra-segment height changes
   const segAnimMapRef = useRef<Map<number, SegmentAnimEntry>>(new Map())
   const segAnimRafRef = useRef<number | null>(null)
   const segAnimBranchSigRef = useRef<string | null>(null)
   const segAnimRunningRef = useRef(false)
+  const seenBarIdsRef = useRef<Set<string>>(new Set())
 
   const [preview, setPreview] = useState<RailPreviewInfo | null>(null)
   const [hoveredBarId, setHoveredBarId] = useState<string | null>(null)
@@ -244,12 +248,14 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       ...(turnByOccurrenceKey ? { turnByOccurrenceKey } : {}),
       nativeRailItems,
       visibleUsers: highlightState.visibleUsers,
+      draftOverlay: highlightState.draftOverlay,
     }),
     [
       reconciledItems,
       turnByOccurrenceKey,
       nativeRailItems,
       highlightState.visibleUsers,
+      highlightState.draftOverlay,
     ],
   )
 
@@ -490,8 +496,15 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       }
     }
 
+    for (let i = 0; i <= maxIdx; i += 1) {
+      const seg = model.segments[i]
+      if (seg?.entries.some((e) => e.kind === 'draft-fork' || e.isDraft)) {
+        return { startSeg: i, endSeg: i }
+      }
+    }
+
     for (let i = maxIdx; i >= 0; i -= 1) {
-      if (model.segments[i]!.bars.length > 0) {
+      if (model.segments[i]!.entries.length > 0) {
         return { startSeg: i, endSeg: i }
       }
     }
@@ -544,8 +557,8 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       segIndices.push(segIdx)
       const seg = model.segments[segIdx]
       if (seg) {
-        for (const bar of seg.bars) {
-          items.push({ atom: bar, rowIndex: items.length })
+        for (const entry of seg.entries) {
+          items.push({ atom: entry, rowIndex: items.length })
         }
       }
       if (segIdx < renderZone.endSeg) {
@@ -672,7 +685,14 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
 
   }, [])
 
-  // Smooth rAF segment accordion transition driver (zero layout jump on cross-fork scrolling)
+  const wantHideRail = model.totalBars < 2 && model.totalForks === 0 && !model.hasDraftFork
+  const canAnimateSegment =
+    branchSwitch === null
+    && !prefersReducedMotion()
+    && segAnimBranchSigRef.current !== null
+    && segAnimBranchSigRef.current === model.branchSignature
+
+  // Smooth rAF segment accordion transition driver (scroll-driven cross-fork & intra-segment height changes)
   useLayoutEffect(() => {
     const cancelRaf = (): void => {
       if (segAnimRafRef.current !== null) {
@@ -680,6 +700,18 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         segAnimRafRef.current = null
       }
       segAnimRunningRef.current = false
+    }
+
+    const syncSeenBarIds = (): void => {
+      const nextSeen = new Set<string>()
+      if (!wantHideRail) {
+        for (const segIdx of innerSegIndices) {
+          const seg = model.segments[segIdx]
+          if (!seg) continue
+          for (const entry of seg.entries) nextSeen.add(entry.id)
+        }
+      }
+      seenBarIdsRef.current = nextSeen
     }
 
     const isFirstOrBranchReset =
@@ -695,25 +727,29 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
 
       for (const segIdx of innerSegIndices) {
         const segEl = segmentBandRefs.current.get(segIdx)
-        const fullH = (model.segments[segIdx]?.bars.length ?? 0) * PITCH_PX
-        const wantExpanded = segIdx >= targetZone.startSeg && segIdx <= targetZone.endSeg
+        const rawFullH = wantHideRail ? 0 : (model.segments[segIdx]?.entries.length ?? 0) * PITCH_PX
+        const cappedH = Math.min(rawFullH, ACCORDION_MAX_ANIM_PX)
+        const wantExpanded = !wantHideRail && segIdx >= targetZone.startSeg && segIdx <= targetZone.endSeg
+        const wantVisible = wantExpanded && cappedH > 0
         if (segEl) {
-          segEl.style.height = wantExpanded ? '' : '0px'
-          segEl.style.opacity = wantExpanded ? '' : '0'
+          segEl.style.height = wantVisible ? '' : '0px'
+          segEl.style.opacity = wantVisible ? '' : '0'
         }
         segAnimMapRef.current.set(segIdx, {
-          currentH: wantExpanded ? fullH : 0,
-          currentO: wantExpanded ? 1 : 0,
-          fromH: wantExpanded ? fullH : 0,
-          toH: wantExpanded ? fullH : 0,
-          fromO: wantExpanded ? 1 : 0,
-          toO: wantExpanded ? 1 : 0,
+          currentH: wantVisible ? rawFullH : 0,
+          currentO: wantVisible ? 1 : 0,
+          fromH: wantVisible ? cappedH : 0,
+          toH: wantVisible ? cappedH : 0,
+          fromO: wantVisible ? 1 : 0,
+          toO: wantVisible ? 1 : 0,
+          fullH: wantVisible ? rawFullH : 0,
           startTime: 0,
-          expanding: wantExpanded,
+          expanding: wantVisible,
           settled: true,
         })
       }
 
+      syncSeenBarIds()
       if (
         renderedZoneState.startSeg !== targetZone.startSeg
         || renderedZoneState.endSeg !== targetZone.endSeg
@@ -726,37 +762,23 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     }
 
     const now = performance.now()
+    const wasRunning = segAnimRunningRef.current
     let hasActiveAnim = false
+    let settledImmediately = false
 
     for (const segIdx of innerSegIndices) {
       const segEl = segmentBandRefs.current.get(segIdx)
-      const fullH = (model.segments[segIdx]?.bars.length ?? 0) * PITCH_PX
-      const cappedH = Math.min(fullH, ACCORDION_MAX_ANIM_PX)
-      const wantExpanded = segIdx >= targetZone.startSeg && segIdx <= targetZone.endSeg
+      const rawFullH = wantHideRail ? 0 : (model.segments[segIdx]?.entries.length ?? 0) * PITCH_PX
+      const cappedH = Math.min(rawFullH, ACCORDION_MAX_ANIM_PX)
+      const wantExpanded = !wantHideRail && segIdx >= targetZone.startSeg && segIdx <= targetZone.endSeg
+      const wantVisible = wantExpanded && cappedH > 0
+      const targetH = wantVisible ? cappedH : 0
+      const targetO = wantVisible ? 1 : 0
       const existing = segAnimMapRef.current.get(segIdx)
-
-      if (fullH === 0) {
-        if (segEl) {
-          segEl.style.height = ''
-          segEl.style.opacity = ''
-        }
-        segAnimMapRef.current.set(segIdx, {
-          currentH: 0,
-          currentO: wantExpanded ? 1 : 0,
-          fromH: 0,
-          toH: 0,
-          fromO: wantExpanded ? 1 : 0,
-          toO: wantExpanded ? 1 : 0,
-          startTime: now,
-          expanding: wantExpanded,
-          settled: true,
-        })
-        continue
-      }
 
       if (!existing) {
         // Brand-new segment entering the inner accordion window: start cleanly from 0px / opacity 0
-        if (wantExpanded) {
+        if (wantVisible) {
           if (segEl) {
             segEl.style.height = '0px'
             segEl.style.opacity = '0'
@@ -765,9 +787,10 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
             currentH: 0,
             currentO: 0,
             fromH: 0,
-            toH: cappedH,
+            toH: targetH,
             fromO: 0,
             toO: 1,
+            fullH: rawFullH,
             startTime: now,
             expanding: true,
             settled: false,
@@ -785,6 +808,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
             toH: 0,
             fromO: 0,
             toO: 0,
+            fullH: 0,
             startTime: now,
             expanding: false,
             settled: true,
@@ -793,14 +817,62 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         continue
       }
 
-      if (existing.expanding !== wantExpanded) {
-        // Direction changed (settled expand -> collapse, or mid-flight reversal -> interruptible)
-        const startH = existing.settled
-          ? (existing.expanding ? Math.min(fullH, cappedH) : 0)
-          : existing.currentH
-        const startO = existing.settled ? (existing.expanding ? 1 : 0) : existing.currentO
-        const targetH = wantExpanded ? cappedH : 0
-        const targetO = wantExpanded ? 1 : 0
+      if (!existing.settled) {
+        existing.expanding = wantVisible
+        existing.fullH = wantVisible ? rawFullH : 0
+        const targetChanged =
+          Math.abs(targetH - existing.toH) >= 0.5
+          || Math.abs(targetO - existing.toO) >= 0.01
+
+        if (targetChanged) {
+          if (
+            Math.abs(targetH - existing.currentH) < 0.5
+            && Math.abs(targetO - existing.currentO) < 0.01
+          ) {
+            existing.settled = true
+            existing.currentH = wantVisible ? rawFullH : 0
+            existing.currentO = targetO
+            existing.fromH = targetH
+            existing.toH = targetH
+            existing.fromO = targetO
+            existing.toO = targetO
+            if (segEl) {
+              segEl.style.height = wantVisible ? '' : '0px'
+              segEl.style.opacity = wantVisible ? '' : '0'
+            }
+            settledImmediately = true
+          } else {
+            // Re-anchor interpolation cleanly from current instantaneous height/opacity
+            existing.fromH = existing.currentH
+            existing.toH = targetH
+            existing.fromO = existing.currentO
+            existing.toO = targetO
+            existing.startTime = now
+            if (segEl) {
+              segEl.style.height = `${existing.currentH.toFixed(2)}px`
+              segEl.style.opacity = existing.currentO.toFixed(3)
+            }
+            hasActiveAnim = true
+          }
+        } else {
+          // Keep running animation alive without resetting its easing timeline
+          if (segEl) {
+            segEl.style.height = `${existing.currentH.toFixed(2)}px`
+            segEl.style.opacity = existing.currentO.toFixed(3)
+          }
+          hasActiveAnim = true
+        }
+        continue
+      }
+
+      // Previously settled segment: detect cross-fork toggle OR intra-segment height change (0->N, M->N, N->0)
+      const startH = existing.expanding ? Math.min(existing.fullH, ACCORDION_MAX_ANIM_PX) : 0
+      const startO = existing.expanding ? 1 : 0
+      const needsAnim =
+        Math.abs(targetH - startH) >= 0.5
+        || Math.abs(targetO - startO) >= 0.01
+
+      if (needsAnim) {
         if (segEl) {
           segEl.style.height = `${startH}px`
           segEl.style.opacity = String(startO)
@@ -811,30 +883,23 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         existing.toH = targetH
         existing.fromO = startO
         existing.toO = targetO
+        existing.fullH = wantVisible ? rawFullH : 0
         existing.startTime = now
-        existing.expanding = wantExpanded
-        existing.settled = Math.abs(targetH - startH) < 0.5 && Math.abs(targetO - startO) < 0.01
-        if (!existing.settled) {
-          hasActiveAnim = true
-        } else if (segEl) {
-          segEl.style.height = wantExpanded ? '' : '0px'
-          segEl.style.opacity = wantExpanded ? '' : '0'
-        }
-      } else if (!existing.settled) {
-        // Keep running animation alive, updating capped target if segment bar count changed
-        existing.toH = wantExpanded ? cappedH : 0
-        if (segEl) {
-          segEl.style.height = `${existing.currentH}px`
-          segEl.style.opacity = String(existing.currentO)
-        }
+        existing.expanding = wantVisible
+        existing.settled = false
         hasActiveAnim = true
       } else {
-        // Already settled in desired direction
-        existing.currentH = wantExpanded ? fullH : 0
-        existing.currentO = wantExpanded ? 1 : 0
+        existing.fullH = wantVisible ? rawFullH : 0
+        existing.currentH = existing.fullH
+        existing.currentO = targetO
+        existing.fromH = targetH
+        existing.toH = targetH
+        existing.fromO = targetO
+        existing.toO = targetO
+        existing.expanding = wantVisible
         if (segEl) {
-          segEl.style.height = wantExpanded ? '' : '0px'
-          segEl.style.opacity = wantExpanded ? '' : '0'
+          segEl.style.height = wantVisible ? '' : '0px'
+          segEl.style.opacity = wantVisible ? '' : '0'
         }
       }
     }
@@ -851,11 +916,18 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
 
     if (!hasActiveAnim) {
       cancelRaf()
+      syncSeenBarIds()
+      for (const [segIdx, entry] of Array.from(segAnimMapRef.current.entries())) {
+        if (!entry.expanding) segAnimMapRef.current.delete(segIdx)
+      }
       if (
         renderedZoneState.startSeg !== targetZone.startSeg
         || renderedZoneState.endSeg !== targetZone.endSeg
       ) {
         setRenderedZoneState(targetZone)
+      }
+      if (wasRunning || settledImmediately) {
+        setAccordionSettleEpoch((n) => n + 1)
       }
       return
     }
@@ -878,7 +950,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
 
         if (rawT >= 1) {
           entry.settled = true
-          entry.currentH = entry.toH
+          entry.currentH = entry.expanding ? entry.fullH : 0
           entry.currentO = entry.toO
           if (segEl) {
             segEl.style.height = entry.expanding ? '' : '0px'
@@ -901,6 +973,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       } else {
         segAnimRafRef.current = null
         segAnimRunningRef.current = false
+        syncSeenBarIds()
         for (const [segIdx, entry] of Array.from(segAnimMapRef.current.entries())) {
           if (!entry.expanding) segAnimMapRef.current.delete(segIdx)
         }
@@ -927,16 +1000,17 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     innerSegIndices,
     model.segments,
     model.branchSignature,
+    wantHideRail,
     branchSwitch,
     syncInnerOverlay,
     updateOuterFade,
   ])
 
-  // Also re-sync overlay when outer fork counts change without segment transitions
+  // Also re-sync overlay when outer fork counts change or accordion animation settles/unmounts exiting bands
   useLayoutEffect(() => {
     syncInnerOverlay()
     updateOuterFade()
-  }, [syncInnerOverlay, updateOuterFade, topOuterForks.length, bottomOuterForks.length])
+  }, [syncInnerOverlay, updateOuterFade, topOuterForks.length, bottomOuterForks.length, accordionSettleEpoch])
 
   useEffect(() => {
     const inner = innerScrollerRef.current
@@ -973,7 +1047,11 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         let lastVis = -1
         for (let i = 0; i < innerItems.length; i += 1) {
           const atom = innerItems[i]!.atom
-          const vis = atom.kind === 'bar' ? isBarInViewport(atom, vp) : isForkInViewport(atom, vp)
+          const vis = atom.kind === 'bar'
+            ? isBarInViewport(atom, vp)
+            : atom.kind === 'fork'
+              ? isForkInViewport(atom, vp)
+              : false
           if (vis) {
             if (firstVis === -1) firstVis = i
             lastVis = i
@@ -1018,6 +1096,20 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
   const scrollToBar = useCallback((bar: RailBarAtom) => {
     const column = flowColumnRef.current
     if (column) {
+      if (bar.isDraft && bar.draftEditKey) {
+        const draftEl = column.querySelector<HTMLElement>(
+          `[data-edit-key="${CSS.escape(bar.draftEditKey)}"]`,
+        )
+        if (draftEl) {
+          scrollElementToAlignedPosition(
+            draftEl,
+            scrollContainerRef.current,
+            getRailJumpAlign(),
+            preferredScrollBehavior(),
+          )
+        }
+        return
+      }
       const target =
         (bar.placementId
           ? column.querySelector<HTMLElement>(`[data-placement-id="${CSS.escape(bar.placementId)}"]`)
@@ -1103,17 +1195,54 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     return hit ? hit.topoOrder : null
   }, [branchSwitch, model.forks])
 
-  // Hide rail only when trivially single-item with zero forks, no nested bars
-  if (
-    model.totalBars < 2
-    && model.totalForks === 0
-  ) {
+  // Compute per-segment band mount retention & exiting visual slot counts so N->0 and M->N shrinks
+  // stay mounted and smoothly collapse via rAF before unmounting.
+  const segmentBandMeta = innerSegIndices.map((segIdx) => {
+    const seg = model.segments[segIdx]
+    const liveEntries = wantHideRail ? [] : (seg?.entries ?? [])
+    const animEntry = canAnimateSegment ? segAnimMapRef.current.get(segIdx) : undefined
+    const activeVisualH = animEntry
+      ? animEntry.settled
+        ? (animEntry.expanding ? Math.min(animEntry.fullH, ACCORDION_MAX_ANIM_PX) : 0)
+        : Math.max(0, animEntry.currentH)
+      : 0
+    const keepForAnim =
+      canAnimateSegment
+      && animEntry !== undefined
+      && (
+        (!animEntry.settled && (animEntry.currentH > 0.5 || animEntry.toH > 0.5))
+        || (animEntry.settled && animEntry.expanding && activeVisualH > 0.5)
+      )
+    const shouldRenderBand = liveEntries.length > 0 || keepForAnim
+    const exitingBarCount =
+      shouldRenderBand && canAnimateSegment && activeVisualH > 0.5
+        ? Math.max(0, Math.ceil(activeVisualH / PITCH_PX) - liveEntries.length)
+        : 0
+    const canFadeNewBars =
+      canAnimateSegment
+      && animEntry !== undefined
+      && activeVisualH > 0.5
+      && liveEntries.length > 0
+    return {
+      segIdx,
+      seg,
+      liveEntries,
+      shouldRenderBand,
+      exitingBarCount,
+      canFadeNewBars,
+    }
+  })
+
+  const hasActiveInnerBand = segmentBandMeta.some((m) => m.shouldRenderBand)
+
+  // Hide rail only when trivially single-item with zero forks, after any active collapse settles
+  if (wantHideRail && !hasActiveInnerBand) {
     return null
   }
 
   // Exact width: 28px when no forks (100% native TurnNavigator parity); tight symmetric expansion for forks
   const effectiveWing = Math.min(MAX_WING_STEPS, model.maxForkWing)
-  const railWidthPx = model.totalForks === 0 ? 28 : Math.max(28, (effectiveWing * 2 + 1) * PITCH_PX + 2)
+  const railWidthPx = model.totalForks === 0 && !model.hasDraftFork ? 28 : Math.max(28, (effectiveWing * 2 + 1) * PITCH_PX + 2)
 
   const hover = highlightState.linkedHover
   const selection = highlightState.selection
@@ -1130,8 +1259,9 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
   const renderForkRow = (fork: RailForkAtom): ReactElement => {
     const safeActive = fork.activeIndex >= 0 && fork.activeIndex < fork.items.length ? fork.activeIndex : 0
     const isSwitchTarget = branchSwitch !== null && branchSwitch.forkPlacementId === fork.forkPlacementId
+    const hasDraftBranch = Boolean(fork.hasDraftBranch) && !isSwitchTarget
 
-    let visualActiveIdx = safeActive
+    let visualActiveIdx = hasDraftBranch ? fork.items.length : safeActive
     let dotState: 'normal' | 'extinguished' | 'ignite' = 'normal'
     if (isSwitchTarget && branchSwitch) {
       visualActiveIdx = branchSwitch.toIndex
@@ -1174,14 +1304,21 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
           inViewport ? css.forkRowViewport : '',
           isHovered ? css.forkRowHover : '',
           isSwitchTarget ? css.forkRowSwitching : '',
+          fork.isTruncated ? css.railTruncatePreview : '',
           subtreeClass,
         ].filter(Boolean).join(' ')}
         data-rail-fork={fork.forkPlacementId}
         data-rail-viewport={inViewport ? 'true' : undefined}
         data-rail-linked-hover={isHovered ? 'true' : undefined}
+        data-rail-has-draft-branch={hasDraftBranch ? 'true' : undefined}
+        data-rail-truncate-preview={fork.isTruncated ? 'true' : undefined}
         onPointerEnter={(e) => {
           setHoveredForkId(fork.forkPlacementId)
-          showPreviewForElement(e.currentTarget, fork.forkTitle || '分叉点', `${fork.items.length} 条分支`)
+          showPreviewForElement(
+            e.currentTarget,
+            fork.forkTitle || '分叉点',
+            `${fork.items.length + (hasDraftBranch ? 1 : 0)} 条分支${hasDraftBranch ? '（含草稿）' : ''}`,
+          )
           emitForkHover()
         }}
         onPointerLeave={() => {
@@ -1216,14 +1353,21 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
                 type="button"
                 className={css.dotBtn}
                 disabled={disabled}
-                aria-label={`切换到分支 ${sibLabel}：${sib.title}`}
-                aria-current={isActiveActual ? 'true' : undefined}
+                aria-label={
+                  hasDraftBranch && isActiveActual
+                    ? `返回原分支 ${sibLabel}（放弃草稿）`
+                    : `切换到分支 ${sibLabel}：${sib.title}`
+                }
+                aria-current={!hasDraftBranch && isActiveActual ? 'true' : undefined}
+                data-rail-original-branch-dot={hasDraftBranch && isActiveActual ? 'true' : undefined}
                 onPointerEnter={(e) => {
                   e.stopPropagation()
                   setHoveredForkId(fork.forkPlacementId)
                   showPreviewForElement(
                     e.currentTarget,
-                    `${sibLabel}${isActiveActual ? ' · 当前' : ''}`,
+                    hasDraftBranch && isActiveActual
+                      ? `${sibLabel} · 返回原分支`
+                      : `${sibLabel}${isActiveActual ? ' · 当前' : ''}`,
                     sib.title || fork.forkTitle,
                   )
                   emitForkHover()
@@ -1231,6 +1375,10 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
                 onClick={(e) => {
                   e.stopPropagation()
                   if (disabled) return
+                  if (isActiveActual && hasDraftBranch) {
+                    dismissDraftFork()
+                    return
+                  }
                   if (isActiveActual && !isSwitchTarget) {
                     scrollToFork(fork)
                     return
@@ -1250,12 +1398,110 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
               </button>
             )
           })}
+          {hasDraftBranch && (
+            <button
+              key="__draft_branch__"
+              type="button"
+              className={css.dotBtn}
+              disabled={disabled}
+              aria-label={`草稿分支（未落库）：${fork.draftBranchLabel ?? '草稿分支'}`}
+              aria-current="true"
+              data-draft-branch-dot="true"
+              onPointerEnter={(e) => {
+                e.stopPropagation()
+                setHoveredForkId(fork.forkPlacementId)
+                showPreviewForElement(
+                  e.currentTarget,
+                  fork.draftBranchLabel || '草稿分支',
+                  '未落库草稿分支预览',
+                )
+                emitForkHover()
+              }}
+              onClick={(e) => {
+                e.stopPropagation()
+              }}
+            >
+              <span className={`${css.dotGlyph} ${css.dotGlyphDraft}`} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
     )
   }
 
-  const renderBarRow = (bar: RailBarAtom): ReactElement => {
+  const renderDraftForkRow = (draftFork: RailDraftForkAtom, animateEnter = false): ReactElement => {
+    const isHovered = hoveredForkId === draftFork.forkPlacementId
+      || (hover !== null && hover.source === 'flow' && hover.kind === 'fork' && hover.forkPlacementId === draftFork.forkPlacementId)
+    return (
+      <div
+        key={draftFork.id}
+        ref={(el) => {
+          if (el) innerAtomElRefs.current.set(draftFork.id, el)
+          else innerAtomElRefs.current.delete(draftFork.id)
+        }}
+        className={[
+          css.forkRow,
+          animateEnter ? css.barRowEntering : '',
+          isHovered ? css.forkRowHover : '',
+        ].filter(Boolean).join(' ')}
+        data-rail-fork={draftFork.forkPlacementId}
+        data-rail-draft-fork="true"
+        data-rail-has-draft-branch="true"
+        onPointerEnter={(e) => {
+          setHoveredForkId(draftFork.forkPlacementId)
+          showPreviewForElement(e.currentTarget, draftFork.label, '未落库草稿分支预览')
+        }}
+        onPointerLeave={() => {
+          setHoveredForkId((cur) => (cur === draftFork.forkPlacementId ? null : cur))
+        }}
+      >
+        <div
+          className={css.forkTrack}
+          style={{ '--fork-visual-idx': '1' } as CSSProperties}
+        >
+          <button
+            type="button"
+            className={css.dotBtn}
+            disabled={disabled}
+            aria-label="返回原分支（放弃草稿）"
+            data-rail-original-branch-dot="true"
+            onPointerEnter={(e) => {
+              e.stopPropagation()
+              setHoveredForkId(draftFork.forkPlacementId)
+              showPreviewForElement(e.currentTarget, '原分支', '点击放弃草稿返回原分支')
+            }}
+            onClick={(e) => {
+              e.stopPropagation()
+              if (disabled) return
+              dismissDraftFork()
+            }}
+          >
+            <span className={css.dotGlyph} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={css.dotBtn}
+            disabled={disabled}
+            aria-label={`草稿分支（未落库）：${draftFork.label}`}
+            aria-current="true"
+            data-draft-branch-dot="true"
+            onPointerEnter={(e) => {
+              e.stopPropagation()
+              setHoveredForkId(draftFork.forkPlacementId)
+              showPreviewForElement(e.currentTarget, draftFork.label, '未落库草稿分支预览')
+            }}
+            onClick={(e) => {
+              e.stopPropagation()
+            }}
+          >
+            <span className={`${css.dotGlyph} ${css.dotGlyphDraft}`} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  const renderBarRow = (bar: RailBarAtom, animateEnter = false): ReactElement => {
     const inViewport = isBarInViewport(bar, vp)
     const isAnchor = anchorBarId === bar.id
     const inSelection =
@@ -1296,7 +1542,8 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
 
     // Mutually exclusive tier class (zero :hover specificity inversion)
     let toneClass = ''
-    if (inSelection) toneClass = css.barBtnSelection ?? ''
+    if (bar.isDraft) toneClass = css.barBtnDraft ?? ''
+    else if (inSelection) toneClass = css.barBtnSelection ?? ''
     else if (isHovered) toneClass = css.barBtnHover ?? ''
     else if (isAnchor) toneClass = css.barBtnAnchor ?? ''
     else if (inViewport) toneClass = css.barBtnViewport ?? ''
@@ -1310,8 +1557,15 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
           if (el) innerAtomElRefs.current.set(bar.id, el)
           else innerAtomElRefs.current.delete(bar.id)
         }}
-        className={[css.barRow, subtreeClass].filter(Boolean).join(' ')}
+        className={[
+          css.barRow,
+          animateEnter ? css.barRowEntering : '',
+          bar.isTruncated ? css.railTruncatePreview : '',
+          subtreeClass,
+        ].filter(Boolean).join(' ')}
         data-rail-bar={bar.anchorOccurrenceKey}
+        data-rail-draft-bar={bar.isDraft ? 'true' : undefined}
+        data-rail-truncate-preview={bar.isTruncated ? 'true' : undefined}
         data-rail-viewport={inViewport ? 'true' : undefined}
         data-rail-anchor={isAnchor ? 'true' : undefined}
         data-rail-linked-hover={isHovered ? 'true' : undefined}
@@ -1319,18 +1573,20 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         <button
           type="button"
           className={btnClasses.join(' ')}
-          aria-label={`跳转到 ${bar.label}（双击选中整段）`}
+          aria-label={bar.isDraft ? `跳转到草稿 ${bar.label}` : `跳转到 ${bar.label}（双击选中整段）`}
           aria-current={isAnchor ? 'true' : undefined}
           onPointerEnter={(e) => {
             setHoveredBarId(bar.id)
             showPreviewForElement(e.currentTarget, bar.previewPrompt, bar.previewResponse)
-            setLinkedHover({
-              source: 'rail',
-              kind: 'range',
-              occurrenceKeys: new Set(bar.span.occurrenceKeys),
-              placementIds: new Set(bar.span.placementIds),
-              forkPlacementIds: new Set(bar.span.forkPlacementIds),
-            })
+            if (!bar.isDraft) {
+              setLinkedHover({
+                source: 'rail',
+                kind: 'range',
+                occurrenceKeys: new Set(bar.span.occurrenceKeys),
+                placementIds: new Set(bar.span.placementIds),
+                forkPlacementIds: new Set(bar.span.forkPlacementIds),
+              })
+            }
           }}
           onPointerLeave={() => {
             setHoveredBarId((cur) => (cur === bar.id ? null : cur))
@@ -1341,6 +1597,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
           onBlur={() => setPreview(null)}
           onClick={() => scrollToBar(bar)}
           onDoubleClick={(e) => {
+            if (bar.isDraft) return
             e.preventDefault()
             e.stopPropagation()
             selectFlowRange({
@@ -1398,7 +1655,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
             )}
 
             {/* Inner expanded/animating zone: smooth rAF accordion segments + unmasked sticky-snapped inner dots */}
-            {innerItems.length > 0 && (
+            {(innerItems.length > 0 || hasActiveInnerBand) && (
               <div
                 ref={innerViewportRef}
                 className={css.innerViewport}
@@ -1415,21 +1672,35 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
                   onScroll={syncInnerOverlay}
                 >
                   <div className={css.innerContent}>
-                    {innerSegIndices.map((segIdx, idx) => {
-                      const seg = model.segments[segIdx]
-                      const forkAfter = idx < innerSegIndices.length - 1 ? model.forks[segIdx] : undefined
+                    {segmentBandMeta.map(({ segIdx, seg, liveEntries, shouldRenderBand, exitingBarCount, canFadeNewBars }, idx) => {
+                      const forkAfter = idx < segmentBandMeta.length - 1 ? model.forks[segIdx] : undefined
                       return (
                         <div key={`inner-group:${segIdx}`}>
-                          {seg && seg.bars.length > 0 && (
+                          {shouldRenderBand && (
                             <div
                               ref={(el) => {
                                 if (el) segmentBandRefs.current.set(segIdx, el)
                                 else segmentBandRefs.current.delete(segIdx)
                               }}
                               className={css.segmentBand}
-                              data-rail-segment={seg.id}
+                              data-rail-segment={seg?.id ?? `seg:${segIdx}`}
+                              data-rail-exiting={liveEntries.length === 0 ? 'true' : undefined}
                             >
-                              {seg.bars.map((bar) => renderBarRow(bar))}
+                              {liveEntries.map((entry) =>
+                                entry.kind === 'draft-fork'
+                                  ? renderDraftForkRow(entry, canFadeNewBars && !seenBarIdsRef.current.has(entry.id))
+                                  : renderBarRow(entry, canFadeNewBars && !seenBarIdsRef.current.has(entry.id)),
+                              )}
+                              {exitingBarCount > 0 && Array.from({ length: exitingBarCount }, (_, exitIdx) => (
+                                <div
+                                  key={`exit:${segIdx}:${exitIdx}`}
+                                  className={`${css.barRow} ${css.barRowExiting}`}
+                                  data-rail-exiting-bar="true"
+                                  aria-hidden="true"
+                                >
+                                  <span className={css.barGhost} />
+                                </div>
+                              ))}
                             </div>
                           )}
                           {forkAfter && (

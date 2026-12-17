@@ -17,6 +17,8 @@ import {
   type BranchSwitchState,
   type ContextHighlightController,
   type ContextHighlightState,
+  type DraftGuard,
+  type DraftOverlayState,
   type FlowRangeSelectTarget,
   type HighlightSource,
   type LinkedHoverTarget,
@@ -110,6 +112,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
 
   const flipRegistryRef = useRef(createForkFlipRegistry())
   const selectFlowRangeHandlerRef = useRef<((target: FlowRangeSelectTarget) => void) | null>(null)
+  const draftGuardRef = useRef<DraftGuard | null>(null)
   const hostListRefObjRef = useRef<RefObject<HTMLDivElement | null> | null>(null)
   const hostColumnRefObjRef = useRef<RefObject<HTMLDivElement | null> | null>(null)
   const [reading] = useState(createReadingMemory)
@@ -266,6 +269,21 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       return { ...prev, visibleUsers: next }
     })
   }, [])
+  const setDraftOverlay = useCallback((next: DraftOverlayState) => {
+    setHighlightState((prev) => (prev.draftOverlay === next ? prev : { ...prev, draftOverlay: next }))
+  }, [])
+  const registerDraftGuard = useCallback((guard: DraftGuard | null) => {
+    draftGuardRef.current = guard
+  }, [])
+  const dismissDraftFork = useCallback(() => {
+    const guard = draftGuardRef.current
+    if (!guard?.hasDraft()) return
+    if (guard.isDirty()) {
+      const confirmed = window.confirm('当前有未保存的草稿，返回原分支将放弃这些更改。确定放弃并回到原分支吗？')
+      if (!confirmed) return
+    }
+    guard.clearAllDrafts()
+  }, [])
 
   const state = contextState.state?.sessionId === input.sessionId ? contextState.state : null
   const stateRef = useRef<WorkspaceViewState | null>(state)
@@ -280,6 +298,15 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     const currentState = stateRef.current
     if (!currentState || input.running) return
     if (req.fromIndex === req.toIndex) return
+
+    const guard = draftGuardRef.current
+    if (guard?.hasDraft()) {
+      if (guard.isDirty()) {
+        const confirmed = window.confirm('当前有未保存的草稿，切换分支将放弃这些更改。确定放弃并切换分支吗？')
+        if (!confirmed) return
+      }
+      guard.clearAllDrafts()
+    }
 
     clearSwitchTimers()
     clearColumnFlip()
@@ -572,6 +599,9 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     state: highlightState,
     branchSwitch,
     requestBranchSwitch,
+    dismissDraftFork,
+    registerDraftGuard,
+    setDraftOverlay,
     selectFlowRange,
     registerSelectFlowRange,
     setLinkedHover,
@@ -585,6 +615,9 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     highlightState,
     branchSwitch,
     requestBranchSwitch,
+    dismissDraftFork,
+    registerDraftGuard,
+    setDraftOverlay,
     selectFlowRange,
     registerSelectFlowRange,
     setLinkedHover,

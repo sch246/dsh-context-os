@@ -4,7 +4,9 @@ import {
   applyPayloadToChainNodeView,
   buildInitialFieldsFromChain,
   buildPayloadFromFields,
+  type NodeFieldsValue,
 } from './BlockEditor.tsx'
+import { isNewDraftFieldsUnmodified, nodeFieldsEqual } from './draft-compare.ts'
 import type { ChainNodeView } from './types.ts'
 
 export function childKey(parent: string, node: ChainNodeView, index: number): string {
@@ -39,7 +41,26 @@ interface Savepoint {
 export interface EditEntry {
   readonly target: EditingTarget
   readonly fields: Fields
+  readonly initialFields: NodeFieldsValue
   readonly before?: Savepoint | undefined
+}
+
+/** Compare an EditEntry's live field values against its opening baseline snapshot (no mutable dirty flag). */
+export function hasEditEntryChanges(entry: EditEntry): boolean {
+  // A staged insertion (user clicked Done inside an enclosing group) already mutated the draft group structure.
+  if (entry.target.insertion && !entry.before) return true
+  const current = entry.fields.read()
+  if (entry.target.insertion) {
+    return !isNewDraftFieldsUnmodified(current, entry.initialFields)
+  }
+  return !nodeFieldsEqual(current, entry.initialFields)
+}
+
+export function hasEditSessionChanges(session: EditSession): boolean {
+  for (const entry of session.values()) {
+    if (hasEditEntryChanges(entry)) return true
+  }
+  return false
 }
 
 // A frame with a savepoint is open. A completed child stays in the same map
@@ -55,8 +76,10 @@ export function openEdit(session: EditSession, key: string, node: ChainNodeView,
     entries.set(id, { ...entry, fields: createFields(entry.fields.read()) })
   }
   const before = { entries, focus: focus && contains(key, focus.key) ? focus : undefined }
-  const fields = session.get(key)?.fields ?? createFields(buildInitialFieldsFromChain(node))
-  const next = new Map(session).set(key, { target, fields, before })
+  const existing = session.get(key)
+  const initialFields = existing?.initialFields ?? buildInitialFieldsFromChain(node)
+  const fields = existing?.fields ?? createFields(initialFields)
+  const next = new Map(session).set(key, { target, fields, initialFields, before })
   // Open the summary inside the group's savepoint. Preserve any independent editor
   // already open on this occurrence, including its own cancel history.
   if (!target.isGroup || !node.compression) return next
@@ -85,7 +108,7 @@ export function closeEdit(session: EditSession, key: string, action: 'cancel' | 
   const next = new Map(session)
   for (const [id, entry] of session) {
     if (!contains(key, id)) continue
-    if (action === 'stage') next.set(id, { target: entry.target, fields: entry.fields })
+    if (action === 'stage') next.set(id, { target: entry.target, fields: entry.fields, initialFields: entry.initialFields })
     else next.delete(id)
   }
   if (action === 'cancel') {
@@ -120,6 +143,19 @@ export function projectDraft(session: EditSession, key: string, node: ChainNodeV
     }
   }
   if (!fields && !updated) return node
+  if (fields && node.compression) {
+    const summaryIndex = children.findIndex(child => child.slotId === node.compression!.summarySlotId)
+    if (summaryIndex >= 0) {
+      const originalSummary = children[summaryIndex]!
+      const currentSummary = (updated ?? children)[summaryIndex]!
+      const summaryEntry = session.get(childKey(key, originalSummary, summaryIndex))
+      const summaryTitleUnchanged = !summaryEntry || summaryEntry.fields.read().title === originalSummary.title
+      if (summaryTitleUnchanged && currentSummary.title !== fields.title) {
+        updated ??= [...children]
+        updated[summaryIndex] = { ...currentSummary, title: fields.title }
+      }
+    }
+  }
   return {
     ...node,
     title: fields?.title ?? node.title,

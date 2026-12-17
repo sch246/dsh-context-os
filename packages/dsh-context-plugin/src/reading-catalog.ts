@@ -1,5 +1,5 @@
 import { createReadStream, existsSync, readdirSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createZstdDecompress } from 'node:zlib'
 import { SqliteContextBackend, SQLITE_DB_FILENAME } from '@dsh-context-os/context-store'
@@ -12,6 +12,7 @@ export interface ReadingSource {
 }
 
 export interface SessionEntry {
+  cwd: string
   id: string
   title: string
   updatedAt: number
@@ -49,15 +50,21 @@ export async function* events(path: string) {
   }
 }
 
-async function preview(log: string, source: ReadingSource): Promise<SessionEntry | undefined> {
+function sessionLog(dir: string) {
+  return ['session.v4.jsonl.zstd', 'session.v4.jsonl'].map(name => join(dir, name)).find(path => existsSync(path))
+}
+
+async function preview(log: string, source: ReadingSource, exactId?: string): Promise<SessionEntry | undefined> {
   let info: SessionEntry | undefined
   let count = 0
   for await (const event of events(log)) {
     if (!info) {
-      if (event.type !== 'session' || !event.cwd || resolve(event.cwd) !== source.cwd) return
+      if (event.type !== 'session' || !event.cwd) return
+      const cwd = resolve(event.cwd)
+      if (exactId === undefined ? cwd !== source.cwd : event.id !== exactId) return
       const dir = source.workspaceDir(event.id)
       info = {
-        id: event.id, title: '', log, updatedAt: statSync(log).mtimeMs,
+        cwd, id: event.id, title: '', log, updatedAt: statSync(log).mtimeMs,
         subagent: event.origin === 'subagent' || event.delegationDepth > 0,
         ...(event.parentSession ? { parent: event.parentSession } : {}),
         ...(existsSync(join(dir, SQLITE_DB_FILENAME)) ? { dir } : {}),
@@ -95,12 +102,21 @@ export async function describeUsers(session: SessionEntry) {
   return { userCount, lastUser }
 }
 
-export async function catalog(source: ReadingSource) {
+export async function catalog(source: ReadingSource, fallbackIds = new Set<string>()) {
   const entries = new Map<string, SessionEntry>()
+  const external = new Map<string, Map<string, SessionEntry>>()
+  function remember(entry: SessionEntry) {
+    if (entry.cwd === source.cwd) entries.set(entry.id, entry)
+    else if (fallbackIds.has(entry.id)) {
+      const candidates = external.get(entry.id) ?? new Map<string, SessionEntry>()
+      candidates.set(entry.cwd, entry)
+      external.set(entry.id, candidates)
+    }
+  }
   const warnings: string[] = []
   const known = new Set<string>()
   for (const dir of directories(join(source.sessionsRoot, projectKey(source.cwd)))) {
-    const log = ['session.v4.jsonl.zstd', 'session.v4.jsonl'].map(name => join(dir, name)).find(path => existsSync(path))
+    const log = sessionLog(dir)
     if (!log) continue
     try {
       const entry = await preview(log, source)
@@ -114,12 +130,32 @@ export async function catalog(source: ReadingSource) {
     if (known.has(dir) || !existsSync(join(dir, SQLITE_DB_FILENAME))) continue
     try {
       const meta = SqliteContextBackend.describeWorkspace(dir)
-      if (!meta.projectRoot || resolve(meta.projectRoot) !== source.cwd) continue
-      entries.set(meta.id, {
-        id: meta.id, title: meta.title.slice(0, 96), dir, updatedAt: meta.updatedAt,
+      if (!meta.projectRoot) continue
+      remember({
+        cwd: resolve(meta.projectRoot), id: meta.id, title: meta.title.slice(0, 96), dir, updatedAt: meta.updatedAt,
         subagent: !!meta.parent, ...(meta.parent ? { parent: meta.parent } : {}),
       })
     } catch { warnings.push(`Cannot read workspace metadata: ${dir.split(/[/\\]/).at(-1)}`) }
+  }
+  // Compare recorded directory names, never resolve user input as a storage path.
+  async function findExternal(labels: Map<string, string>) {
+    const missing = new Set([...fallbackIds].filter(id => !entries.has(id) && !labels.has(id)))
+    if (!missing.size) return external
+    for (const project of directories(source.sessionsRoot)) {
+      let dirs: string[]
+      try { dirs = directories(project) } catch { warnings.push(`Cannot read session directory: ${basename(project)}`); continue }
+      for (const dir of dirs) {
+        const id = basename(dir)
+        if (!missing.has(id)) continue
+        const log = sessionLog(dir)
+        if (!log) continue
+        try {
+          const entry = await preview(log, source, id)
+          if (entry && entry.cwd !== source.cwd) remember(entry)
+        } catch { warnings.push(`Cannot read session header: ${id}`) }
+      }
+    }
+    return external
   }
   for (const entry of entries.values()) {
     if (!entry.dir) continue
@@ -129,5 +165,5 @@ export async function catalog(source: ReadingSource) {
     }
   }
   const sessions = [...entries.values()].sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
-  return { sessions, warnings }
+  return { sessions, warnings, findExternal }
 }

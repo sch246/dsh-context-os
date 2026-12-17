@@ -86,6 +86,7 @@ export interface SummarizeDiagnostics {
 
 export interface CollectedLlmStream {
   text: string
+  reasoning: string
   textDeltaChunks: number
   reasoningChunks: number
   blockEndTextCount: number
@@ -110,7 +111,6 @@ const VALID_CONTEXT_NODE_KINDS = new Set<string>([
 
 const MAX_SEARCH_LIMIT = 200
 
-const SUMMARIZE_MAX_TOKENS = 4096
 const SUCCESS_FINISH_KINDS = new Set(['stop', 'end_turn', 'end-turn', 'completed'])
 const ALLOWED_USAGE_KEYS = [
   'inputTokens',
@@ -146,6 +146,7 @@ export async function collectLlmTextStream(
   stream: AsyncIterable<LlmStreamChunk>,
   partialOut?: { current?: CollectedLlmStream },
   onText?: (text: string) => void,
+  onReasoning?: (reasoning: string) => void,
 ): Promise<CollectedLlmStream> {
   interface PartialTextBlock {
     blockType?: string
@@ -180,11 +181,11 @@ export async function collectLlmTextStream(
     return entry
   }
 
-  const buildSnapshot = (): CollectedLlmStream => {
+  const joinBlocks = (targetType: 'text' | 'reasoning'): string => {
     const pieces: string[] = []
     for (const idx of order) {
       const entry = blocks.get(idx)
-      if (!entry || entry.blockType !== 'text') continue
+      if (!entry || entry.blockType !== targetType) continue
       if (entry.hasTextDelta && entry.deltas.length > 0) {
         pieces.push(entry.deltas)
       } else if (entry.finalText !== undefined) {
@@ -193,17 +194,21 @@ export async function collectLlmTextStream(
         pieces.push(entry.deltas)
       }
     }
-    return {
-      text: pieces.join(''),
-      textDeltaChunks,
-      reasoningChunks,
-      blockEndTextCount,
-      ...(finishReason !== undefined ? { finishReason } : {}),
-      ...(usage !== undefined ? { usage } : {}),
-    }
+    return pieces.join('')
   }
 
+  const buildSnapshot = (): CollectedLlmStream => ({
+    text: joinBlocks('text'),
+    reasoning: joinBlocks('reasoning'),
+    textDeltaChunks,
+    reasoningChunks,
+    blockEndTextCount,
+    ...(finishReason !== undefined ? { finishReason } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+  })
+
   let lastText = ''
+  let lastReasoning = ''
   try {
     for await (const chunk of stream) {
       if (!chunk || typeof chunk !== 'object') continue
@@ -224,7 +229,11 @@ export async function collectLlmTextStream(
         }
         case 'reasoning-delta': {
           reasoningChunks += 1
-          ensureBlock(idx, 'reasoning')
+          const entry = ensureBlock(idx, 'reasoning')
+          if (!entry.closed && typeof chunk.text === 'string') {
+            entry.deltas += chunk.text
+            entry.hasTextDelta = true
+          }
           break
         }
         case 'block-end': {
@@ -237,6 +246,11 @@ export async function collectLlmTextStream(
               if (typeof chunk.block?.text === 'string') {
                 entry.finalText = chunk.block.text
                 blockEndTextCount += 1
+              }
+            } else if (blockType === 'reasoning') {
+              entry.blockType = 'reasoning'
+              if (typeof chunk.block?.text === 'string') {
+                entry.finalText = chunk.block.text
               }
             }
           }
@@ -265,8 +279,12 @@ export async function collectLlmTextStream(
         default:
           break
       }
+      if (onReasoning) {
+        const reasoning = joinBlocks('reasoning')
+        if (reasoning !== lastReasoning) { lastReasoning = reasoning; onReasoning(reasoning) }
+      }
       if (onText) {
-        const text = buildSnapshot().text
+        const text = joinBlocks('text')
         if (text !== lastText) { lastText = text; onText(text) }
       }
     }
@@ -1239,12 +1257,60 @@ export function registerContextHttpRoutes(
         `编辑框结构和当前草稿（fields 可填写，其余为只读信息）\n${JSON.stringify(editor)}`,
       ].join('\n')
     }
-    const { text, finishReason } = await manager.ask({ sessionId, signal: req.signal, prompt })
-    if (!finishReason || !SUCCESS_FINISH_KINDS.has(finishReason.kind)) {
-      return jsonResponse({ ok: false, error: finishReason?.failure?.message || finishReason?.message
-        || finishReason?.error || `生成未完成（${finishReason?.kind ?? '缺少结束标记'}）` }, 502)
+    const runDraft = async (signal: AbortSignal, onReasoning?: (reasoning: string) => void): Promise<Response> => {
+      const { text, finishReason } = await manager.ask({
+        sessionId,
+        signal,
+        prompt,
+        ...(onReasoning ? { onReasoning } : {}),
+      })
+      if (!finishReason || !SUCCESS_FINISH_KINDS.has(finishReason.kind)) {
+        return jsonResponse({ ok: false, error: finishReason?.failure?.message || finishReason?.message
+          || finishReason?.error || `生成未完成（${finishReason?.kind ?? '缺少结束标记'}）` }, 502)
+      }
+      return jsonResponse({ text })
     }
-    return jsonResponse({ text })
+    if (!req.headers.get('accept')?.includes('text/event-stream')) {
+      return await runDraft(req.signal)
+    }
+    const abort = new AbortController()
+    const onAbort = () => abort.abort(req.signal.reason)
+    req.signal.addEventListener('abort', onAbort, { once: true })
+    if (req.signal.aborted) onAbort()
+    const cleanup = () => req.signal.removeEventListener('abort', onAbort)
+    const encoder = new TextEncoder()
+    let closed = false
+    let emittedReasoning = ''
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const emitDraft = (event: string, data: unknown) => {
+          if (!closed && !abort.signal.aborted) {
+            controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+          }
+        }
+        void (async () => {
+          try {
+            const response = await runDraft(abort.signal, (reasoning) => {
+              const delta = reasoning.startsWith(emittedReasoning)
+                ? reasoning.slice(emittedReasoning.length)
+                : reasoning
+              emittedReasoning = reasoning
+              if (delta) emitDraft('reasoning', { delta })
+            })
+            const data = await response.json() as Record<string, unknown>
+            emitDraft(response.ok ? 'done' : 'error', { ...data, status: response.status })
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            emitDraft('error', { ok: false, error: detail || '生成失败', status: 502 })
+          } finally {
+            cleanup()
+            if (!closed) { closed = true; controller.close() }
+          }
+        })()
+      },
+      cancel() { closed = true; abort.abort(); cleanup() },
+    })
+    return new Response(stream, { headers: { ...NO_STORE_HEADERS, 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' } })
   })
 
   // One source of truth for both preview and execution; preview never resumes an agent.
@@ -1388,24 +1454,35 @@ export function registerContextHttpRoutes(
 
       let collected: CollectedLlmStream
       const partialOut: { current?: CollectedLlmStream } = {}
+      let emittedReasoning = ''
       try {
         const stream = streamLlm({
           provider: selection.provider,
           model: selection.model,
           ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
           messages: built.messages,
-          maxTokens: SUMMARIZE_MAX_TOKENS,
           ...isolatedTurn(sessionId),
           signal: abort.signal,
         })
-        collected = await collectLlmTextStream(stream, partialOut, emit ? (text) => {
-          // Hold incomplete protocol prefixes so TITLE/SEGMENT syntax never flashes in the body.
-          let preview = text.trimStart()
-          if (/^(?:T|TI|TIT|TITL|TITLE|TITLE:)$/i.test(preview)) return
-          preview = preview.replace(/(?:^|\n)={1,3}[^\n]*$/i, '')
-          const parsed = parseSummarizeProtocolOutput(preview, built.defaultTitle, built.segmentCount, true)
-          if (parsed) emit?.('update', parsed)
-        } : undefined)
+        collected = await collectLlmTextStream(
+          stream,
+          partialOut,
+          emit ? (text) => {
+            // Hold incomplete protocol prefixes so TITLE/SEGMENT syntax never flashes in the body.
+            let preview = text.trimStart()
+            if (/^(?:T|TI|TIT|TITL|TITLE|TITLE:)$/i.test(preview)) return
+            preview = preview.replace(/(?:^|\n)={1,3}[^\n]*$/i, '')
+            const parsed = parseSummarizeProtocolOutput(preview, built.defaultTitle, built.segmentCount, true)
+            if (parsed) emit?.('update', parsed)
+          } : undefined,
+          emit ? (reasoning) => {
+            const delta = reasoning.startsWith(emittedReasoning)
+              ? reasoning.slice(emittedReasoning.length)
+              : reasoning
+            emittedReasoning = reasoning
+            if (delta) emit?.('reasoning', { delta })
+          } : undefined,
+        )
       } catch (error) {
         const aborted = abort.signal.aborted || (error instanceof Error && error.name === 'AbortError')
         const detail = error instanceof Error ? error.message : String(error)
@@ -1506,7 +1583,7 @@ export function registerContextHttpRoutes(
           return failSummarize(
             422,
             'LLM_TRUNCATED',
-            `模型在思考阶段已耗尽输出长度预算（maxTokens=${SUMMARIZE_MAX_TOKENS}），未输出摘要正文。建议降低推理强度、切换非思考模型或缩小待总结范围后重试。`,
+            '模型在思考阶段已达到输出长度上限，未输出摘要正文。建议降低推理强度、切换非思考模型或缩小待总结范围后重试。',
             diagnostics,
             collected.textDeltaChunks,
             collected.blockEndTextCount,
@@ -1516,7 +1593,7 @@ export function registerContextHttpRoutes(
           return failSummarize(
             422,
             'LLM_TRUNCATED',
-            `模型达到输出长度上限（maxTokens=${SUMMARIZE_MAX_TOKENS}）且未输出可用正文，请缩小待总结范围后重试。`,
+            '模型达到输出长度上限且未输出可用正文，请缩小待总结范围后重试。',
             diagnostics,
             collected.textDeltaChunks,
             collected.blockEndTextCount,
@@ -1525,7 +1602,7 @@ export function registerContextHttpRoutes(
         return failSummarize(
           422,
           'LLM_TRUNCATED',
-          `模型输出达到长度上限（maxTokens=${SUMMARIZE_MAX_TOKENS}）被截断，摘要不完整。请缩小待总结范围或分段总结后重试。`,
+          '模型输出达到长度上限被截断，摘要不完整。请缩小待总结范围或分段总结后重试。',
           diagnostics,
           collected.textDeltaChunks,
           collected.blockEndTextCount,

@@ -177,6 +177,34 @@
   flex: none;
 }
 
+.barRowEntering {
+  animation: rail-bar-enter 160ms ease-out both;
+}
+
+.barRowExiting {
+  pointer-events: none;
+}
+
+.barGhost {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 10px;
+}
+
+.barGhost::before {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 20px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--dsw-alias-border-l4);
+  content: '';
+  transform: translate(-50%, -50%) scaleX(0.6);
+  transform-origin: center center;
+}
+
 .barBtn {
   position: relative;
   display: block;
@@ -232,6 +260,24 @@
 .barBtnGold::before {
   transform: translate(-50%, -50%) scaleX(1);
   background: var(--dsw-alias-label-primary);
+}
+
+/* Unpersisted draft user bar (seam insertion preview) */
+.barBtnDraft::before {
+  transform: translate(-50%, -50%) scaleX(0.92);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 84%, transparent);
+}
+
+.barBtnDraft:hover::before {
+  transform: translate(-50%, -50%) scaleX(1);
+  background: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+
+/* Ephemeral downstream truncation preview */
+.railTruncatePreview {
+  opacity: 0.28;
+  filter: saturate(0.2);
+  transition: opacity 140ms ease, filter 140ms ease;
 }
 
 .barBtnBusy::before {
@@ -387,6 +433,15 @@
   animation: rail-dot-ignite 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* Unpersisted draft branch dot (ephemeral/mandatory branch preview) */
+.dotGlyphDraft {
+  width: 7px;
+  height: 7px;
+  border: 1.3px dashed #0ea5e9;
+  background: color-mix(in srgb, #0ea5e9 32%, transparent);
+  animation: rail-dot-draft-pulse 1.5s ease-in-out infinite;
+}
+
 /* Fold-hover or inline-draft coverage: plain hover tone (gold only on the seam) */
 .forkRowGold .dotGlyph {
   border-color: var(--dsw-alias-label-primary);
@@ -495,6 +550,15 @@
   -webkit-line-clamp: 3;
 }
 
+@keyframes rail-bar-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @keyframes rail-preview-enter {
   from {
     opacity: 0;
@@ -531,6 +595,18 @@
   }
 }
 
+@keyframes rail-dot-draft-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.62;
+    transform: scale(0.92);
+  }
+}
+
 @keyframes rail-gold-seam-in {
   from {
     opacity: 0;
@@ -563,11 +639,13 @@
   .frame,
   .outerScroller,
   .innerScroller,
+  .barRowEntering,
   .barBtn::before,
   .barBtnBusy::before,
   .forkTrack,
   .dotGlyph,
   .dotGlyphIgnite,
+  .dotGlyphDraft,
   .goldSeamSolid,
   .subtreeCollapsing,
   .subtreeExpanding,

@@ -789,10 +789,11 @@ export function createContextTools(manager: DshContextManager) {
     },
     {
       name: 'context_sessions',
-      description: 'Browse recent sessions in this working directory, including native history. Use session ids with context_read. Parent and children link related sessions.',
+      description: 'Browse recent sessions including native history. Use short labels with context_read in the same workspace.',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
+          workspace: { type: 'string', description: 'Workspace path, relative to the session cwd or absolute. Defaults to the current workspace.' },
           main: { type: 'boolean', description: 'Only show main sessions.' },
           limit: { type: 'integer', minimum: 1, maximum: 100 },
           offset: { type: 'integer', minimum: 0 },
@@ -810,6 +811,7 @@ export function createContextTools(manager: DshContextManager) {
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
+          workspace: { type: 'string', description: 'Limit to this workspace path (absolute or relative to session cwd). Omit for current workspace or a unique full session ID across workspaces.' },
           main: { type: 'boolean', description: 'Only main sessions. Use with kinds=["user"] to avoid subagent task prompts.' },
           from: { type: 'array', items: { type: 'string' }, description: 'Session ids, unique short labels or refs. Omit to search the workspace.' },
           query: { type: 'string', description: 'Case-insensitive substring. Search and surrounding rows show previews. Reopen any ref without query to read its full body.' },
@@ -818,7 +820,7 @@ export function createContextTools(manager: DshContextManager) {
           around: { type: 'integer', minimum: 0, maximum: 50, description: 'Also show this many neighbouring rows before and after each match.' },
           limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Rows per page (default 16).' },
           budget: { type: 'integer', minimum: 2, maximum: 100000, description: 'Body characters per page (default 6000).' },
-          cursor: { type: 'string', description: 'Continue nextCursor with the same main, from, query, kinds, allBranches and around.' },
+          cursor: { type: 'string', description: 'Continue nextCursor with the same workspace, main, from, query, kinds, allBranches and around.' },
         },
       },
       output: textOutput,

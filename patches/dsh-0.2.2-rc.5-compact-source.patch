@@ -1,0 +1,13 @@
+--- a/packages/compaction/command-compact/src/index.ts
++++ b/packages/compaction/command-compact/src/index.ts
+@@ -76,7 +76,9 @@
+     return {
+       kind: 'success',
+       text: `Compacted ${result.shadowedSeqs.length} history items (~${result.shadowedTokenCount} tokens).`,
+-      sourceEventSeq: result.summarySeq,
++      // External folds have no native compaction/summary event. Their display
++      // anchor can be command/run, which cannot be a command result source.
++      ...result.compactionId.startsWith('external:') ? {} : { sourceEventSeq: result.summarySeq },
+     }
+   } catch (error: unknown) {
+     if (invocation.signal.aborted) return { kind: 'error', text: 'Compaction cancelled.' }

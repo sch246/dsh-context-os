@@ -20,16 +20,19 @@ it('summary SSE previews the selected route, streams parsed drafts, diagnoses fa
     getAgent: () => ({ id: 's', status: 'idle', model: { current: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }) } }),
     async *streamLlm(options) {
       signal = options.signal
-      yield { type: 'text-delta', text: 'T' }
-      yield { type: 'text-delta', text: 'ITLE: 标' }
-      yield { type: 'text-delta', text: '题\n\n正' }
+      assert.equal(options.maxTokens, undefined)
+      yield { type: 'reasoning-delta', index: 0, text: '先核对选区范围\n' }
+      yield { type: 'reasoning-delta', index: 0, text: '再整理核心结论' }
+      yield { type: 'text-delta', index: 1, text: 'T' }
+      yield { type: 'text-delta', index: 1, text: 'ITLE: 标' }
+      yield { type: 'text-delta', index: 1, text: '题\n\n正' }
       if (hold) await new Promise<void>((resolve) => {
         release = resolve
         if (signal?.aborted) resolve()
         else signal?.addEventListener('abort', () => resolve(), { once: true })
       })
       if (signal?.aborted) return
-      yield { type: 'text-delta', text: '文' }
+      yield { type: 'text-delta', index: 1, text: '文' }
       yield { type: 'finish', reason: { kind: failing ? 'error' : 'stop' } }
     },
   })
@@ -49,6 +52,8 @@ it('summary SSE previews the selected route, streams parsed drafts, diagnoses fa
       return { event: event!.slice(7), data: JSON.parse(data!.slice(6)) }
     })
     assert.deepEqual(frames[0], { event: 'model', data: { provider: 'p', model: 'm', reasoningEffort: 'high' } })
+    const reasoningDeltas = frames.filter((frame) => frame.event === 'reasoning').map((frame) => frame.data.delta)
+    assert.deepEqual(reasoningDeltas, ['先核对选区范围\n', '再整理核心结论'])
     assert.ok(frames.some((frame) => frame.event === 'update' && frame.data.suggestedTitle === '标' && frame.data.summaryText === ''))
     assert.ok(frames.some((frame) => frame.event === 'update' && frame.data.summaryText === '正'))
     assert.equal(frames.at(-1)!.event, 'done')

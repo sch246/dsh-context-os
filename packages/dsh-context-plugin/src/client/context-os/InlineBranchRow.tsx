@@ -26,6 +26,16 @@ import { resolveForkHighlight, useContextHighlight } from './highlight.ts'
 import type { SiblingOption } from './types.ts'
 import css from './ContextOS.module.css'
 
+export interface InlineDraftBranchOverlay {
+  readonly label: string
+  readonly onDismissDraft: () => void
+  /**
+   * When true (hover-triggered on a block that had no existing fork row),
+   * renders inside a zero-height overlay anchor so the editor buttons below never shift vertically.
+   */
+  readonly ephemeralOverlay?: boolean
+}
+
 export interface InlineBranchRowProps {
   /** Unique topological fork identifier (`parentId ?? '__root__'`). */
   readonly forkPlacementId: string
@@ -37,6 +47,9 @@ export interface InlineBranchRowProps {
   readonly forkTitle?: string
   /** Visual density: compact when stacked under a collapsed fold header rule or inside fold slots. */
   readonly compact?: boolean
+  readonly draftBranch?: InlineDraftBranchOverlay | null
+  /** Dimmed when downstream of an active truncation preview. */
+  readonly truncatedPreview?: boolean
   readonly onSelectTip?: (tipPlacementId: string) => void
 }
 
@@ -66,8 +79,10 @@ export function InlineBranchRow({
   disabled = false,
   forkTitle,
   compact = false,
+  draftBranch = null,
+  truncatedPreview = false,
 }: InlineBranchRowProps): ReactElement | null {
-  const count = items.length
+  const realCount = items.length
   const highlight = useContextHighlight()
   const {
     state: highlightState,
@@ -80,8 +95,10 @@ export function InlineBranchRow({
   const rowRef = useRef<HTMLDivElement | null>(null)
 
   const atFork = activeIndex === -1
-  const safeActiveIndex = atFork ? -1 : activeIndex >= 0 && activeIndex < count ? activeIndex : 0
+  const safeActiveIndex = atFork ? -1 : activeIndex >= 0 && activeIndex < realCount ? activeIndex : 0
   const isMySwitch = branchSwitch !== null && branchSwitch.forkPlacementId === forkPlacementId
+  const hasDraft = Boolean(draftBranch) && !isMySwitch
+  const count = realCount + (hasDraft ? 1 : 0)
   const switchPhase = isMySwitch ? branchSwitch.phase : null
   const isClosing = switchPhase === 'closing'
   const isEntering = switchPhase === 'entering'
@@ -113,22 +130,33 @@ export function InlineBranchRow({
     }
   }, [forkPlacementId, compact, flipRegistry, branchSwitch])
 
-  if (count === 0 || (count === 1 && !atFork)) return null
+  if (count === 0 || (count === 1 && !atFork && !hasDraft)) return null
 
   const forkResolution = resolveForkHighlight(highlightState, forkPlacementId)
 
   // Monotonic single-axis track coordinate:
+  // - draft:    centered on trailing draft dot (`realCount`), original branch dot slides left
   // - idle:     centered on `safeActiveIndex`, dot `safeActiveIndex` lit
   // - closing:  glides toward `branchSwitch.toIndex`, old active dot extinguished
   // - entering: already at `branchSwitch.toIndex` (matching committed `safeActiveIndex`), target dot ignites
-  const visualIdx = isMySwitch ? clampIndex(branchSwitch.toIndex, count) : Math.max(0, safeActiveIndex)
-  const activeDotIdx = isClosing ? -1 : safeActiveIndex
+  const visualIdx = isMySwitch
+    ? clampIndex(branchSwitch.toIndex, count)
+    : hasDraft
+      ? realCount
+      : Math.max(0, safeActiveIndex)
+  const activeDotIdx = isClosing ? -1 : hasDraft ? realCount : safeActiveIndex
   const ignitingIdx = isEntering ? safeActiveIndex : -1
 
   const selectIndex = (targetIndex: number): void => {
-    if (disabled || targetIndex === safeActiveIndex) return
+    if (disabled) return
+    if (hasDraft && targetIndex === realCount) return
+    if (hasDraft && targetIndex === safeActiveIndex) {
+      draftBranch?.onDismissDraft()
+      return
+    }
+    if (targetIndex === safeActiveIndex) return
     const target = items[targetIndex]
-    if (!target) return
+    if (!target || !target.tipPlacementId) return
     const anchorTop = rowRef.current ? rowRef.current.getBoundingClientRect().top : null
     const mode = 'top'
     requestBranchSwitch({
@@ -144,14 +172,15 @@ export function InlineBranchRow({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
     if (disabled) return
+    const currentIdx = hasDraft ? realCount : safeActiveIndex
     if (e.key === 'ArrowLeft') {
       e.preventDefault()
       e.stopPropagation()
-      selectIndex(atFork ? count - 1 : (safeActiveIndex - 1 + count) % count)
+      selectIndex(atFork && !hasDraft ? count - 1 : (currentIdx - 1 + count) % count)
     } else if (e.key === 'ArrowRight') {
       e.preventDefault()
       e.stopPropagation()
-      selectIndex((safeActiveIndex + 1) % count)
+      selectIndex((currentIdx + 1) % count)
     }
   }
 
@@ -167,24 +196,30 @@ export function InlineBranchRow({
     '--inline-fork-visual-idx': String(visualIdx),
   } as CSSProperties
 
-  return (
+  const rowElement = (
     <div
       ref={rowRef}
       className={[
         css.inlineBranchRow,
         compact ? css.inlineBranchRowCompact : '',
         forkResolution.isLinkedHover ? css.inlineBranchRowLinked : '',
+        truncatedPreview ? css.blockTruncatePreview : '',
+        draftBranch?.ephemeralOverlay ? css.inlineBranchRowEphemeral : '',
         disabled ? css.dotsDisabled : '',
       ].filter(Boolean).join(' ')}
       role="navigation"
       aria-label={
-        atFork ? `可切换到 ${count} 条后续分支` : forkTitle
-          ? `分叉点 ${forkTitle}：第 ${safeActiveIndex + 1} 个分支，共 ${count} 个`
-          : `第 ${safeActiveIndex + 1} 个分支，共 ${count} 个`
+        hasDraft
+          ? `草稿分支预览：${draftBranch?.label ?? '草稿分支'}（共 ${count} 个分支）`
+          : atFork ? `可切换到 ${count} 条后续分支` : forkTitle
+            ? `分叉点 ${forkTitle}：第 ${safeActiveIndex + 1} 个分支，共 ${count} 个`
+            : `第 ${safeActiveIndex + 1} 个分支，共 ${count} 个`
       }
       data-inline-branch-row="true"
       data-branch-dots="true"
       data-fork-placement-id={forkPlacementId}
+      data-draft-branch-row={hasDraft ? 'true' : undefined}
+      data-truncate-preview={truncatedPreview ? 'true' : undefined}
       data-linked-hover={forkResolution.isLinkedHover ? 'true' : undefined}
       data-branch-switch-phase={switchPhase ?? undefined}
       data-branch-switch-mode={isMySwitch ? branchSwitch.mode : undefined}
@@ -208,10 +243,13 @@ export function InlineBranchRow({
         onKeyDown={handleKeyDown}
       >
         {items.map((item, idx) => {
-          const isSelected = idx === safeActiveIndex
+          const isSelected = !hasDraft && idx === safeActiveIndex
+          const isOriginalInDraft = hasDraft && idx === safeActiveIndex
           const isLit = idx === activeDotIdx
           const isIgniting = idx === ignitingIdx
-          const tooltip = formatSiblingLabel(item, idx)
+          const tooltip = isOriginalInDraft
+            ? `返回原分支（放弃草稿）：${formatSiblingLabel(item, idx)}`
+            : formatSiblingLabel(item, idx)
           return (
             <button
               key={item.id}
@@ -219,9 +257,14 @@ export function InlineBranchRow({
               role="tab"
               aria-selected={isSelected}
               aria-current={isSelected ? 'true' : undefined}
-              aria-label={`第 ${idx + 1} 个分支，共 ${count} 个：${tooltip}`}
+              aria-label={
+                isOriginalInDraft
+                  ? `返回原分支（放弃草稿）：${formatSiblingLabel(item, idx)}`
+                  : `第 ${idx + 1} 个分支，共 ${count} 个：${tooltip}`
+              }
               title={tooltip}
               disabled={disabled}
+              data-original-branch-dot={isOriginalInDraft ? 'true' : undefined}
               className={[
                 css.inlineBranchDotBtn,
                 isLit ? css.inlineBranchDotBtnActive : '',
@@ -235,7 +278,7 @@ export function InlineBranchRow({
                 className={[
                   css.inlineBranchDotGlyph,
                   isLit ? css.inlineBranchDotGlyphActive : '',
-                  isClosing && isSelected ? css.inlineBranchDotGlyphExtinguished : '',
+                  isClosing && idx === safeActiveIndex ? css.inlineBranchDotGlyphExtinguished : '',
                   isIgniting ? css.inlineBranchDotGlyphIgnite : '',
                 ].filter(Boolean).join(' ')}
                 aria-hidden="true"
@@ -243,7 +286,39 @@ export function InlineBranchRow({
             </button>
           )
         })}
+        {hasDraft && (
+          <button
+            key="__draft_branch__"
+            type="button"
+            role="tab"
+            aria-selected
+            aria-current="true"
+            aria-label={`草稿分支（未落库）：${draftBranch?.label ?? '草稿分支'}`}
+            title={`${draftBranch?.label ?? '草稿分支'}（未落库草稿分支）`}
+            disabled={disabled}
+            data-draft-branch-dot="true"
+            className={`${css.inlineBranchDotBtn} ${css.inlineBranchDotBtnActive}`}
+            onClick={(e) => {
+              e.stopPropagation()
+            }}
+          >
+            <span
+              className={`${css.inlineBranchDotGlyph} ${css.inlineBranchDotGlyphDraft}`}
+              aria-hidden="true"
+            />
+          </button>
+        )}
       </div>
     </div>
   )
+
+  if (draftBranch?.ephemeralOverlay) {
+    return (
+      <div className={css.inlineBranchRowEphemeralAnchor} data-ephemeral-branch-anchor="true">
+        {rowElement}
+      </div>
+    )
+  }
+
+  return rowElement
 }

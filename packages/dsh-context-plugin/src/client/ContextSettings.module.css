@@ -1,10 +1,27 @@
-.dialog {
+.dialog[role="dialog"] {
+  width: min(720px, 100%);
   max-height: 100%;
 }
 
-.content {
-  overflow-y: auto;
+.content,
+.content > :has(> .contextSettings) {
+  min-height: 0;
 }
+
+.content .contextSettings {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.content [role="tablist"] { flex: none; }
+.content [role="tabpanel"] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.content [role="tabpanel"]:has(.actions) { scroll-padding-bottom: 56px; }
+
+.contextSettings [hidden] { display: none; }
 
 .contextSettings {
   color: var(--dsw-alias-label-primary);
@@ -14,7 +31,7 @@
 
 .field,
 .row {
-  padding: 16px 0;
+  padding: 14px 0;
   border-bottom: 0.5px solid var(--dsw-alias-border-l2);
 }
 
@@ -25,15 +42,21 @@
   gap: 16px;
 }
 
-.contextSettings > :first-child { padding-top: 0; }
+.row > :first-child { min-width: 0; }
+.row > :last-child { flex: none; }
+.row:last-child { border-bottom: 0; }
+.row:has([aria-haspopup="menu"]) { flex-wrap: wrap; gap: 8px 16px; }
+.row:has([aria-haspopup="menu"]) > div { flex: 1 1 220px; }
+.scope { margin: 14px 0 0; }
+
 
 .title {
   font: inherit;
   margin: 0;
 }
 
-.hint {
-  margin: 4px 0 0;
+.hint { margin: 4px 0 0; }
+.scope, .hint {
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 18px;
@@ -48,7 +71,7 @@
 
 .field summary { cursor: pointer; }
 .compactEditor { margin-top: 12px; }
-.compactEditor textarea, .audience {
+.compactEditor textarea {
   box-sizing: border-box;
   font: inherit;
   color: inherit;
@@ -58,11 +81,11 @@
   padding: 6px 8px;
 }
 .compactEditor textarea { width: 100%; min-width: 0; resize: vertical; }
-.compactEditor > button { margin-top: 4px; color: var(--dsw-alias-brand-primary); }
-.compactEditor > button:disabled { opacity: .5; cursor: default; }
+.compactEditor > button { margin-top: 4px; }
 
 .input {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   margin-top: 12px;
 }
@@ -72,6 +95,20 @@
   border: 0;
 }
 
+.input:has(input[type="number"]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 0;
+}
+.input input[type="number"] { width: 84px; flex: none; }
+
+.content .actions {
+  position: sticky;
+  bottom: 0;
+  background: var(--dsw-alias-bg-layer-2);
+}
 .actions {
   display: flex;
   align-items: center;
@@ -84,39 +121,3 @@
 
 .actions [role=alert] { color: var(--dsw-alias-state-error-primary); }
 .actions button { flex: none; }
-
-.segmented {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  padding: 2px;
-  gap: 2px;
-  border-radius: 8px;
-  background: var(--dsw-alias-fill-secondary, rgba(128, 128, 128, 0.12));
-  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.18));
-}
-
-.segmentBtn {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 18px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.segmentBtn:hover {
-  color: var(--dsw-alias-label-primary);
-}
-
-.segmentBtnActive {
-  background: var(--dsw-alias-bg-surface, var(--dsw-alias-bg-base, #fff));
-  color: var(--dsw-alias-label-primary);
-  font-weight: 500;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-}

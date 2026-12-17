@@ -1,8 +1,8 @@
 /** Plugin-owned editor for the Host settings form supplied by plugins.row.config. */
-import { useState, useSyncExternalStore } from 'react'
+import { useState } from 'react'
 import { Button, Checkbox, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { DefaultPinSettingsKey } from './default-pin-settings-locales.ts'
-import { compactNotices, collapseCompressionPreview } from './context-os/compact-preference.ts'
+import { SettingMenu } from './SettingMenu.tsx'
 import { COMPACT_PROMPT } from '../compact-prompt.ts'
 import { injectionSources, audiences } from '../injection-policy.ts'
 import css from './ContextSettings.module.css'
@@ -41,8 +41,6 @@ export interface DefaultPinSettingsProps {
 }
 
 function RuleEditor({ form, t }: { form: NonNullable<DefaultPinSettingsProps['form']>; t: DefaultPinSettingsProps['t'] }) {
-  const collapse = useSyncExternalStore(collapseCompressionPreview.subscribe, collapseCompressionPreview.getSnapshot)
-  const notices = useSyncExternalStore(compactNotices.subscribe, compactNotices.getSnapshot)
   const [draft, setDraft] = useState(() => readRules(form.state.value?.['defaultPinRules']))
   const [deleteSkipsPinned, setDeleteSkipsPinned] = useState(form.state.value?.['deleteSkipsPinned'] === true)
   const [advanced, setAdvanced] = useState(() => advancedValues(form.state.value))
@@ -125,35 +123,24 @@ function RuleEditor({ form, t }: { form: NonNullable<DefaultPinSettingsProps['fo
           <textarea rows={8} disabled={disabled} value={advanced.compactPrompt}
             onChange={e => updateAdvanced({ compactPrompt: e.currentTarget.value })} />
         </label>
-        <button type="button" className={css.segmentBtn} disabled={disabled || advanced.compactPrompt === COMPACT_PROMPT}
-          onClick={() => updateAdvanced({ compactPrompt: COMPACT_PROMPT })}>{t('resetPrompt')}</button>
+        <Button size="sm" variant="ghost" disabled={disabled || advanced.compactPrompt === COMPACT_PROMPT}
+          onClick={() => updateAdvanced({ compactPrompt: COMPACT_PROMPT })}>{t('resetPrompt')}</Button>
         <label className={css.input}>
           {t('compactInstruction')}
           <Input type="text" disabled={disabled} value={advanced.compactInstruction}
             onChange={e => updateAdvanced({ compactInstruction: e.currentTarget.value })} />
         </label>
       </details>
-      <div className={css.row}>
-        {t('collapsePreview')}
-        <Switch label={t('collapsePreview')} checked={collapse} onChange={checked => collapseCompressionPreview.set(checked)} />
-      </div>
-      <div className={css.row}>
-        {t('compactNotice')}
-        <Switch label={t('compactNotice')} checked={notices} onChange={checked => compactNotices.set(checked)} />
-      </div>
     </section>
     <details className={css.field}>
       <summary>{t('injectionSettings')}</summary>
       <p className={css.hint}>{t('injectionHint')}</p>
-      {Object.values(injectionSources).map(key => <label key={key} className={css.row}>
+      {Object.values(injectionSources).map(key => <div key={key} className={css.row}>
         {t(key)}
-        <select className={css.audience} disabled={disabled} value={advanced[key]}
-          onChange={event => updateAdvanced({ [key]: event.currentTarget.value })}>
-          {audiences.map(mode => <option key={mode} value={mode}>
-            {t(mode === 'model' ? 'modelOnly' : mode === 'user' ? 'userOnly' : mode)}
-          </option>)}
-        </select>
-      </label>)}
+        <SettingMenu label={t(key)} disabled={disabled} value={advanced[key]}
+          items={audiences.map(id => ({ id, label: t(id === 'model' ? 'modelOnly' : id === 'user' ? 'userOnly' : id) }))}
+          onChange={next => updateAdvanced({ [key]: next })} />
+      </div>)}
     </details>
     {value && ('rootDir' in value || 'refuseWithBillionContext' in value) &&
       <details className={css.field}>

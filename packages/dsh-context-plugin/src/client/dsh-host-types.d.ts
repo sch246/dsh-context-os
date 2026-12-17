@@ -63,6 +63,13 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
     readonly children: ReactElement
   }
   export const Tooltip: ComponentType<TooltipProps>
+  interface SegmentedTab<T extends string> { id: string; panelId: string; value: T; label: ReactNode }
+  export function SegmentedTabs<T extends string>(props: {
+    items: readonly [SegmentedTab<T>, ...SegmentedTab<T>[]]
+    label: string
+    value: T
+    onChange: (value: T) => void
+  }): ReactNode
   interface ToggleProps {
     checked: boolean
     onChange: (next: boolean) => void

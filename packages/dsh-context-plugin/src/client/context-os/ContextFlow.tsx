@@ -50,6 +50,7 @@ import {
   countPinnedRecursiveView,
   hasDeferredDetail,
   hasPinnedRecursiveView,
+  isBlockCollapsed,
   makeBlockCollapseKey,
   resolveChildPathView,
   type ActiveSelectionView,
@@ -61,15 +62,31 @@ import {
   type UngroupTarget,
 } from './ContextBlock.tsx'
 import {
-  childKey, closeEdit, emptySession, hasOpenParent, openEdit, projectDraft, rootKey, type Bookmark,
+  childKey, closeEdit, emptySession, hasEditSessionChanges, hasOpenParent, openEdit, projectDraft, rootKey, type Bookmark,
 } from './edit-session.ts'
+import { hasCompressionDraftChanges } from './draft-compare.ts'
 import css from './ContextOS.module.css'
-import { useContextHighlight, type FlowRangeSelectTarget } from './highlight.ts'
+import {
+  EMPTY_DRAFT_OVERLAY,
+  useContextHighlight,
+  type DraftCompressionHidden,
+  type DraftForkPreview,
+  type DraftOverlayState,
+  type DraftTruncatePreview,
+  type DraftUserInsertion,
+  type FlowRangeSelectTarget,
+} from './highlight.ts'
 import { InlineBranchRow } from './InlineBranchRow.tsx'
 import { createPortal } from 'react-dom'
 import { PreviewContext, previewRows, type CompressionPreview } from './CompressionPreview.tsx'
-import { InlineCompressEditor, type CompressionSelection } from './InlineCompressEditor.tsx'
+import {
+  InlineCompressEditor,
+  type CompressionBranchImpact,
+  type CompressionDraftReader,
+  type CompressionSelection,
+} from './InlineCompressEditor.tsx'
 import { getLiveNodeIndexForSnapshot } from './native-adapters.ts'
+import { branchSignature } from './reading-position.ts'
 import { RunTraceDrawer } from './RunTraceDrawer.tsx'
 import { shouldWindowBlocks, WindowedBlock } from './WindowedBlock.tsx'
 import { selectionScopeKey, TempSelectionStickyRail } from './TempSelectionStickyRail.tsx'
@@ -264,6 +281,42 @@ type ShiftAnchorState =
       readonly index: number
     }
 
+type EphemeralEditorIntent =
+  | { readonly source: 'edit'; readonly editKey: string; readonly action: EditCommitAction }
+  | { readonly source: 'compression'; readonly willBranch: true }
+
+function numberSetsEqual(a: ReadonlySet<number> | null, b: ReadonlySet<number> | null): boolean {
+  if (a === b) return true
+  if (!a || !b || a.size !== b.size) return false
+  for (const item of a) {
+    if (!b.has(item)) return false
+  }
+  return true
+}
+
+function isContainerChainExpanded(
+  chain: ReadonlyArray<{ readonly node: ChainNodeView }>,
+  ownerPlacementId: string,
+  containerPath: readonly ChildStepRef[],
+  collapsedMap: Readonly<Record<string, boolean>>,
+): boolean {
+  const owner = chain.find((ci) => ci.node.placementId === ownerPlacementId)?.node
+  if (!owner || owner.kind !== 'container') return false
+  const ownerKey = makeBlockCollapseKey(owner, false)
+  if (isBlockCollapsed(owner, collapsedMap, ownerKey)) return false
+  let cur: ChainNodeView = owner
+  const steps: ChildStepRef[] = []
+  for (const step of containerPath) {
+    const child = cur.children?.[step.index]
+    if (!child || child.nodeId !== step.expectedNodeId || child.kind !== 'container') return false
+    steps.push(step)
+    const subKey = makeBlockCollapseKey(child, true, ownerPlacementId, steps)
+    if (isBlockCollapsed(child, collapsedMap, subKey)) return false
+    cur = child
+  }
+  return true
+}
+
 export interface ContextFlowProps extends ChatFlowSlotProps {
   readonly children?: ReactNode
   readonly contextOs: ChatFlowContextOsProps
@@ -350,24 +403,107 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }, [])
   const [hoverPreview, setHoverPreview] = useState<{ key: string; intent: HoverPreviewIntent } | null>(null)
   const [tempGroupPreview, setTempGroupPreview] = useState<HoverPreviewIntent>(null)
+  const activeCursorKey = extractCursorIdFromState(state)
+  const activeBranchSignature = useMemo(() => branchSignature(state), [state])
+  const branchSwitching = highlight.branchSwitch?.phase === 'closing'
   const previewFallback = useRef<HTMLDivElement>(null)
   const [summarizeTarget, setSummarizeTarget] = useState<{
+    sessionId: string
+    cursorKey: string
     selection: CompressionSelection
     baseRevision: number
     preview: CompressionPreview
     scroller: HTMLElement | null
     scrollTop: number
   } | null>(null)
+  const compressDraftReaderRef = useRef<CompressionDraftReader | null>(null)
+  const [compressionHiddenIndices, setCompressionHiddenIndices] = useState<ReadonlySet<number> | null>(null)
+  const [compressionBranchImpact, setCompressionBranchImpact] = useState<CompressionBranchImpact | null>(null)
+  const [ephemeralIntent, setEphemeralIntent] = useState<EphemeralEditorIntent | null>(null)
+  const activeSummarizeTarget =
+    summarizeTarget
+    && !branchSwitching
+    && summarizeTarget.sessionId === sessionId
+    && summarizeTarget.cursorKey === activeCursorKey
+      ? summarizeTarget
+      : null
   const updatePreview = useCallback((frozenIndices: readonly number[] | undefined, revision: number) => {
     setSummarizeTarget(target => target && target.preview.frozenIndices !== frozenIndices
       ? { ...target, preview: { ...target.preview, frozenIndices: revision === state.revision ? frozenIndices : undefined } }
       : target)
   }, [state.revision])
-  const cancelCompression = useCallback(() => {
-    const { scroller, scrollTop } = summarizeTarget ?? {}
+  const handleCompressionHiddenChange = useCallback((next: ReadonlySet<number>) => {
+    setCompressionHiddenIndices((prev) => (numberSetsEqual(prev, next) ? prev : next))
+  }, [])
+  const handleHoverEditAction = useCallback((editKey: string, action: EditCommitAction | null) => {
+    setEphemeralIntent((prev) => {
+      if (action && (action.mode === 'branch' || action.mode === 'cloneBranch' || action.mode === 'replaceSubtree')) {
+        if (
+          prev?.source === 'edit'
+          && prev.editKey === editKey
+          && prev.action.mode === action.mode
+          && prev.action.triggerRun === action.triggerRun
+        ) {
+          return prev
+        }
+        return { source: 'edit', editKey, action }
+      }
+      if (prev?.source === 'edit' && prev.editKey === editKey) {
+        return null
+      }
+      return prev
+    })
+  }, [])
+  const handleHoverBranchCompress = useCallback((hovering: boolean) => {
+    setEphemeralIntent((prev) => {
+      if (hovering) {
+        return prev?.source === 'compression' ? prev : { source: 'compression', willBranch: true }
+      }
+      return prev?.source === 'compression' ? null : prev
+    })
+  }, [])
+  // Auto-dismiss on branch/session change without touching scroller.scrollTop.
+  const clearAllDrafts = useCallback(() => {
+    setEdits(emptySession)
     setSummarizeTarget(null)
+    setCompressionHiddenIndices(null)
+    setCompressionBranchImpact(null)
+    setEphemeralIntent(null)
+    compressDraftReaderRef.current = null
+    lastFocus.current = undefined
+    restoreFocus.current = undefined
+  }, [])
+  // Manual cancel (Esc / Cancel button) restores the saved scrollTop.
+  const cancelCompression = useCallback(() => {
+    const { scroller, scrollTop } = activeSummarizeTarget ?? {}
+    setSummarizeTarget(null)
+    setCompressionHiddenIndices(null)
+    setCompressionBranchImpact(null)
+    setEphemeralIntent((prev) => (prev?.source === 'compression' ? null : prev))
+    compressDraftReaderRef.current = null
     if (scroller && scrollTop !== undefined) requestAnimationFrame(() => { scroller.scrollTop = scrollTop })
-  }, [summarizeTarget])
+  }, [activeSummarizeTarget])
+  useEffect(() => {
+    if (!summarizeTarget) return
+    if (
+      branchSwitching
+      || summarizeTarget.sessionId !== sessionId
+      || summarizeTarget.cursorKey !== activeCursorKey
+    ) {
+      setSummarizeTarget(null)
+      setCompressionHiddenIndices(null)
+      setCompressionBranchImpact(null)
+      setEphemeralIntent((prev) => (prev?.source === 'compression' ? null : prev))
+      compressDraftReaderRef.current = null
+    }
+  }, [summarizeTarget, branchSwitching, sessionId, activeCursorKey])
+  useEffect(() => {
+    if (!activeSummarizeTarget) {
+      setCompressionHiddenIndices(null)
+      setCompressionBranchImpact(null)
+      setEphemeralIntent((prev) => (prev?.source === 'compression' ? null : prev))
+    }
+  }, [activeSummarizeTarget])
   const [deleteSkipsPinned, setDeleteSkipsPinned] = useState(state.deleteSkipsPinned === true)
   useEffect(() => {
     setDeleteSkipsPinned(state.deleteSkipsPinned === true)
@@ -413,9 +549,27 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
   useEffect(() => {
     setEdits(emptySession)
+    setEphemeralIntent(null)
     lastFocus.current = undefined
     restoreFocus.current = undefined
-  }, [sessionId])
+  }, [sessionId, activeBranchSignature])
+
+  useEffect(() => {
+    if (!branchSwitching) return
+    setEdits(emptySession)
+    setEphemeralIntent(null)
+    lastFocus.current = undefined
+    restoreFocus.current = undefined
+  }, [branchSwitching])
+
+  useEffect(() => {
+    setEphemeralIntent((prev) => {
+      if (prev?.source === 'edit' && !edits.get(prev.editKey)?.before) {
+        return null
+      }
+      return prev
+    })
+  }, [edits])
 
   useLayoutEffect(() => {
     const saved = restoreFocus.current
@@ -429,7 +583,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     input.scrollTop = saved.scrollTop
   }, [edits])
 
-  const activeCursorKey = extractCursorIdFromState(state)
   const contextVersionRef = useRef({
     sessionId,
     cursorKey: activeCursorKey,
@@ -1327,8 +1480,6 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       childSlotPath.push(parent.slotId)
     }
     if (!parent?.compression || parent.nodeId !== group.nodeId) return
-    const title = dissolve ? '解压并解散' : '解压'
-    if (!window.confirm(`${title}「${group.title}」将移除本层摘要（包括已编辑的内容），恢复本层原文。可撤销。`)) return
     const crossBranchStrategy = affected <= 1 ? 'requireConfirm'
       : window.confirm(`此组由 ${affected} 条分支共享。是否修改全部分支？取消后可另选新分支。`)
         ? 'forceDecompress' : window.confirm('保留原路径，仅在新分支上修改？') ? 'branchAndDecompress' : null
@@ -1806,7 +1957,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (pendingCrossBranchDelete) { setPendingCrossBranchDelete(null); return }
-        if (summarizeTarget) { cancelCompression(); return }
+        if (activeSummarizeTarget) { cancelCompression(); return }
         if (tracesOpen) { setTracesOpen(false); return }
         const latest = Array.from(edits).reverse().find(([, entry]) => entry.before)
         if (latest && !busy) { handleCancelEdit(latest[0]); return }
@@ -1894,7 +2045,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       window.removeEventListener('paste', onPaste)
     }
   }, [
-    pendingCrossBranchDelete, summarizeTarget, cancelCompression, tracesOpen,
+    pendingCrossBranchDelete, activeSummarizeTarget, cancelCompression, tracesOpen,
     edits, busy, selectedIdentity, activeSelection, editable,
     state.undoRedo.canUndo, state.undoRedo.canRedo, hoveredSeam, seamAnchor, committedItems,
     handleCopyNodes, handleCancelEdit, handleCommitEdit,
@@ -1926,14 +2077,297 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     [activeSelection],
   )
 
-  // Sync top-level selection, inline compression draft, and action preview into unified highlight layer.
+  // Sync top-level selection, unified DraftOverlay, draft guard, and action preview into highlight layer.
   // Depend ONLY on stable setter callbacks (never the controller object) to prevent render loops (P0-1).
   const {
     setSelection,
     setActionPreview,
+    setDraftOverlay,
+    registerDraftGuard,
+    dismissDraftFork,
     requestBranchSwitch,
     registerSelectFlowRange,
   } = highlight
+
+  const editsRef = useRef(edits)
+  editsRef.current = edits
+  const activeSummarizeTargetRef = useRef(activeSummarizeTarget)
+  activeSummarizeTargetRef.current = activeSummarizeTarget
+
+  useEffect(() => {
+    registerDraftGuard({
+      hasDraft: () => editsRef.current.size > 0 || activeSummarizeTargetRef.current !== null,
+      isDirty: () => {
+        if (hasEditSessionChanges(editsRef.current)) return true
+        if (activeSummarizeTargetRef.current !== null) {
+          const snap = compressDraftReaderRef.current?.()
+          if (snap && (snap.generating || hasCompressionDraftChanges(snap.current, snap.baseline))) {
+            return true
+          }
+        }
+        return false
+      },
+      clearAllDrafts,
+    })
+    return () => registerDraftGuard(null)
+  }, [registerDraftGuard, clearAllDrafts])
+
+  const draftOverlay = useMemo<DraftOverlayState>(() => {
+    const draftUserInsertions: DraftUserInsertion[] = []
+    for (const [key, entry] of edits) {
+      const ins = entry.target.insertion
+      if (!ins || ins.node.kind !== 'user') continue
+      if (ins.at.kind === 'topSeam') {
+        draftUserInsertions.push({
+          id: key,
+          kind: 'topSeam',
+          afterPlacementId: ins.at.afterPlacementId,
+          label: ins.node.title || '新用户消息（草稿）',
+        })
+      } else if (
+        isContainerChainExpanded(committedItems, ins.at.ownerPlacementId, ins.at.containerPath, collapsedMap)
+      ) {
+        draftUserInsertions.push({
+          id: key,
+          kind: 'groupSeam',
+          ownerPlacementId: ins.at.ownerPlacementId,
+          containerPath: ins.at.containerPath,
+          targetIndex: ins.at.targetIndex,
+          label: ins.node.title || '新用户消息（草稿）',
+        })
+      }
+    }
+
+    let compressionHidden: DraftCompressionHidden | null = null
+    if (activeSummarizeTarget && compressionHiddenIndices && compressionHiddenIndices.size > 0) {
+      const hiddenPlacementIds = new Set<string>()
+      const hiddenOccurrenceKeys = new Set<string>()
+      if ('placementIds' in activeSummarizeTarget.selection) {
+        const pids = activeSummarizeTarget.selection.placementIds
+        for (const selIdx of compressionHiddenIndices) {
+          const pid = pids[selIdx]
+          if (pid) hiddenPlacementIds.add(pid)
+        }
+        for (const ci of committedItems) {
+          if (ci.node.placementId && hiddenPlacementIds.has(ci.node.placementId)) {
+            hiddenOccurrenceKeys.add(ci.occurrenceKey)
+          }
+        }
+      } else {
+        const { ownerPlacementId, containerPath, childSteps } = activeSummarizeTarget.selection
+        const ownerItem = committedItems.find((ci) => ci.node.placementId === ownerPlacementId)
+        if (ownerItem) {
+          let prefix = ownerItem.occurrenceKey
+          for (const step of containerPath) {
+            prefix = `${prefix}/c${step.index}:${step.expectedNodeId}`
+          }
+          for (const selIdx of compressionHiddenIndices) {
+            const step = childSteps[selIdx]
+            if (step) {
+              hiddenOccurrenceKeys.add(`${prefix}/c${step.index}:${step.expectedNodeId}`)
+            }
+          }
+        }
+      }
+      if (hiddenPlacementIds.size > 0 || hiddenOccurrenceKeys.size > 0) {
+        compressionHidden = { hiddenPlacementIds, hiddenOccurrenceKeys }
+      }
+    }
+
+    const resolveTopForkAnchor = (pid: string): {
+      idx: number
+      forkPlacementId: string
+      anchorPlacementId: string
+    } | null => {
+      const idx = committedItems.findIndex((ci) => ci.node.placementId === pid)
+      if (idx < 0) return null
+      const node = committedItems[idx]!.node
+      const prevPid = idx === 0 ? windowStartAfterPlacementId : findPrevPlacementId(committedItems, idx)
+      const forkPlacementId = node.siblings?.parentId ?? prevPid ?? '__root__'
+      return { idx, forkPlacementId, anchorPlacementId: pid }
+    }
+
+    const collectTopTruncatedFrom = (fromCommittedIdx: number): {
+      truncatedTopPlacementIds: Set<string>
+      truncatedLiveOccurrenceKeys: Set<string>
+    } => {
+      const truncatedTopPlacementIds = new Set<string>()
+      const truncatedLiveOccurrenceKeys = new Set<string>()
+      for (let i = Math.max(0, fromCommittedIdx); i < committedItems.length; i += 1) {
+        const pid = committedItems[i]?.node.placementId
+        if (pid) truncatedTopPlacementIds.add(pid)
+      }
+      let passedBoundary = fromCommittedIdx <= 0
+      for (const item of effectiveReconciledItems) {
+        if (item.kind === 'committed') {
+          if (item.topIndex >= fromCommittedIdx) passedBoundary = true
+        } else if (passedBoundary) {
+          truncatedLiveOccurrenceKeys.add(item.occurrenceKey)
+        }
+      }
+      return { truncatedTopPlacementIds, truncatedLiveOccurrenceKeys }
+    }
+
+    let forkPreview: DraftForkPreview | null = null
+    let truncatePreview: DraftTruncatePreview | null = null
+
+    if (ephemeralIntent?.source === 'edit') {
+      const entry = edits.get(ephemeralIntent.editKey)
+      if (entry?.before) {
+        const { mode } = ephemeralIntent.action
+        const willBranch = mode === 'branch' || mode === 'cloneBranch'
+        const truncatesTail = mode === 'branch' || mode === 'replaceSubtree'
+        const label = mode === 'cloneBranch' ? '复制并分支' : '草稿分支'
+
+        if (entry.target.insertion?.at.kind === 'topSeam') {
+          const afterPid = entry.target.insertion.at.afterPlacementId
+          const afterIdx = afterPid === null
+            ? -1
+            : committedItems.findIndex((ci) => ci.node.placementId === afterPid)
+          const nextIdx = afterPid === null ? 0 : afterIdx >= 0 ? afterIdx + 1 : committedItems.length
+          const nextItem = committedItems[nextIdx]
+
+          if (willBranch) {
+            if (nextItem?.node.placementId) {
+              const forkPlacementId = nextItem.node.siblings?.parentId ?? afterPid ?? '__root__'
+              forkPreview = {
+                forkPlacementId,
+                anchorPlacementId: nextItem.node.placementId,
+                label,
+                sourceKind: 'edit',
+                editKey: ephemeralIntent.editKey,
+                persistent: false,
+              }
+            } else {
+              forkPreview = {
+                forkPlacementId: afterPid ?? '__root__',
+                afterLast: true,
+                label,
+                sourceKind: 'edit',
+                editKey: ephemeralIntent.editKey,
+                persistent: false,
+              }
+            }
+          }
+          if (truncatesTail) {
+            const { truncatedTopPlacementIds, truncatedLiveOccurrenceKeys } = collectTopTruncatedFrom(nextIdx)
+            if (truncatedTopPlacementIds.size > 0 || truncatedLiveOccurrenceKeys.size > 0) {
+              truncatePreview = { truncatedTopPlacementIds, truncatedLiveOccurrenceKeys }
+            }
+          }
+        } else if (entry.target.insertion?.at.kind === 'groupSeam') {
+          const at = entry.target.insertion.at
+          const anchor = resolveTopForkAnchor(at.ownerPlacementId)
+          if (anchor) {
+            if (willBranch) {
+              forkPreview = {
+                forkPlacementId: anchor.forkPlacementId,
+                anchorPlacementId: anchor.anchorPlacementId,
+                label,
+                sourceKind: 'edit',
+                editKey: ephemeralIntent.editKey,
+                persistent: false,
+              }
+            }
+            if (truncatesTail) {
+              const { truncatedTopPlacementIds, truncatedLiveOccurrenceKeys } = collectTopTruncatedFrom(anchor.idx + 1)
+              truncatePreview = {
+                truncatedTopPlacementIds,
+                truncatedLiveOccurrenceKeys,
+                nestedCut: {
+                  ownerPlacementId: at.ownerPlacementId,
+                  ancestorSteps: at.containerPath,
+                  leafInsertionIndex: at.targetIndex,
+                },
+              }
+            }
+          }
+        } else {
+          const pid = entry.target.ownerPlacementId ?? entry.target.placementId
+          const anchor = pid ? resolveTopForkAnchor(pid) : null
+          if (anchor && pid) {
+            if (willBranch) {
+              forkPreview = {
+                forkPlacementId: anchor.forkPlacementId,
+                anchorPlacementId: anchor.anchorPlacementId,
+                label,
+                sourceKind: 'edit',
+                editKey: ephemeralIntent.editKey,
+                persistent: false,
+              }
+            }
+            if (truncatesTail) {
+              const { truncatedTopPlacementIds, truncatedLiveOccurrenceKeys } = collectTopTruncatedFrom(anchor.idx + 1)
+              const hasNestedPath = Boolean(entry.target.childStepPath?.length)
+              if (truncatedTopPlacementIds.size > 0 || truncatedLiveOccurrenceKeys.size > 0 || hasNestedPath) {
+                truncatePreview = {
+                  truncatedTopPlacementIds,
+                  truncatedLiveOccurrenceKeys,
+                  ...(hasNestedPath
+                    ? {
+                        nestedCut: {
+                          ownerPlacementId: pid,
+                          ancestorSteps: entry.target.childStepPath!,
+                        },
+                      }
+                    : {}),
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      !forkPreview
+      && activeSummarizeTarget
+      && (compressionBranchImpact?.kind === 'middle' || ephemeralIntent?.source === 'compression')
+    ) {
+      const anchorPid = 'placementIds' in activeSummarizeTarget.selection
+        ? activeSummarizeTarget.selection.placementIds[0]
+        : activeSummarizeTarget.selection.ownerPlacementId
+      const anchor = anchorPid ? resolveTopForkAnchor(anchorPid) : null
+      if (anchor) {
+        forkPreview = {
+          forkPlacementId: anchor.forkPlacementId,
+          anchorPlacementId: anchor.anchorPlacementId,
+          label: '分支后压缩',
+          sourceKind: 'compression',
+          persistent: compressionBranchImpact?.kind === 'middle',
+        }
+      }
+    }
+
+    if (
+      draftUserInsertions.length === 0
+      && compressionHidden === null
+      && forkPreview === null
+      && truncatePreview === null
+    ) {
+      return EMPTY_DRAFT_OVERLAY
+    }
+    return {
+      draftUserInsertions,
+      compressionHidden,
+      forkPreview,
+      truncatePreview,
+    }
+  }, [
+    edits,
+    committedItems,
+    effectiveReconciledItems,
+    collapsedMap,
+    activeSummarizeTarget,
+    compressionHiddenIndices,
+    compressionBranchImpact,
+    ephemeralIntent,
+    windowStartAfterPlacementId,
+  ])
+
+  useEffect(() => {
+    setDraftOverlay(draftOverlay)
+  }, [setDraftOverlay, draftOverlay])
 
   const handleFallbackSwitchBranch = useCallback((tipPlacementId: string) => {
     requestBranchSwitch({
@@ -1947,7 +2381,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
   // Respond to right-rail double-click on a bar: select the matching contiguous top-level range in flow.
   const handleSelectFlowRange = useCallback((target: FlowRangeSelectTarget) => {
-    if (!editable || committedItems.length === 0 || summarizeTarget !== null) return
+    if (!editable || committedItems.length === 0 || activeSummarizeTarget !== null) return
     const occSet = new Set(target.occurrenceKeys)
     const pidSet = new Set(target.placementIds)
     if (occSet.size === 0 && pidSet.size === 0) return
@@ -1996,7 +2430,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }, [
     editable,
     committedItems,
-    summarizeTarget,
+    activeSummarizeTarget,
     selectRangeInScope,
     buildShiftAnchor,
   ])
@@ -2009,7 +2443,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }, [registerSelectFlowRange, handleSelectFlowRange])
 
   useEffect(() => {
-    if (!rootSelection || summarizeTarget !== null) {
+    if (!rootSelection || activeSummarizeTarget !== null) {
       setSelection(null)
       return
     }
@@ -2023,7 +2457,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       occurrenceKeys: occKeys,
       placementIds: new Set(rootSelection.placementIds),
     })
-  }, [setSelection, rootSelection, committedItems, summarizeTarget])
+  }, [setSelection, rootSelection, committedItems, activeSummarizeTarget])
 
 
   useEffect(() => {
@@ -2039,10 +2473,11 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   useEffect(() => () => {
     setSelection(null)
     setActionPreview(null)
-  }, [setSelection, setActionPreview])
+    setDraftOverlay(EMPTY_DRAFT_OVERLAY)
+  }, [setSelection, setActionPreview, setDraftOverlay])
 
   const openCompression = useCallback(() => {
-    if (!activeSelection || summarizeTarget) return
+    if (!activeSelection || activeSummarizeTarget) return
     const { scope, nodes, start } = activeSelection
     const selection = scope.kind === 'root'
       ? { placementIds: nodes.map(node => node.placementId!) }
@@ -2050,28 +2485,60 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           childSteps: nodes.map((node, i) => ({ index: start + i, expectedNodeId: node.nodeId })) }
     const host = document.createElement('div')
     const scroller = rootRef.current?.closest<HTMLElement>('[data-conversation-scroll]') ?? null
-    setSummarizeTarget({ selection, baseRevision: state.revision, scroller, scrollTop: scroller?.scrollTop ?? 0,
-      preview: { host, fallback: previewFallback, scopeKey: activeSelection.scopeKey, start, count: nodes.length } })
+    setSummarizeTarget({
+      sessionId,
+      cursorKey: activeCursorKey,
+      selection,
+      baseRevision: state.revision,
+      scroller,
+      scrollTop: scroller?.scrollTop ?? 0,
+      preview: { host, fallback: previewFallback, scopeKey: activeSelection.scopeKey, start, count: nodes.length },
+    })
     setSelectedIdentity(null)
-  }, [activeSelection, state.revision, summarizeTarget])
+  }, [activeSelection, sessionId, activeCursorKey, state.revision, activeSummarizeTarget])
 
   const draftPreview = useMemo(() => {
-    if (!summarizeTarget) return null
-    const { selection, preview } = summarizeTarget
-    if (!('placementIds' in selection)) return preview
-    // Live rows do not have placement IDs and must never get hidden with an unrelated selection.
-    const start = effectiveReconciledItems.findIndex(row => row.kind === 'committed' && row.node.placementId === selection.placementIds[0])
-    if (start < 0 || !selection.placementIds.every((id, i) => {
-      const row = effectiveReconciledItems[start + i]
-      return row?.kind === 'committed' && row.node.placementId === id
-    })) return null
-    return { ...preview, start }
-  }, [summarizeTarget, effectiveReconciledItems])
+    if (!activeSummarizeTarget) return null
+    const { selection, preview } = activeSummarizeTarget
+    if (!('placementIds' in selection)) {
+      return { ...preview, onHiddenSelectionIndicesChange: handleCompressionHiddenChange }
+    }
+    const ids = selection.placementIds
+    if (ids.length === 0) return null
+    // Live non-diagnostic rows do not have placement IDs and must never get hidden with an unrelated selection,
+    // while diagnostic rows (error / retry / max-tokens, even when dismissed) may sit between selected blocks.
+    const start = effectiveReconciledItems.findIndex(row => row.kind === 'committed' && row.node.placementId === ids[0])
+    if (start < 0) return null
+    const rowSelectionIndices: (number | null)[] = []
+    let matched = 0
+    let end = start - 1
+    for (let i = start; i < effectiveReconciledItems.length && matched < ids.length; i += 1) {
+      const row = effectiveReconciledItems[i]!
+      if (row.kind === 'committed') {
+        if (row.node.placementId !== ids[matched]) return null
+        rowSelectionIndices.push(matched)
+        matched += 1
+        end = i
+      } else if (isDiagnosticChatNode(row.chatNode)) {
+        rowSelectionIndices.push(null)
+      } else {
+        return null
+      }
+    }
+    if (matched !== ids.length) return null
+    return {
+      ...preview,
+      start,
+      count: end - start + 1,
+      rowSelectionIndices,
+      onHiddenSelectionIndicesChange: handleCompressionHiddenChange,
+    }
+  }, [activeSummarizeTarget, effectiveReconciledItems, handleCompressionHiddenChange])
   useLayoutEffect(() => {
-    const host = summarizeTarget?.preview.host
+    const host = activeSummarizeTarget?.preview.host
     if (host && !host.isConnected) previewFallback.current?.append(host)
-  }, [summarizeTarget, draftPreview])
-  const previewHost = summarizeTarget?.preview.host
+  }, [activeSummarizeTarget, draftPreview])
+  const previewHost = activeSummarizeTarget?.preview.host
   useLayoutEffect(() => () => { previewHost?.remove() }, [previewHost])
 
 
@@ -2122,7 +2589,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       )}
 
       {/* Independent stage-level overlay sticky handle for top-level multi-select ranges */}
-      {rootSelection && summarizeTarget === null && (
+      {rootSelection && activeSummarizeTarget === null && (
         <TempSelectionStickyRail
           stageRef={rootRef}
           scopeKey="root"
@@ -2162,8 +2629,19 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       {/* Strictly ordered top-level reading anchors for ChatViewport.readVisibleTurn() (②) */}
       <div className={css.flowList} data-chat-read-anchors="true">
         <PreviewContext.Provider value={draftPreview?.scopeKey === 'root' ? null : draftPreview}>
-        {previewRows(effectiveReconciledItems.map((item, flowIdx): ReactElement[] => {
+        {(() => {
+          const hasRootPreview = Boolean(
+            draftPreview
+            && draftPreview.scopeKey === 'root'
+            && draftPreview.start >= 0
+            && draftPreview.start + draftPreview.count <= effectiveReconciledItems.length,
+          )
+          let startLeadingFork: ReactElement | null = null
+          const rows = effectiveReconciledItems.map((item, flowIdx): ReactElement[] => {
           if (item.kind === 'live-native') {
+            const liveTruncated = Boolean(
+              draftOverlay.truncatePreview?.truncatedLiveOccurrenceKeys.has(item.occurrenceKey),
+            )
             const readingTurn = turnByOccurrenceKey?.get(item.occurrenceKey)
               ?? turnByOccurrenceKey?.get(item.chatNodeKey)
             if (isDiagnosticChatNode(item.chatNode)) {
@@ -2177,31 +2655,47 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
                   ? '截断提示'
                   : '报错提示'
               return [
-                <DiagnosticBlockRow
+                <div
                   key={item.occurrenceKey}
-                  occurrenceKey={item.occurrenceKey}
-                  dismissKey={dismissKey ?? item.occurrenceKey}
-                  kindLabel={kindLabel}
-                  onDismiss={handleDismissDiagnostic}
+                  className={liveTruncated ? css.blockTruncatePreview : undefined}
+                  data-truncate-preview={liveTruncated ? 'true' : undefined}
                 >
-                  <ChatNodeSeat
-                    {...seatProps}
-                    nodeKey={item.chatNodeKey}
-                    readingTurn={readingTurn}
-                    bypassProcessFolding
-                  />
-                </DiagnosticBlockRow>,
+                  <DiagnosticBlockRow
+                    occurrenceKey={item.occurrenceKey}
+                    dismissKey={dismissKey ?? item.occurrenceKey}
+                    kindLabel={kindLabel}
+                    onDismiss={handleDismissDiagnostic}
+                  >
+                    <ChatNodeSeat
+                      {...seatProps}
+                      nodeKey={item.chatNodeKey}
+                      readingTurn={readingTurn}
+                      bypassProcessFolding
+                    />
+                  </DiagnosticBlockRow>
+                </div>,
               ]
             }
-            return [
+            const seatEl = (
               <ChatNodeSeat
                 {...seatProps}
                 key={item.occurrenceKey}
                 nodeKey={item.chatNodeKey}
                 readingTurn={readingTurn}
                 bypassProcessFolding
-              />,
-            ]
+              />
+            )
+            return liveTruncated
+              ? [
+                  <div
+                    key={item.occurrenceKey}
+                    className={css.blockTruncatePreview}
+                    data-truncate-preview="true"
+                  >
+                    {seatEl}
+                  </div>,
+                ]
+              : [seatEl]
           }
 
           const idx = item.topIndex
@@ -2230,11 +2724,31 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
             item.node.siblings && item.node.siblings.total > 1
               ? (item.node.siblings.parentId ?? '__root__')
               : null
-          const rowElements: ReactElement[] = []
-          if (
+          const draftForkPreview = draftOverlay.forkPreview
+          const matchesExistingFork = Boolean(
             topLevelForkId !== null
-          ) {
-            rowElements.push(
+            && draftForkPreview
+            && (
+              draftForkPreview.forkPlacementId === topLevelForkId
+              || (item.node.placementId !== undefined && draftForkPreview.anchorPlacementId === item.node.placementId)
+            ),
+          )
+          const matchesSyntheticDraftFork = Boolean(
+            topLevelForkId === null
+            && draftForkPreview
+            && !draftForkPreview.afterLast
+            && item.node.placementId !== undefined
+            && draftForkPreview.anchorPlacementId === item.node.placementId,
+          )
+          const isForkTruncated = Boolean(
+            item.node.placementId
+            && draftOverlay.truncatePreview?.truncatedTopPlacementIds.has(item.node.placementId)
+            && !matchesExistingFork
+            && !matchesSyntheticDraftFork,
+          )
+          const rowElements: ReactElement[] = []
+          if (topLevelForkId !== null) {
+            const forkEl = (
               <InlineBranchRow
                 key={`fork:${topLevelForkId}`}
                 forkPlacementId={topLevelForkId}
@@ -2242,9 +2756,48 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
                 activeIndex={item.node.siblings!.activeIndex}
                 forkTitle={item.node.title}
                 disabled={busy || loading}
+                draftBranch={
+                  matchesExistingFork && draftForkPreview
+                    ? { label: draftForkPreview.label, onDismissDraft: dismissDraftFork }
+                    : null
+                }
+                truncatedPreview={isForkTruncated}
                 onSelectTip={handleFallbackSwitchBranch}
-              />,
+              />
             )
+            if (hasRootPreview && draftPreview && flowIdx === draftPreview.start) {
+              startLeadingFork = forkEl
+            } else {
+              rowElements.push(forkEl)
+            }
+          } else if (matchesSyntheticDraftFork && draftForkPreview) {
+            const syntheticForkEl = (
+              <InlineBranchRow
+                key={`draft-fork:${draftForkPreview.forkPlacementId}`}
+                forkPlacementId={draftForkPreview.forkPlacementId}
+                items={[
+                  {
+                    id: item.node.placementId ?? item.occurrenceKey,
+                    nodeId: item.node.nodeId,
+                    title: item.node.title || '原分支',
+                    tipPlacementId: '',
+                  },
+                ]}
+                activeIndex={0}
+                forkTitle={item.node.title}
+                disabled={busy || loading}
+                draftBranch={{
+                  label: draftForkPreview.label,
+                  onDismissDraft: dismissDraftFork,
+                  ephemeralOverlay: !draftForkPreview.persistent,
+                }}
+              />
+            )
+            if (hasRootPreview && draftPreview && flowIdx === draftPreview.start) {
+              startLeadingFork = syntheticForkEl
+            } else {
+              rowElements.push(syntheticForkEl)
+            }
           }
 
           const renderBlock = () => (
@@ -2263,7 +2816,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
                 && item.node.origin?.turn !== undefined
                 && lastAssistantIdxByTurn.get(item.node.origin.turn) === idx
               }
-              editable={editable && !summarizeTarget}
+              editable={editable && !activeSummarizeTarget}
               busy={busy || loading}
               hasClipboard={hasClipboard}
               nodeStore={nodeStore}
@@ -2285,6 +2838,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
               onStartEdit={handleStartEdit}
               onCancelEdit={handleCancelEdit}
               onCommitEdit={handleCommitEdit}
+              onHoverEditAction={handleHoverEditAction}
               selectedPosition={selPos}
               dragSelecting={inDrag}
               jumpFlashing={jumpFlashId !== null && item.node.placementId === jumpFlashId}
@@ -2337,33 +2891,70 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           rowElements.push(windowed ? (
             <WindowedBlock key={itemKey} node={item.node} occurrenceKey={itemKey} index={idx}
               turn={turnByOccurrenceKey?.get(itemKey)} initial={idx >= committedItems.length - 32}
-              retain={editing || jumping || selectionEdge || (!!summarizeTarget && 'ownerPlacementId' in summarizeTarget.selection && pid === summarizeTarget.selection.ownerPlacementId)}>
+              retain={editing || jumping || selectionEdge || (!!activeSummarizeTarget && 'ownerPlacementId' in activeSummarizeTarget.selection && pid === activeSummarizeTarget.selection.ownerPlacementId)}>
               {renderBlock}
             </WindowedBlock>
           ) : renderBlock())
           return rowElements
-        }), 'root', draftPreview).flat()}
+          })
+          return previewRows(rows, 'root', draftPreview, startLeadingFork).flat()
+        })()}
         </PreviewContext.Provider>
 
-        {state.continuations && !windowTruncatedBelow && (
+        {state.continuations && !windowTruncatedBelow ? (
           <InlineBranchRow
             forkPlacementId={state.continuations.parentId ?? '__root__'}
             items={state.continuations.items}
             activeIndex={-1}
             disabled={busy || loading}
+            draftBranch={
+              draftOverlay.forkPreview?.afterLast
+                ? { label: draftOverlay.forkPreview.label, onDismissDraft: dismissDraftFork }
+                : null
+            }
+            truncatedPreview={Boolean(draftOverlay.truncatePreview && !draftOverlay.forkPreview?.afterLast)}
             onSelectTip={handleFallbackSwitchBranch}
           />
-        )}
+        ) : draftOverlay.forkPreview?.afterLast ? (
+          <InlineBranchRow
+            forkPlacementId={draftOverlay.forkPreview.forkPlacementId}
+            items={[
+              {
+                id: '__tail_origin__',
+                nodeId: '__tail_origin__',
+                title: '当前分支末尾',
+                tipPlacementId: '',
+              },
+            ]}
+            activeIndex={0}
+            disabled={busy || loading}
+            draftBranch={{
+              label: draftOverlay.forkPreview.label,
+              onDismissDraft: dismissDraftFork,
+              ephemeralOverlay: true,
+            }}
+          />
+        ) : null}
 
         <div ref={previewFallback} style={{ display: 'contents' }} />
-        {summarizeTarget && createPortal(
-          <InlineCompressEditor sessionId={sessionId} busy={busy} selection={summarizeTarget.selection}
-            revision={summarizeTarget.baseRevision} currentRevision={state.revision}
-            onPreview={updatePreview} onCancel={cancelCompression}
+        {activeSummarizeTarget && createPortal(
+          <InlineCompressEditor sessionId={sessionId} busy={busy} selection={activeSummarizeTarget.selection}
+            revision={activeSummarizeTarget.baseRevision} currentRevision={state.revision}
+            draftReaderRef={compressDraftReaderRef}
+            onPreview={updatePreview}
+            onBranchImpactChange={setCompressionBranchImpact}
+            onHoverBranchCompress={handleHoverBranchCompress}
+            onCancel={cancelCompression}
             onConfirm={async (summaryTitle, summaryText, crossBranchStrategy, expectedRevision) => {
-              const res = await applyOp({ type: 'group.compress', ...summarizeTarget.selection, summaryTitle, summaryText, crossBranchStrategy }, { expectedRevision })
-              if (res) setSummarizeTarget(null)
-            }} />, summarizeTarget.preview.host
+              const res = await applyOp({ type: 'group.compress', ...activeSummarizeTarget.selection, summaryTitle, summaryText, crossBranchStrategy }, { expectedRevision })
+              if (res) {
+                setSummarizeTarget(null)
+                setCompressionHiddenIndices(null)
+                setCompressionBranchImpact(null)
+                setEphemeralIntent((prev) => (prev?.source === 'compression' ? null : prev))
+                compressDraftReaderRef.current = null
+              }
+            }} />, activeSummarizeTarget.preview.host
         )}
         {/* Shared native pending echoes and running status tail */}
         {pendingInputs.map((item) =>

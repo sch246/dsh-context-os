@@ -1,9 +1,11 @@
 /**
  * Pure topology model builder for the Phase 5-R2 2D Branch-Dot & User-Bar Right Rail.
  */
+import type { DraftOverlayState, DraftUserInsertion } from './highlight.ts'
+import { EMPTY_DRAFT_OVERLAY, isNestedPathTruncated } from './highlight.ts'
 import type { TurnRailItem } from './host-kit.tsx'
 import type { ReconciledFlowItem } from './reconcile-step.ts'
-import type { ChainNodeView, SiblingOption } from './types.ts'
+import type { ChainNodeView, ChildStepRef, SiblingOption } from './types.ts'
 
 export interface RailAtomSpan {
   readonly occurrenceKeys: readonly string[]
@@ -22,7 +24,22 @@ export interface RailBarAtom {
   readonly previewPrompt: string
   readonly previewResponse: string
   readonly span: RailAtomSpan
+  readonly isDraft?: boolean
+  readonly draftEditKey?: string
+  readonly isTruncated?: boolean
 }
+
+export interface RailDraftForkAtom {
+  readonly kind: 'draft-fork'
+  readonly id: string
+  readonly topoOrder: number
+  readonly forkPlacementId: string
+  readonly forkTitle: string
+  readonly label: string
+  readonly anchorOccurrenceKey?: string
+}
+
+export type RailSegmentEntry = RailBarAtom | RailDraftForkAtom
 
 export interface RailForkAtom {
   readonly kind: 'fork'
@@ -34,18 +51,22 @@ export interface RailForkAtom {
   readonly activeIndex: number
   readonly anchorOccurrenceKey: string
   readonly span: RailAtomSpan
+  readonly hasDraftBranch?: boolean
+  readonly draftBranchLabel?: string
+  readonly isTruncated?: boolean
 }
 
-export type RailAtom = RailBarAtom | RailForkAtom
+export type RailAtom = RailBarAtom | RailForkAtom | RailDraftForkAtom
 
 /**
- * Segment of user bars strictly between `forks[index - 1]` and `forks[index]`.
+ * Segment of user bars (plus optional ephemeral draft-fork slot) strictly between `forks[index - 1]` and `forks[index]`.
  * Always has `segments.length === forks.length + 1` (may contain 0 bars).
  */
 export interface RailSegmentModel {
   readonly id: string
   readonly index: number
   readonly bars: readonly RailBarAtom[]
+  readonly entries: readonly RailSegmentEntry[]
   readonly spanOccurrenceKeys: readonly string[]
   readonly spanPlacementIds: readonly string[]
 }
@@ -61,6 +82,7 @@ export interface AccordionRailModel {
   readonly endTopoOrderByPlacementId: ReadonlyMap<string, number>
   readonly totalBars: number
   readonly totalForks: number
+  readonly hasDraftFork: boolean
   /** Maximum single-side sibling wing count across all forks (for minimal rail width). */
   readonly maxForkWing: number
   /** Stable signature of the active branch path (used for transition detection & scroll memory). */
@@ -84,6 +106,9 @@ interface MutableBarAtom {
   readonly previewPrompt: string
   previewResponse: string
   readonly span: MutableSpan
+  readonly isDraft?: boolean
+  readonly draftEditKey?: string
+  readonly isTruncated?: boolean
 }
 
 interface MutableForkAtom {
@@ -96,9 +121,13 @@ interface MutableForkAtom {
   readonly activeIndex: number
   readonly anchorOccurrenceKey: string
   readonly span: MutableSpan
+  readonly hasDraftBranch?: boolean
+  readonly draftBranchLabel?: string
+  readonly isTruncated?: boolean
 }
 
-type MutableAtom = MutableBarAtom | MutableForkAtom
+type MutableSegmentEntry = MutableBarAtom | RailDraftForkAtom
+type MutableAtom = MutableBarAtom | MutableForkAtom | RailDraftForkAtom
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>()
 
@@ -146,17 +175,24 @@ function addUnique(list: string[], value: string | undefined): void {
   if (value && !list.includes(value)) list.push(value)
 }
 
+function containerPathKey(ownerPlacementId: string, path: readonly ChildStepRef[]): string {
+  if (path.length === 0) return ownerPlacementId
+  return `${ownerPlacementId}/${path.map((s) => `${s.index}:${s.expectedNodeId}`).join('/')}`
+}
+
 export function buildAccordionRailModel(input: {
   readonly reconciledItems: readonly ReconciledFlowItem[]
   readonly turnByOccurrenceKey?: ReadonlyMap<string, number>
   readonly nativeRailItems?: readonly TurnRailItem[]
   readonly visibleUsers?: ReadonlySet<string>
+  readonly draftOverlay?: DraftOverlayState
 }): AccordionRailModel {
   const {
     reconciledItems,
     turnByOccurrenceKey,
     nativeRailItems,
     visibleUsers = EMPTY_STRING_SET,
+    draftOverlay = EMPTY_DRAFT_OVERLAY,
   } = input
 
   const nativeByTurn = new Map<number, TurnRailItem>()
@@ -164,9 +200,35 @@ export function buildAccordionRailModel(input: {
     nativeByTurn.set(item.turn, item)
   }
 
+  const topDraftInsertionsByAfter = new Map<string | null, DraftUserInsertion[]>()
+  const groupDraftInsertionsByContainer = new Map<string, Map<number, DraftUserInsertion[]>>()
+  for (const ins of draftOverlay.draftUserInsertions) {
+    if (ins.kind === 'topSeam') {
+      const afterId = ins.afterPlacementId ?? null
+      const list = topDraftInsertionsByAfter.get(afterId)
+      if (list) list.push(ins)
+      else topDraftInsertionsByAfter.set(afterId, [ins])
+    } else if (ins.kind === 'groupSeam' && ins.ownerPlacementId !== undefined && ins.targetIndex !== undefined) {
+      const cKey = containerPathKey(ins.ownerPlacementId, ins.containerPath ?? [])
+      let byIdx = groupDraftInsertionsByContainer.get(cKey)
+      if (!byIdx) {
+        byIdx = new Map()
+        groupDraftInsertionsByContainer.set(cKey, byIdx)
+      }
+      const list = byIdx.get(ins.targetIndex)
+      if (list) list.push(ins)
+      else byIdx.set(ins.targetIndex, [ins])
+    }
+  }
+
+  const compressionHidden = draftOverlay.compressionHidden
+  const forkPreview = draftOverlay.forkPreview
+  const truncatePreview = draftOverlay.truncatePreview
+
   const atoms: MutableAtom[] = []
   const forks: MutableForkAtom[] = []
   const segmentBars: MutableBarAtom[][] = [[]]
+  const segmentEntries: MutableSegmentEntry[][] = [[]]
   const topoOrderByOccurrenceKey = new Map<string, number>()
   const topoOrderByPlacementId = new Map<string, number>()
   const endTopoOrderByOccurrenceKey = new Map<string, number>()
@@ -182,20 +244,59 @@ export function buildAccordionRailModel(input: {
   }
 
   /** Most recent rail atom whose span absorbs subsequent non-atom flow blocks until the next atom. */
-  let activeSpanAtom: MutableAtom | null = null
+  let activeSpanAtom: MutableBarAtom | MutableForkAtom | null = null
+  let placedDraftFork = false
 
   const pushBar = (bar: MutableBarAtom): void => {
     atoms.push(bar)
     segmentBars[segmentBars.length - 1]!.push(bar)
+    segmentEntries[segmentEntries.length - 1]!.push(bar)
     activeSpanAtom = bar
+  }
+
+  const pushDraftUserBars = (insertions: readonly DraftUserInsertion[] | undefined): void => {
+    if (!insertions || insertions.length === 0) return
+    for (const ins of insertions) {
+      const label = ins.label || '新用户消息（草稿）'
+      pushBar({
+        kind: 'bar',
+        id: `draft-bar:${ins.id}`,
+        topoOrder: allocTopo(),
+        anchorOccurrenceKey: `draft:${ins.id}`,
+        label,
+        previewPrompt: label,
+        previewResponse: '未保存草稿',
+        span: { occurrenceKeys: [], placementIds: [], forkPlacementIds: [] },
+        isDraft: true,
+        draftEditKey: ins.id,
+      })
+    }
+  }
+
+  const pushDraftForkSlot = (anchorOccurrenceKey: string | undefined, forkTitle: string): void => {
+    if (!forkPreview || placedDraftFork) return
+    placedDraftFork = true
+    const entry: RailDraftForkAtom = {
+      kind: 'draft-fork',
+      id: `draft-fork:${forkPreview.forkPlacementId}`,
+      topoOrder: allocTopo(),
+      forkPlacementId: forkPreview.forkPlacementId,
+      forkTitle,
+      label: forkPreview.label,
+      ...(anchorOccurrenceKey !== undefined ? { anchorOccurrenceKey } : {}),
+    }
+    atoms.push(entry)
+    segmentEntries[segmentEntries.length - 1]!.push(entry)
   }
 
   const pushFork = (fork: MutableForkAtom): void => {
     if (seenForkIds.has(fork.forkPlacementId)) return
     seenForkIds.add(fork.forkPlacementId)
+    if (fork.hasDraftBranch) placedDraftFork = true
     atoms.push(fork)
     forks.push(fork)
     segmentBars.push([])
+    segmentEntries.push([])
     activeSpanAtom = fork
   }
 
@@ -217,46 +318,98 @@ export function buildAccordionRailModel(input: {
   }
 
   // Only mounted group children contribute bars. The path disambiguates repeated nodes.
-  const appendUsers = (parent: ChainNodeView, key: string): void => {
-    parent.children?.forEach((child, index) => {
+  const appendUsers = (
+    parent: ChainNodeView,
+    key: string,
+    ownerPlacementId: string | undefined,
+    containerPath: readonly ChildStepRef[],
+    ownerTruncated: boolean,
+  ): void => {
+    const children = parent.children ?? []
+    const insMap = ownerPlacementId ? groupDraftInsertionsByContainer.get(containerPathKey(ownerPlacementId, containerPath)) : undefined
+    children.forEach((child, index) => {
+      pushDraftUserBars(insMap?.get(index))
       const occurrenceKey = `${key}/c${index}:${child.nodeId}`
-      if (child.kind === 'container') appendUsers(child, occurrenceKey)
+      const nextPath: readonly ChildStepRef[] = [...containerPath, { index, expectedNodeId: child.nodeId }]
+      if (child.kind === 'container') {
+        appendUsers(child, occurrenceKey, ownerPlacementId, nextPath, ownerTruncated)
+      }
       if (child.kind !== 'user' || !visibleUsers.has(occurrenceKey)) return
+      if (compressionHidden?.hiddenOccurrenceKeys.has(occurrenceKey)) return
       const prompt = nodeSnippet(child) || '用户消息'
+      const isTruncated = ownerTruncated
+        || Boolean(truncatePreview?.nestedCut && isNestedPathTruncated(truncatePreview.nestedCut, ownerPlacementId, nextPath, false))
       pushBar({
-        kind: 'bar', id: `bar:${occurrenceKey}`, topoOrder: allocTopo(), anchorOccurrenceKey: occurrenceKey,
-        label: prompt, previewPrompt: prompt, previewResponse: '',
+        kind: 'bar',
+        id: `bar:${occurrenceKey}`,
+        topoOrder: allocTopo(),
+        anchorOccurrenceKey: occurrenceKey,
+        label: prompt,
+        previewPrompt: prompt,
+        previewResponse: '',
         span: { occurrenceKeys: [occurrenceKey], placementIds: [], forkPlacementIds: [] },
+        ...(isTruncated ? { isTruncated: true } : {}),
       })
     })
+    pushDraftUserBars(insMap?.get(children.length))
   }
+
+  let prevCommittedPlacementId: string | null = null
+  let sawAnyCommitted = false
 
   for (const item of reconciledItems) {
     if (item.kind === 'committed') {
       const node = item.node
       const turn = turnByOccurrenceKey?.get(item.occurrenceKey) ?? node.origin?.turn
       const nativeTurnInfo = turn !== undefined ? nativeByTurn.get(turn) : undefined
+      const isTopTruncated = Boolean(
+        node.placementId && truncatePreview?.truncatedTopPlacementIds.has(node.placementId),
+      )
 
-      if (node.siblings && node.siblings.total > 1) {
-        const forkPlacementId = node.siblings.parentId ?? '__root__'
-        const activeSib = node.siblings.items[node.siblings.activeIndex]
-        branchSigParts.push(`${forkPlacementId}:${activeSib?.id ?? node.siblings.activeIndex}`)
+      const hasRealFork = Boolean(node.siblings && node.siblings.total > 1)
+      const forkPlacementId = hasRealFork ? (node.siblings!.parentId ?? '__root__') : null
+      const matchesDraftForkHere = Boolean(
+        forkPreview
+        && !placedDraftFork
+        && (
+          (forkPlacementId !== null && forkPreview.forkPlacementId === forkPlacementId)
+          || (node.placementId !== undefined && forkPreview.anchorPlacementId === node.placementId)
+        ),
+      )
+
+      if (hasRealFork && forkPlacementId !== null) {
+        const activeSib = node.siblings!.items[node.siblings!.activeIndex]
+        branchSigParts.push(`${forkPlacementId}:${activeSib?.id ?? node.siblings!.activeIndex}`)
+        const isForkTruncated = isTopTruncated && !matchesDraftForkHere
         pushFork({
           kind: 'fork',
           id: `fork:${forkPlacementId}`,
           topoOrder: allocTopo(),
           forkPlacementId,
           forkTitle: node.title || '分叉点',
-          items: node.siblings.items,
-          activeIndex: node.siblings.activeIndex,
+          items: node.siblings!.items,
+          activeIndex: node.siblings!.activeIndex,
           anchorOccurrenceKey: item.occurrenceKey,
           span: {
             occurrenceKeys: [],
             placementIds: [],
             forkPlacementIds: [forkPlacementId],
           },
+          ...(matchesDraftForkHere && forkPreview
+            ? { hasDraftBranch: true, draftBranchLabel: forkPreview.label }
+            : {}),
+          ...(isForkTruncated ? { isTruncated: true } : {}),
         })
+      } else if (matchesDraftForkHere) {
+        pushDraftForkSlot(item.occurrenceKey, node.title || '分叉点')
       }
+
+      // Inject any top-level seam draft user bar right before this committed block (after its leading fork row).
+      pushDraftUserBars(topDraftInsertionsByAfter.get(prevCommittedPlacementId))
+      topDraftInsertionsByAfter.delete(prevCommittedPlacementId)
+
+      sawAnyCommitted = true
+      if (node.placementId) prevCommittedPlacementId = node.placementId
 
       const itemStartTopo = allocTopo()
       topoOrderByOccurrenceKey.set(item.occurrenceKey, itemStartTopo)
@@ -264,25 +417,38 @@ export function buildAccordionRailModel(input: {
         topoOrderByPlacementId.set(node.placementId, itemStartTopo)
       }
 
-      // Expanded top-level user message -> horizontal black bar atom
+      const isHiddenByCompression = Boolean(
+        compressionHidden
+        && (
+          (node.placementId !== undefined && compressionHidden.hiddenPlacementIds.has(node.placementId))
+          || compressionHidden.hiddenOccurrenceKeys.has(item.occurrenceKey)
+        ),
+      )
+
+      // Expanded top-level user message -> horizontal bar atom (unless hidden inside collapsed compression preview)
       if (node.kind === 'user') {
-        const promptText = nodeSnippet(node) || nativeTurnInfo?.prompt || '用户消息'
-        pushBar({
-          kind: 'bar',
-          id: `bar:${item.occurrenceKey}`,
-          topoOrder: allocTopo(),
-          anchorOccurrenceKey: item.occurrenceKey,
-          ...(node.placementId ? { placementId: node.placementId } : {}),
-          ...(turn !== undefined ? { turn } : {}),
-          label: promptText,
-          previewPrompt: promptText,
-          previewResponse: nativeTurnInfo?.response || '',
-          span: {
-            occurrenceKeys: [item.occurrenceKey],
-            placementIds: node.placementId ? [node.placementId] : [],
-            forkPlacementIds: [],
-          },
-        })
+        if (!isHiddenByCompression) {
+          const promptText = nodeSnippet(node) || nativeTurnInfo?.prompt || '用户消息'
+          pushBar({
+            kind: 'bar',
+            id: `bar:${item.occurrenceKey}`,
+            topoOrder: allocTopo(),
+            anchorOccurrenceKey: item.occurrenceKey,
+            ...(node.placementId ? { placementId: node.placementId } : {}),
+            ...(turn !== undefined ? { turn } : {}),
+            label: promptText,
+            previewPrompt: promptText,
+            previewResponse: nativeTurnInfo?.response || '',
+            span: {
+              occurrenceKeys: [item.occurrenceKey],
+              placementIds: node.placementId ? [node.placementId] : [],
+              forkPlacementIds: [],
+            },
+            ...(isTopTruncated ? { isTruncated: true } : {}),
+          })
+        } else {
+          attachBlockToActiveSpan(item.occurrenceKey, node.placementId, undefined)
+        }
         const endTopo = allocTopo()
         endTopoOrderByOccurrenceKey.set(item.occurrenceKey, endTopo)
         if (node.placementId) endTopoOrderByPlacementId.set(node.placementId, endTopo)
@@ -296,7 +462,14 @@ export function buildAccordionRailModel(input: {
           ? nodeSnippet(node)
           : (nativeTurnInfo?.response || undefined)
       attachBlockToActiveSpan(item.occurrenceKey, node.placementId, respSnippet)
-      if (node.children && visibleUsers.size) appendUsers(node, item.occurrenceKey)
+      if (!isHiddenByCompression && node.kind === 'container') {
+        const hasGroupDraft = Boolean(
+          node.placementId && Array.from(groupDraftInsertionsByContainer.keys()).some(k => k === node.placementId || k.startsWith(`${node.placementId}/`)),
+        )
+        if ((node.children && visibleUsers.size) || hasGroupDraft) {
+          appendUsers(node, item.occurrenceKey, node.placementId, [], isTopTruncated)
+        }
+      }
       const endTopo = allocTopo()
       endTopoOrderByOccurrenceKey.set(item.occurrenceKey, endTopo)
       if (node.placementId) endTopoOrderByPlacementId.set(node.placementId, endTopo)
@@ -309,6 +482,7 @@ export function buildAccordionRailModel(input: {
     const turn = turnByOccurrenceKey?.get(item.occurrenceKey)
     const nativeTurnInfo = turn !== undefined ? nativeByTurn.get(turn) : undefined
     const isLiveUser = item.chatNode.kind === 'user' || item.chatNode.kind === 'steering'
+    const isLiveTruncated = Boolean(truncatePreview?.truncatedLiveOccurrenceKeys.has(item.occurrenceKey))
 
     if (isLiveUser) {
       const promptText = extractLiveText(item.chatNode) || nativeTurnInfo?.prompt || '用户消息'
@@ -326,6 +500,7 @@ export function buildAccordionRailModel(input: {
           placementIds: [],
           forkPlacementIds: [],
         },
+        ...(isLiveTruncated ? { isTruncated: true } : {}),
       })
     } else {
       const respSnippet =
@@ -337,8 +512,21 @@ export function buildAccordionRailModel(input: {
     endTopoOrderByOccurrenceKey.set(item.occurrenceKey, allocTopo())
   }
 
+  // Tail seam draft fork & tail seam draft user bar (after the very last committed item, or in an empty chain)
+  if (forkPreview?.afterLast && !placedDraftFork) {
+    pushDraftForkSlot(undefined, '分叉点')
+  }
+  if (sawAnyCommitted) {
+    pushDraftUserBars(topDraftInsertionsByAfter.get(prevCommittedPlacementId))
+    topDraftInsertionsByAfter.delete(prevCommittedPlacementId)
+  } else {
+    pushDraftUserBars(topDraftInsertionsByAfter.get(null))
+    topDraftInsertionsByAfter.delete(null)
+  }
+
   // Finalize segments (strictly `forks.length + 1`)
   const segments: RailSegmentModel[] = segmentBars.map((bars, index) => {
+    const entries = segmentEntries[index] ?? bars
     const spanOccurrenceKeys: string[] = []
     const spanPlacementIds: string[] = []
     for (const bar of bars) {
@@ -349,6 +537,7 @@ export function buildAccordionRailModel(input: {
       id: `seg:${index}`,
       index,
       bars,
+      entries,
       spanOccurrenceKeys,
       spanPlacementIds,
     }
@@ -356,10 +545,17 @@ export function buildAccordionRailModel(input: {
 
   let maxForkWing = 0
   let totalBars = 0
-  for (const seg of segments) totalBars += seg.bars.length
+  let hasDraftFork = placedDraftFork
+  for (const seg of segments) {
+    totalBars += seg.bars.length
+    if (!hasDraftFork && seg.entries.some((e) => e.kind === 'draft-fork')) hasDraftFork = true
+  }
+  if (hasDraftFork) maxForkWing = Math.max(maxForkWing, 1)
   for (const fork of forks) {
-    const leftWing = Math.max(0, fork.activeIndex)
-    const rightWing = Math.max(0, fork.items.length - 1 - fork.activeIndex)
+    const totalCount = fork.items.length + (fork.hasDraftBranch ? 1 : 0)
+    const visualIdx = fork.hasDraftBranch ? fork.items.length : fork.activeIndex
+    const leftWing = Math.max(0, visualIdx)
+    const rightWing = Math.max(0, totalCount - 1 - visualIdx)
     const wing = Math.max(leftWing, rightWing)
     if (wing > maxForkWing) maxForkWing = wing
   }
@@ -374,6 +570,7 @@ export function buildAccordionRailModel(input: {
     endTopoOrderByPlacementId,
     totalBars,
     totalForks: forks.length,
+    hasDraftFork,
     maxForkWing,
     branchSignature: branchSigParts.join('|') || 'main',
   }

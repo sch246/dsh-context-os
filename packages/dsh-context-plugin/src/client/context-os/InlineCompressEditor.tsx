@@ -4,12 +4,19 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type MutableRefObject,
   type ReactElement,
 } from 'react'
 import {
   IconDataOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { ContextOsApiError, fetchSummaryModel, requestContextualSummary, stripResidualTitleHeader, type SummaryModelSelection } from './api.ts'
+import {
+  EMPTY_COMPRESSION_DRAFT,
+  shouldConfirmOverwriteGeneratedFields,
+  type CompressionDraftSnapshot,
+} from './draft-compare.ts'
+import { ThinkingDisclosure } from './ThinkingDisclosure.tsx'
 import css from './ContextOS.module.css'
 import type { ContextOsErrorDiagnostics, ChildStepRef } from './types.ts'
 import { previewCompression } from './api.ts'
@@ -80,18 +87,44 @@ function toCompressErrorInfo(err: unknown, defaultRetryable: boolean): CompressE
   }
 }
 
+export type CompressionBranchImpact = {
+  readonly kind: 'none' | 'end' | 'middle'
+  readonly affectedBranchCount: number
+}
+
+export type CompressionDraftReader = () => {
+  readonly current: CompressionDraftSnapshot
+  readonly baseline: CompressionDraftSnapshot
+  readonly generating: boolean
+}
+
 interface InlineCompressEditorProps {
   sessionId: string
   selection: CompressionSelection
   revision: number
   currentRevision: number
   busy: boolean
+  draftReaderRef?: MutableRefObject<CompressionDraftReader | null>
   onPreview?: (indices: readonly number[] | undefined, revision: number) => void
+  onBranchImpactChange?: (impact: CompressionBranchImpact | null) => void
+  onHoverBranchCompress?: (hovering: boolean) => void
   onCancel: () => void
   onConfirm: (title: string, text: string, strategy: CompressionStrategy, revision: number) => Promise<void>
 }
 
-export function InlineCompressEditor({ sessionId, selection, revision, currentRevision, busy: externalBusy, onPreview, onCancel, onConfirm }: InlineCompressEditorProps): ReactElement {
+export function InlineCompressEditor({
+  sessionId,
+  selection,
+  revision,
+  currentRevision,
+  busy: externalBusy,
+  draftReaderRef,
+  onPreview,
+  onBranchImpactChange,
+  onHoverBranchCompress,
+  onCancel,
+  onConfirm,
+}: InlineCompressEditorProps): ReactElement {
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof previewCompression>> | null>(null)
   const [request, setRequest] = useState({ revision })
   const [instruction, setInstruction] = useState('')
@@ -101,6 +134,17 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<CompressErrorInfo | null>(null)
   const [aiStatus, setAiStatus] = useState<string | null>(null)
+  const [reasoningText, setReasoningText] = useState('')
+  const [hasBodyOutput, setHasBodyOutput] = useState(false)
+  const initialBaselineRef = useRef<CompressionDraftSnapshot>(EMPTY_COMPRESSION_DRAFT)
+  const latestStateRef = useRef<{ current: CompressionDraftSnapshot; generating: boolean }>({
+    current: EMPTY_COMPRESSION_DRAFT,
+    generating: false,
+  })
+  latestStateRef.current = {
+    current: { title, summaryText, instruction },
+    generating,
+  }
 
   const [modelSelection, setModelSelection] = useState<SummaryModelSelection | null>(null)
   const [modelStatus, setModelStatus] = useState('正在读取模型…')
@@ -151,16 +195,51 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
   }, [preview, stale, onPreview, request.revision])
   const busy = generating || submitting || externalBusy || stale || !preview?.frozenCount
   const impact = preview?.branchImpact
+  if (draftReaderRef) {
+    draftReaderRef.current = () => ({
+      current: latestStateRef.current.current,
+      baseline: initialBaselineRef.current,
+      generating: latestStateRef.current.generating,
+    })
+  }
+
+  useEffect(() => {
+    onBranchImpactChange?.(stale ? null : (impact ?? null))
+  }, [impact, stale, onBranchImpactChange])
+
+  useEffect(() => () => {
+    if (draftReaderRef) draftReaderRef.current = null
+    onBranchImpactChange?.(null)
+    onHoverBranchCompress?.(false)
+  }, [draftReaderRef, onBranchImpactChange, onHoverBranchCompress])
+
+  useEffect(() => {
+    if (!impact || impact.kind === 'none') {
+      onHoverBranchCompress?.(false)
+    }
+  }, [impact, onHoverBranchCompress])
   useEffect(() => { if (stale && generationRef.current) stopGeneration() }, [stale, stopGeneration])
 
   const handleGenerate = useCallback(async (): Promise<void> => {
     if (busy || generationRef.current || selectedCount === 0) return
+    const baseline = initialBaselineRef.current
+    if (
+      shouldConfirmOverwriteGeneratedFields(
+        { title, summaryText },
+        { title: baseline.title, summaryText: baseline.summaryText },
+      )
+    ) {
+      const confirmed = window.confirm('当前摘要草稿已有未保存修改，自动生成将覆盖当前标题与正文草稿。确定继续生成吗？')
+      if (!confirmed) return
+    }
     previewRef.current?.abort()
     const controller = new AbortController()
     generationRef.current = controller
     setGenerating(true)
     setError(null)
     setAiStatus(null)
+    setReasoningText('')
+    setHasBodyOutput(false)
     try {
       const draft = `请生成用于修改上下文的摘要。编辑框结构与当前草稿（仅供参考，遵守选区范围和输出格式）\n${JSON.stringify({ title, summaryText })}`
       const trimmedInstruction = [instruction.trim(), draft].filter(Boolean).join('\n')
@@ -172,10 +251,17 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
           setModelSelection(selection)
           setModelUsed(true)
         },
+        onReasoning: (delta) => {
+          if (controller.signal.aborted || !mountedRef.current) return
+          setReasoningText((prev) => prev + delta)
+        },
         onUpdate: (draft) => {
           if (controller.signal.aborted || !mountedRef.current) return
           setTitle(draft.suggestedTitle)
-          if (draft.summaryText) setSummaryText(draft.summaryText)
+          if (draft.summaryText) {
+            setHasBodyOutput(true)
+            setSummaryText(draft.summaryText)
+          }
         },
       })
       if (!mountedRef.current || controller.signal.aborted) return
@@ -262,22 +348,34 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
           >
             取消
           </button>
-          <button
-            type="button"
-            className={`${css.btn} ${css.btnSm} ${css.btnPrimary}`}
-            disabled={busy || selectedCount === 0 || !effectiveSummaryText}
-            onClick={() => void handleConfirm(impact?.kind === 'none' ? 'requireConfirm' : 'branchAndCompress')}
+          <span
+            style={{ display: 'inline-flex' }}
+            onMouseEnter={() => {
+              if (impact && impact.kind !== 'none') onHoverBranchCompress?.(true)
+            }}
+            onMouseLeave={() => onHoverBranchCompress?.(false)}
           >
-            {impact && impact.kind !== 'none' ? '分支后压缩' : '确认压缩'}
-          </button>
+            <button
+              type="button"
+              className={`${css.btn} ${css.btnSm} ${css.btnPrimary}`}
+              disabled={busy || selectedCount === 0 || !effectiveSummaryText}
+              onFocus={() => {
+                if (impact && impact.kind !== 'none') onHoverBranchCompress?.(true)
+              }}
+              onBlur={() => onHoverBranchCompress?.(false)}
+              onClick={() => {
+                onHoverBranchCompress?.(false)
+                void handleConfirm(impact?.kind === 'none' ? 'requireConfirm' : 'branchAndCompress')
+              }}
+            >
+              {impact && impact.kind !== 'none' ? '分支后压缩' : '确认压缩'}
+            </button>
+          </span>
           {impact?.kind === 'end' && <button type="button" className={`${css.btn} ${css.btnDanger}`}
             disabled={busy || !effectiveSummaryText} onClick={() => void handleConfirm('forceCompress')}>强制压缩</button>}
         </div>
       </div>
 
-      {impact && impact.kind !== 'none' && <div role="status">
-        分支后压缩会保留原路径并切换到新分支。{impact.kind === 'middle' ? '选区中间有分叉，不能强制压缩。' : `强制压缩会影响 ${impact.affectedBranchCount} 条分支。`}
-      </div>}
       {preview?.warnings.map((warning, i) => <div key={i}>{warning}</div>)}
       {preview?.frozenCount === 0 && <div>没有可以冻结的成员</div>}
       {(stale || error) && <div>
@@ -300,7 +398,7 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
           value={summaryText}
           disabled={submitting}
           aria-label="摘要正文"
-          placeholder="输入摘要，或点击上方自动生成..."
+          placeholder="输入摘要，或点击下方自动生成..."
           onChange={(e) => setSummaryText(e.target.value)}
         />
       </div>
@@ -337,6 +435,9 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
           </span>
           {aiStatus && <span className={css.summarizeAiStatus}>{aiStatus}</span>}
         </div>
+        {reasoningText && (
+          <ThinkingDisclosure text={reasoningText} active={generating && !hasBodyOutput} />
+        )}
       </div>
 
       {error && (

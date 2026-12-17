@@ -862,12 +862,18 @@ export class DshContextManager {
     // Finish the read transaction before starting any asynchronous work.
     const { sourceRevision, messages } = store.runInReadSnapshot(() => this.readAsk(store, input, selection))
     const signal = input.signal ?? new AbortController().signal
-    const { text, finishReason, usage } = await collectLlmTextStream(runtime.streamLlm({
+    const { text, reasoning, finishReason, usage } = await collectLlmTextStream(runtime.streamLlm({
       ...selection, ...isolatedTurn(sessionId), messages, signal,
       ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
-    }))
+    }), undefined, input.onText, input.onReasoning)
     signal.throwIfAborted()
-    return { sourceRevision, text, ...(finishReason && { finishReason }), ...(usage && { usage }) }
+    return {
+      sourceRevision,
+      text,
+      ...(reasoning ? { reasoning } : {}),
+      ...(finishReason && { finishReason }),
+      ...(usage && { usage }),
+    }
   }
 
   private readAsk(store: ContextWorkspaceStore, input: ContextAskInput, fallbackModel: { provider: string; model: string }) {
@@ -940,7 +946,7 @@ export class DshContextManager {
 
     const retained = entries.flatMap(entry => entry.kind === 'placement' && !targetSet.has(entry.placementId) ? [entry.placementId] : [])
     const collected = await this.ask({
-      sessionId, expectedRevision, signal: input.signal, maxTokens: 4096,
+      sessionId, expectedRevision, signal: input.signal,
       prompt: this.summaryPrompt(),
       map: { mode: 'compact', annotations: [
         { label: 'REMOVE', placementIds: plan.frozenPlacementIds },

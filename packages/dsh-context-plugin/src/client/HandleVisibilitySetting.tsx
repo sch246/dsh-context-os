@@ -2,6 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { useSyncExternalStore, type ReactElement } from 'react'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { DefaultPinSettingsProps } from './DefaultPinSettings.tsx'
+import { SettingMenu } from './SettingMenu.tsx'
 import css from './ContextSettings.module.css'
 
 export type SupplementalHandleVisibility = 'hover' | 'always'
@@ -62,26 +63,10 @@ export function RailJumpAlignSetting({ t }: {
       {t('railJumpAlign')}
       <p className={css.hint}>{t('railJumpAlignHint')}</p>
     </div>
-    <div className={css.segmented} role="radiogroup" aria-label={t('railJumpAlign')}>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={align === 'top'}
-        className={`${css.segmentBtn} ${align === 'top' ? css.segmentBtnActive : ''}`}
-        onClick={() => railJumpAlignPreference.set('top')}
-      >
-        {t('railJumpAlignTop')}
-      </button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={align === 'bottom-center'}
-        className={`${css.segmentBtn} ${align === 'bottom-center' ? css.segmentBtnActive : ''}`}
-        onClick={() => railJumpAlignPreference.set('bottom-center')}
-      >
-        {t('railJumpAlignBottomCenter')}
-      </button>
-    </div>
+    <SettingMenu<RailJumpAlign> label={t('railJumpAlign')} value={align} items={[
+      { id: 'top', label: t('railJumpAlignTop') },
+      { id: 'bottom-center', label: t('railJumpAlignBottomCenter') },
+    ]} onChange={next => railJumpAlignPreference.set(next)} />
   </div>
 }
 
