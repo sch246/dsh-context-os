@@ -22,7 +22,8 @@ import type {
 
 export interface UseContextStateOptions {
   readonly reading?: ReadingMemory
-  readonly beforePageCommit?: (state: WorkspaceViewState) => void
+  readonly beforePageCommit?: (current: WorkspaceViewState, incoming: WorkspaceViewState) => void
+  readonly isFollowingBottom?: () => boolean
   readonly sessionId: string
   readonly running: boolean
   readonly blank?: boolean | undefined
@@ -136,6 +137,7 @@ function readPendingJumpFromEvent(event: Event): PendingContextJump | null {
 export function useContextState({
   reading,
   beforePageCommit,
+  isFollowingBottom,
   sessionId,
   running,
   blank,
@@ -223,7 +225,7 @@ export function useContextState({
       }
 
       if (current && (current.chatWindow || incoming.chatWindow)
-        && current.chain[0]?.placementId !== incoming.chain[0]?.placementId) beforePageCommit?.(current)
+        && current.chain[0]?.placementId !== incoming.chain[0]?.placementId) beforePageCommit?.(current, incoming)
       appliedGenRef.current = reqGen !== undefined ? Math.max(appliedGenRef.current, reqGen) : ++requestGenRef.current
       stateRef.current = incoming
       writeCachedSessionState(incoming)
@@ -354,8 +356,9 @@ export function useContextState({
     try {
       const jump = jumpRef.current?.sessionId === reqSessionId ? jumpRef.current : readPendingContextJump()
       const target = jump?.sessionId === reqSessionId ? jump.placementId : undefined
-      const memory = reading?.read(reqSessionId, hasLiveState ? branchSignature(stateRef.current!) : undefined)
-      const hint = target ?? (memory?.atBottom ? undefined : memory?.anchorPlacementId ?? undefined)
+      const followingBottom = hasLiveState && Boolean(isFollowingBottom?.())
+      const memory = followingBottom ? undefined : reading?.read(reqSessionId, hasLiveState ? branchSignature(stateRef.current!) : undefined)
+      const hint = target ?? (followingBottom || memory?.atBottom ? undefined : memory?.anchorPlacementId ?? undefined)
       const fetchPage = (anchorPlacementId?: string) => fetchWorkspaceState(reqSessionId, effectiveHintRef.current, controller.signal, { anchorPlacementId })
       let next = await fetchPage(hint)
       if (controller.signal.aborted) return null
@@ -391,7 +394,7 @@ export function useContextState({
         if (refreshQueuedRef.current) void refresh(false)
       }
     }
-  }, [commitState, reading])
+  }, [commitState, reading, isFollowingBottom])
 
   // Reset per-session state and perform initial fetch on session switch.
   useEffect(() => {

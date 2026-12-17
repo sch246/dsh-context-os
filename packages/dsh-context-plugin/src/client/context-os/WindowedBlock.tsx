@@ -27,10 +27,17 @@ function observeRow(element: HTMLElement, listener: VisibilityListener, height: 
     const observer = new IntersectionObserver(entries => {
       // The body's page commit and the subsequent placeholder swaps are separate layouts.
       // Measure only the residual viewport shift after native scroll anchoring, once per batch.
+      // Never pin a top anchor while the reader is following the bottom of the transcript.
       if (root && group && entries.some(entry => entry.isIntersecting && entry.target.hasAttribute('data-window-placeholder'))) {
-        const top = root.getBoundingClientRect().top
-        const anchor = Array.from(key.children).find(row => listeners.has(row) && row.getBoundingClientRect().bottom > top)
-        if (anchor) group.anchor = { element: anchor, scroller: root, viewportTop: anchor.getBoundingClientRect().top }
+        const hasOverflow = root.scrollHeight > root.clientHeight + 1
+        const followingBottom =
+          Boolean(root.closest('[data-chat-following-tail]'))
+          || (hasOverflow && root.scrollHeight - root.clientHeight - root.scrollTop <= 24)
+        if (!followingBottom) {
+          const top = root.getBoundingClientRect().top
+          const anchor = Array.from(key.children).find(row => listeners.has(row) && row.getBoundingClientRect().bottom > top)
+          if (anchor) group.anchor = { element: anchor, scroller: root, viewportTop: anchor.getBoundingClientRect().top }
+        }
       }
       for (const entry of entries) listeners.get(entry.target)?.(entry.isIntersecting)
     }, { root, rootMargin: '600px 0px' })

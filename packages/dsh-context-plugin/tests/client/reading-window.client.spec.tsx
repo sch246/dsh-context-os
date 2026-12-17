@@ -292,3 +292,103 @@ it('releases host tail-follow on non-bottom boot restore while keeping tail-foll
   expect(scroller().scrollTop).toBe(700)
   expect(following2).toBe(true)
 })
+
+it('keeps following bottom across tail window sliding during streaming output and after switching sessions back', async () => {
+  let total = 112
+  let revision = 1
+  const calls: URLSearchParams[] = []
+  vi.stubGlobal('fetch', async (url: string) => {
+    const params = new URL(url, 'http://example.test/').searchParams
+    calls.push(params)
+    const sessionId = params.get('sessionId') ?? 's-stream'
+    const isMain = sessionId === 's-stream'
+    const count = isMain ? total : 20
+    const rev = isMain ? revision : 1
+    const directory = Array.from({ length: count }, (_, i) => ({
+      placementId: `${sessionId}-${i}`, nodeId: `node${i}`, kind: 'note', title: `turn${i}`,
+      body: { text: `turn${i}` }, estimatedTokens: 2, updatedAt: 1, pinned: false, omitted: false, origin: { turn: i + 1 },
+    }))
+    const anchorIdx = directory.findIndex(row => row.placementId === params.get('anchorPlacementId'))
+    const size = 10
+    const end = anchorIdx >= 0 ? Math.min(count, Math.max(size, anchorIdx + size / 2)) : count
+    const start = Math.max(0, end - size)
+    return Response.json({
+      sessionId, revision: rev, exists: true, traceCount: 0, undoRedo: {},
+      capabilities: { driver: 'native', editable: true },
+      activeCursor: { kind: 'placement', placementId: `${sessionId}-${count - 1}` },
+      chain: directory.slice(start, end),
+      chatWindow: { start, end, total: count, directory },
+    })
+  })
+
+  let releaseCount = 0
+  let lastToken: number | undefined
+  function StreamingHost({ sessionId, running }: { sessionId: string; running: boolean }) {
+    const scrollContainerRef = useRef<HTMLDivElement>(null)
+    const flowColumnRef = useRef<HTMLDivElement>(null)
+    const input = { sessionId, running, blank: false, chatSnapshot: snapshot, entries: [], order: [], turnNavigationItems: [] }
+    return <ContextOsChatExtensionWrapper hostKit={testHostKit} input={input as any}>{view => {
+      const token = view?.scrollOverride?.releaseFollowToken
+      if (token !== undefined && lastToken !== undefined && token !== lastToken) {
+        releaseCount += 1
+      }
+      if (token !== undefined) lastToken = token
+      return <>
+        <div data-conversation-scroll="" ref={scrollContainerRef}><div ref={flowColumnRef}>
+          {view?.renderFlow?.(flowProps as any, testHostKit)}
+        </div></div>
+        {view?.renderFloatingBar?.()}
+        {view?.renderNavigator?.({ scrollContainerRef, flowColumnRef, items: [], busyTurn: null, onNavigate: vi.fn() } as any)}
+      </>
+    }}</ContextOsChatExtensionWrapper>
+  }
+
+  const view = render(<StreamingHost sessionId="s-stream" running={true} />)
+  await waitFor(() => expect(block('s-stream-111')).toBeTruthy())
+  expect(scroller().scrollTop).toBe(700)
+  expect(releaseCount).toBe(0)
+
+  // New committed node arrives during streaming: tail window slides [102..112) -> [103..113) so chain[0] changes.
+  total = 113
+  revision = 2
+  window.dispatchEvent(new CustomEvent('dsh-context-os:changed', { detail: { sessionId: 's-stream' } }))
+  await waitFor(() => expect(block('s-stream-112')).toBeTruthy())
+  // Must NOT release host tail-follow on tail-window slide, and must stay pinned at the bottom.
+  expect(releaseCount).toBe(0)
+  expect(scroller().scrollTop).toBe(700)
+
+  // Simulate content height suddenly growing by >24px during streaming before ResizeObserver settles,
+  // firing a scroll event with scrollTop lagging behind the new floor: must re-pin and NOT save atBottom=false.
+  const heightSpy = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
+    return this.querySelectorAll('[data-context-block]').length * 100 + 200
+  })
+  fireEvent.scroll(scroller())
+  expect(scroller().scrollTop).toBe(900)
+  expect(createReadingMemory().read('s-stream')?.atBottom ?? true).toBe(true)
+
+  // Switch away to another session, then switch back while another node arrived: must still open at the tail.
+  view.rerender(<StreamingHost sessionId="s-other" running={false} />)
+  await waitFor(() => expect(block('s-other-19')).toBeTruthy())
+  total = 114
+  revision = 3
+  heightSpy.mockRestore()
+  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
+    return this.querySelectorAll('[data-context-block]').length * 100
+  })
+  view.rerender(<StreamingHost sessionId="s-stream" running={true} />)
+  await waitFor(() => expect(block('s-stream-113')).toBeTruthy())
+  expect(scroller().scrollTop).toBe(700)
+  expect(releaseCount).toBe(0)
+  expect(calls.at(-1)?.has('anchorPlacementId')).toBe(false)
+
+  // User explicitly scrolls up via wheel: must release bottom-follow and stay where the user scrolled
+  // even when another streaming commit arrives.
+  fireEvent.wheel(scroller(), { deltaY: -120 })
+  scrollTo(220)
+  expect(scroller().scrollTop).toBe(220)
+  total = 115
+  revision = 4
+  window.dispatchEvent(new CustomEvent('dsh-context-os:changed', { detail: { sessionId: 's-stream' } }))
+  await waitFor(() => expect(calls.some(p => p.get('anchorPlacementId') === 's-stream-106')).toBe(true))
+  expect(scroller().scrollTop).not.toBe(700)
+})

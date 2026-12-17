@@ -58,6 +58,7 @@ export interface AccordionBranchRailProps {
   readonly onNavigatePlacement?: (placementId: string) => void
   readonly onNavigateTurn: (item: TurnRailItem) => void
   readonly onSwitchBranch: (tipPlacementId: string) => void
+  readonly onReleaseFollow?: () => void
 }
 
 const PITCH_PX = 10
@@ -200,6 +201,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
   flowColumnRef,
   onNavigateTurn,
   onNavigatePlacement,
+  onReleaseFollow,
 }: AccordionBranchRailProps): ReactElement | null {
   const {
     state: highlightState,
@@ -1101,6 +1103,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
           `[data-edit-key="${CSS.escape(bar.draftEditKey)}"]`,
         )
         if (draftEl) {
+          onReleaseFollow?.()
           scrollElementToAlignedPosition(
             draftEl,
             scrollContainerRef.current,
@@ -1119,6 +1122,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         )
       // The placeholder height is an estimate. Let ContextFlow mount the real row before aligning it.
       if (target && !(target.hasAttribute('data-window-placeholder') && bar.placementId && onNavigatePlacement)) {
+        onReleaseFollow?.()
         scrollElementToAlignedPosition(
           target,
           scrollContainerRef.current,
@@ -1129,14 +1133,18 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       }
     }
     if (bar.placementId && onNavigatePlacement) {
+      onReleaseFollow?.()
       onNavigatePlacement(bar.placementId)
       return
     }
     if (bar.turn !== undefined) {
       const nativeItem = nativeByTurn.get(bar.turn)
-      if (nativeItem) onNavigateTurn(nativeItem)
+      if (nativeItem) {
+        onReleaseFollow?.()
+        onNavigateTurn(nativeItem)
+      }
     }
-  }, [flowColumnRef, scrollContainerRef, nativeByTurn, onNavigateTurn, onNavigatePlacement])
+  }, [flowColumnRef, scrollContainerRef, nativeByTurn, onNavigateTurn, onNavigatePlacement, onReleaseFollow])
 
   const scrollToFork = useCallback((fork: RailForkAtom) => {
     const column = flowColumnRef.current
@@ -1145,6 +1153,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       column.querySelector<HTMLElement>(`[data-fork-placement-id="${CSS.escape(fork.forkPlacementId)}"]`)
       ?? column.querySelector<HTMLElement>(`[data-context-block="${CSS.escape(fork.anchorOccurrenceKey)}"]`)
     if (target) {
+      onReleaseFollow?.()
       scrollElementToAlignedPosition(
         target,
         scrollContainerRef.current,
@@ -1153,9 +1162,12 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       )
     } else {
       const child = fork.items[fork.activeIndex]
-      if (child) onNavigatePlacement?.(child.id)
+      if (child) {
+        onReleaseFollow?.()
+        onNavigatePlacement?.(child.id)
+      }
     }
-  }, [flowColumnRef, scrollContainerRef, onNavigatePlacement])
+  }, [flowColumnRef, scrollContainerRef, onNavigatePlacement, onReleaseFollow])
 
   const showPreviewForElement = useCallback((el: HTMLElement, title: string, subtitle?: string) => {
     const navRect = navRef.current?.getBoundingClientRect()

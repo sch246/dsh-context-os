@@ -43,6 +43,62 @@ import { branchSignature, capturePosition, createReadingMemory, restorePosition,
 const CLOSE_LATCH_MS = 75
 const ENTER_SETTLE_MS = 195
 const FLIP_EDGE_SETTLE_MS = 250
+const BOTTOM_FOLLOW_THRESHOLD = 24
+const PROGRAMMATIC_SCROLL_GRACE_MS = 80
+const USER_UP_INTENT_GRACE_MS = 400
+const SCROLL_UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home'])
+
+function isAtTailPage(state: WorkspaceViewState): boolean {
+  return !state.chatWindow || state.chatWindow.end === state.chatWindow.total
+}
+
+function makeBottomReadingPosition(state: WorkspaceViewState, scrollTop: number): ReadingPosition {
+  const cursor = state.activeCursor ?? state.graph?.activeCursor
+  return {
+    sessionId: state.sessionId,
+    branch: branchSignature(state),
+    tip: cursor?.kind === 'placement' ? cursor.placementId : (state.chatWindow?.directory ?? state.chain).at(-1)?.placementId ?? null,
+    anchorPlacementId: null,
+    anchorKey: null,
+    anchorOffset: 0,
+    scrollTop,
+    atBottom: true,
+  }
+}
+
+function hasRestorableNonBottomAnchor(col: HTMLElement, scroller: HTMLElement, mem: ReadingPosition): boolean {
+  if (mem.atBottom) return false
+  if (mem.anchorPlacementId) {
+    return Array.from(col.querySelectorAll<HTMLElement>('[data-context-block]'))
+      .some(el => el.dataset.placementId === mem.anchorPlacementId)
+  }
+  if (mem.anchorKey) {
+    return Array.from(col.querySelectorAll<HTMLElement>('[data-context-block]'))
+      .some(el => el.dataset.contextBlock === mem.anchorKey)
+  }
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+  return mem.scrollTop < max - BOTTOM_FOLLOW_THRESHOLD
+}
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
+function canInnerAncestorScrollUp(target: EventTarget | null, scroller: HTMLElement): boolean {
+  let cur = target instanceof HTMLElement ? target : null
+  while (cur && cur !== scroller) {
+    const oy = window.getComputedStyle(cur).overflowY
+    if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay')
+      && cur.scrollHeight > cur.clientHeight + 1
+      && cur.scrollTop > 0) {
+      return true
+    }
+    cur = cur.parentElement
+  }
+  return false
+}
 
 interface PendingScrollRestore {
   readonly token: number
@@ -120,6 +176,12 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
   const settlePositionRef = useRef<ReadingPosition | null>(null)
   const lastJumpReleaseRef = useRef<string | null>(null)
   const opened = useRef<string | null>(null)
+  const followingBottomRef = useRef(true)
+  const lastScrollHeightRef = useRef(0)
+  const lastObservedTopRef = useRef(0)
+  const programmaticTopRef = useRef<{ top: number; until: number } | null>(null)
+  const userUpIntentUntilRef = useRef(0)
+  const ownInputTrackerRef = useRef<{ sessionId: string; branch: string; key: string | null; total: number } | null>(null)
   const pendingScrollRestoreRef = useRef<PendingScrollRestore | null>(null)
   const switchTokenRef = useRef(0)
   const switchTimersRef = useRef<number[]>([])
@@ -189,18 +251,43 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
 
   const resolveColumn = useCallback(() => hostColumnRefObjRef.current?.current
     ?? resolveScrollContainer()?.querySelector<HTMLElement>('[data-context-os-flow]') ?? null, [resolveScrollContainer])
+  const recordScrollGeometry = useCallback((scroller: HTMLElement, markProgrammatic = false) => {
+    lastScrollHeightRef.current = scroller.scrollHeight
+    lastObservedTopRef.current = scroller.scrollTop
+    if (markProgrammatic) {
+      programmaticTopRef.current = { top: scroller.scrollTop, until: Date.now() + PROGRAMMATIC_SCROLL_GRACE_MS }
+    }
+  }, [])
+  const pinToBottom = useCallback((scroller: HTMLElement, current?: WorkspaceViewState | null, saveMemory = false) => {
+    if (current && !isAtTailPage(current)) return false
+    const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+    if (Math.abs(scroller.scrollTop - max) >= 0.5) {
+      scroller.scrollTop = max
+    }
+    recordScrollGeometry(scroller, true)
+    if (saveMemory && current) {
+      reading.save(makeBottomReadingPosition(current, scroller.scrollTop))
+    }
+    return true
+  }, [reading, recordScrollGeometry])
+  const releaseFollowForNavigation = useCallback(() => {
+    followingBottomRef.current = false
+    setReleaseFollowToken(n => n + 1)
+  }, [])
+  const isFollowingBottom = useCallback(() => followingBottomRef.current, [])
   const position = useCallback((current: WorkspaceViewState) => {
     const scroller = resolveScrollContainer()
     const column = resolveColumn()
     return scroller && column ? capturePosition(current, scroller, column) : null
   }, [resolveColumn, resolveScrollContainer])
-  const beforePageCommit = useCallback((current: WorkspaceViewState) => {
+  const beforePageCommit = useCallback((current: WorkspaceViewState, incoming: WorkspaceViewState) => {
     if (pendingScrollRestoreRef.current || !opened.current) return
+    if (followingBottomRef.current && isAtTailPage(incoming)) return
     pagePosition.current = position(current)
     setReleaseFollowToken(n => n + 1)
   }, [position])
   const contextState = useContextState({
-    reading, beforePageCommit,
+    reading, beforePageCommit, isFollowingBottom,
     sessionId: input.sessionId,
     running: input.running,
     blank: input.blank,
@@ -439,11 +526,17 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     if (!scroller || !col) return
     const first = opened.current !== input.sessionId
     opened.current = input.sessionId
+    if (first) {
+      programmaticTopRef.current = null
+      userUpIntentUntilRef.current = 0
+      ownInputTrackerRef.current = null
+    }
     const saved = pagePosition.current
     pagePosition.current = null
     if (contextState.jumping || contextState.pendingScrollPlacementId) {
       pendingScrollRestoreRef.current = null
       settlePositionRef.current = null
+      followingBottomRef.current = false
       const jumpKey = `${input.sessionId}:${contextState.pendingScrollPlacementId ?? 'jumping'}`
       if (lastJumpReleaseRef.current !== jumpKey) {
         lastJumpReleaseRef.current = jumpKey
@@ -456,16 +549,28 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       const settle = settlePositionRef.current
       if (settle && settle.sessionId === input.sessionId) {
         settlePositionRef.current = null
+        followingBottomRef.current = false
         restorePosition(scroller, col, settle)
+        recordScrollGeometry(scroller, true)
       } else if (first) {
         const mem = reading.read(input.sessionId, branchSignature(state))
-        restorePosition(scroller, col, mem)
-        if (mem && !mem.atBottom) {
+        if (mem && hasRestorableNonBottomAnchor(col, scroller, mem)) {
+          followingBottomRef.current = false
+          restorePosition(scroller, col, mem)
+          recordScrollGeometry(scroller, true)
           settlePositionRef.current = mem
           setReleaseFollowToken(n => n + 1)
+        } else {
+          followingBottomRef.current = true
+          pinToBottom(scroller, state, Boolean(mem && !mem.atBottom))
         }
       } else if (saved && saved.sessionId === input.sessionId) {
         restorePosition(scroller, col, saved)
+        recordScrollGeometry(scroller, true)
+      } else if (followingBottomRef.current && isAtTailPage(state)) {
+        pinToBottom(scroller, state, true)
+      } else {
+        recordScrollGeometry(scroller, false)
       }
       return
     }
@@ -475,6 +580,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     clearColumnFlip()
 
     if (pending.source === 'flow') {
+      followingBottomRef.current = false
       const forkEl = col.querySelector<HTMLElement>(
         `[data-fork-placement-id="${escapeAttrValue(pending.forkPlacementId)}"]`,
       )
@@ -484,6 +590,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
         if (Math.abs(deltaY) >= 0.5) {
           scroller.scrollTop += deltaY
         }
+        recordScrollGeometry(scroller, true)
 
         const settledTop = forkEl.getBoundingClientRect().top
         const residual = pending.anchorTop - settledTop
@@ -523,6 +630,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
             const drift = latestFork.getBoundingClientRect().top - targetAnchorTop
             if (Math.abs(drift) >= 1) {
               scroller.scrollTop += drift
+              recordScrollGeometry(scroller, true)
             }
           })
         }
@@ -534,7 +642,14 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     const mem = reading.read(input.sessionId, pending.targetBranchSig)
     const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
     if (mem && (!mem.anchorPlacementId || mem.atBottom || containsPlacement(state, mem.anchorPlacementId))) {
-      restorePosition(scroller, col, mem)
+      if (mem.atBottom || !hasRestorableNonBottomAnchor(col, scroller, mem)) {
+        followingBottomRef.current = true
+        pinToBottom(scroller, state, true)
+      } else {
+        followingBottomRef.current = false
+        restorePosition(scroller, col, mem)
+        recordScrollGeometry(scroller, true)
+      }
       return
     }
 
@@ -543,57 +658,236 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       `[data-fork-placement-id="${escapeAttrValue(pending.forkPlacementId)}"]`,
     )
     if (forkEl) {
+      followingBottomRef.current = false
       const scrollerRect = scroller.getBoundingClientRect()
       const curOffset = forkEl.getBoundingClientRect().top - scrollerRect.top
       const desiredOffset = Math.min(220, scrollerRect.height * 0.34)
       scroller.scrollTop = Math.max(0, Math.min(maxScroll, scroller.scrollTop + curOffset - desiredOffset))
+      recordScrollGeometry(scroller, true)
     } else {
-      scroller.scrollTop = maxScroll
+      followingBottomRef.current = true
+      pinToBottom(scroller, state, true)
     }
   }, [state, branchSwitch?.token, releaseFollowToken, input.sessionId, resolveScrollContainer, resolveColumn, clearColumnFlip,
-    contextModeActive, contextState.jumping, contextState.pendingScrollPlacementId, reading])
+    contextModeActive, contextState.jumping, contextState.pendingScrollPlacementId, reading, pinToBottom, recordScrollGeometry])
 
   useLayoutEffect(() => {
     if (!contextModeActive) return
     const scroller = resolveScrollContainer()
     if (!scroller) return
+    const col = resolveColumn()
     let writing: number | undefined
+    let visibilityRaf: number | null = null
     let paging = false
+    let touchStartY: number | null = null
+    let pointerDownOnScroller = false
     const flush = () => {
       window.clearTimeout(writing)
       reading.flush()
     }
+    const scheduleFlush = () => {
+      window.clearTimeout(writing)
+      writing = window.setTimeout(flush, 150)
+    }
+    const markUserScrollUp = () => {
+      userUpIntentUntilRef.current = Date.now() + USER_UP_INTENT_GRACE_MS
+      if (followingBottomRef.current) {
+        followingBottomRef.current = false
+      }
+    }
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0 && !canInnerAncestorScrollUp(event.target, scroller)) {
+        markUserScrollUp()
+      }
+    }
+    const onTouchStart = (event: TouchEvent) => {
+      touchStartY = event.touches[0]?.clientY ?? null
+    }
+    const onTouchMove = (event: TouchEvent) => {
+      const y = event.touches[0]?.clientY
+      if (touchStartY !== null && y !== undefined && y - touchStartY > 4
+        && !canInnerAncestorScrollUp(event.target, scroller)) {
+        markUserScrollUp()
+      }
+      if (y !== undefined) touchStartY = y
+    }
+    const onTouchEnd = () => {
+      touchStartY = null
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      // Clicking directly on the scroll container (e.g. dragging the native scrollbar thumb)
+      if (event.target === scroller) {
+        pointerDownOnScroller = true
+        userUpIntentUntilRef.current = Date.now() + USER_UP_INTENT_GRACE_MS
+      }
+    }
+    const onPointerRelease = () => {
+      pointerDownOnScroller = false
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isEditableEventTarget(event.target)) return
+      if (SCROLL_UP_KEYS.has(event.key) || (event.key === ' ' && event.shiftKey)) {
+        markUserScrollUp()
+      }
+    }
     const onScroll = () => {
       const current = stateRef.current
       if (!current || current.sessionId !== input.sessionId || pendingScrollRestoreRef.current || settlePositionRef.current || contextState.jumping) return
+      const now = Date.now()
+      const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      const top = scroller.scrollTop
+      const distToBottom = max - top
+      const atTail = isAtTailPage(current)
+      const prog = programmaticTopRef.current
+      const isProgrammatic = prog !== null && now <= prog.until && Math.abs(top - prog.top) < 1
+      if (isProgrammatic) {
+        programmaticTopRef.current = null
+        if (followingBottomRef.current && atTail && distToBottom >= 0.5 && !pointerDownOnScroller && now > userUpIntentUntilRef.current) {
+          pinToBottom(scroller, current, true)
+        } else {
+          recordScrollGeometry(scroller, false)
+        }
+        return
+      }
+      const prevHeight = lastScrollHeightRef.current
+      const prevTop = lastObservedTopRef.current
+      const heightChanged = Math.abs(scroller.scrollHeight - prevHeight) > 0.5
+      const movedUp = top < prevTop - 2
+      const hasUserUpIntent = pointerDownOnScroller || now <= userUpIntentUntilRef.current
+
+      if (followingBottomRef.current) {
+        if (atTail && distToBottom <= BOTTOM_FOLLOW_THRESHOLD && !hasUserUpIntent) {
+          recordScrollGeometry(scroller, false)
+          reading.save(makeBottomReadingPosition(current, top))
+          scheduleFlush()
+          return
+        }
+        // Only treat this scroll as reader leaving the bottom when there is explicit upward intent
+        // or the scrollTop dropped while content height stayed unchanged (e.g. scrollbar drag / synthetic scroll).
+        if (hasUserUpIntent || (movedUp && !heightChanged)) {
+          followingBottomRef.current = false
+        } else if (atTail) {
+          // Layout growth/shrink or overflow-anchor drift while following bottom: re-pin without writing atBottom=false.
+          pinToBottom(scroller, current, true)
+          scheduleFlush()
+          return
+        }
+      } else if (atTail && distToBottom <= BOTTOM_FOLLOW_THRESHOLD && !hasUserUpIntent && !movedUp) {
+        followingBottomRef.current = true
+        recordScrollGeometry(scroller, false)
+        reading.save(makeBottomReadingPosition(current, top))
+        scheduleFlush()
+        return
+      }
+
+      recordScrollGeometry(scroller, false)
       const here = position(current)
       if (here) {
         reading.save(here)
-        window.clearTimeout(writing)
-        writing = window.setTimeout(flush, 150)
+        scheduleFlush()
       }
       const page = current.chatWindow
       if (!page || paging || !scroller.clientHeight) return
       const margin = Math.min(320, scroller.clientHeight / 2)
       const first = current.chain[0]
       const last = current.chain.at(-1)
-      const request = first && page.start > 0 && scroller.scrollTop <= margin
+      const request = !followingBottomRef.current && first && page.start > 0 && top <= margin
         ? { beforePlacementId: first.placementId ?? first.nodeId }
-        : last && page.end < page.total && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= margin
+        : last && page.end < page.total && distToBottom <= margin
           ? { afterPlacementId: last.placementId ?? last.nodeId } : null
       if (request) {
         paging = true
         void contextState.loadPage(request).finally(() => { paging = false })
       }
     }
+    const onResize = () => {
+      const current = stateRef.current
+      if (!current || current.sessionId !== input.sessionId || pendingScrollRestoreRef.current || settlePositionRef.current || contextState.jumping) return
+      if (followingBottomRef.current && isAtTailPage(current) && !pointerDownOnScroller && Date.now() > userUpIntentUntilRef.current) {
+        pinToBottom(scroller, current, true)
+      } else {
+        lastScrollHeightRef.current = scroller.scrollHeight
+      }
+    }
+    let resizeObserver: ResizeObserver | null = null
+    if (typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(onResize)
+      resizeObserver.observe(scroller)
+      if (col) resizeObserver.observe(col)
+    }
+    // Sync when host re-enables tail following (e.g. user clicked host's return-to-bottom button).
+    const hostRoot = scroller.closest<HTMLElement>('[data-chat-following-tail]') ?? scroller.parentElement
+    let prevHostFollowing = Boolean(hostRoot?.hasAttribute('data-chat-following-tail'))
+    let hostAttrObserver: MutationObserver | null = null
+    if (hostRoot && typeof MutationObserver === 'function') {
+      hostAttrObserver = new MutationObserver(() => {
+        const nextHostFollowing = hostRoot.hasAttribute('data-chat-following-tail')
+        const turnedOn = !prevHostFollowing && nextHostFollowing
+        prevHostFollowing = nextHostFollowing
+        if (!turnedOn) return
+        const current = stateRef.current
+        if (!current || current.sessionId !== input.sessionId || pendingScrollRestoreRef.current || contextState.jumping) return
+        followingBottomRef.current = true
+        userUpIntentUntilRef.current = 0
+        if (!isAtTailPage(current)) {
+          reading.save(makeBottomReadingPosition(current, scroller.scrollTop))
+          scheduleFlush()
+          void contextState.refresh(true)
+        } else {
+          pinToBottom(scroller, current, true)
+          scheduleFlush()
+        }
+      })
+      hostAttrObserver.observe(hostRoot, { attributes: true, attributeFilter: ['data-chat-following-tail'] })
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return
+      const current = stateRef.current
+      if (!current || current.sessionId !== input.sessionId || pendingScrollRestoreRef.current || settlePositionRef.current || contextState.jumping) return
+      if (followingBottomRef.current && isAtTailPage(current)) {
+        pinToBottom(scroller, current, true)
+        if (visibilityRaf !== null) window.cancelAnimationFrame(visibilityRaf)
+        visibilityRaf = window.requestAnimationFrame(() => {
+          visibilityRaf = null
+          const latest = stateRef.current
+          if (latest && latest.sessionId === input.sessionId && followingBottomRef.current && isAtTailPage(latest)) {
+            pinToBottom(scroller, latest, true)
+          }
+        })
+      }
+    }
+    scroller.addEventListener('wheel', onWheel, { passive: true })
+    scroller.addEventListener('touchstart', onTouchStart, { passive: true })
+    scroller.addEventListener('touchmove', onTouchMove, { passive: true })
+    scroller.addEventListener('touchend', onTouchEnd, { passive: true })
+    scroller.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    scroller.addEventListener('pointerdown', onPointerDown, { passive: true })
+    window.addEventListener('pointerup', onPointerRelease, { passive: true })
+    window.addEventListener('pointercancel', onPointerRelease, { passive: true })
+    window.addEventListener('keydown', onKeyDown, { passive: true })
     scroller.addEventListener('scroll', onScroll, { passive: true })
+    document.addEventListener('visibilitychange', onVisibilityChange)
     window.addEventListener('pagehide', flush)
     return () => {
+      scroller.removeEventListener('wheel', onWheel)
+      scroller.removeEventListener('touchstart', onTouchStart)
+      scroller.removeEventListener('touchmove', onTouchMove)
+      scroller.removeEventListener('touchend', onTouchEnd)
+      scroller.removeEventListener('touchcancel', onTouchEnd)
+      scroller.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointerup', onPointerRelease)
+      window.removeEventListener('pointercancel', onPointerRelease)
+      window.removeEventListener('keydown', onKeyDown)
       scroller.removeEventListener('scroll', onScroll)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('pagehide', flush)
+      resizeObserver?.disconnect()
+      hostAttrObserver?.disconnect()
+      if (visibilityRaf !== null) window.cancelAnimationFrame(visibilityRaf)
       flush()
     }
-  }, [contextModeActive, input.sessionId, contextState.jumping, contextState.loadPage, position, reading, resolveScrollContainer])
+  }, [contextModeActive, input.sessionId, contextState.jumping, contextState.loadPage, contextState.refresh,
+    position, reading, resolveColumn, resolveScrollContainer, pinToBottom, recordScrollGeometry])
 
   const highlightController = useMemo<ContextHighlightController>(() => ({
     state: highlightState,
@@ -674,6 +968,44 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
   const contextVisibleScroll = useMemo(() => extractVisibleScrollOrder(reconciledItems), [reconciledItems])
   const navigation = useMemo(() => railItems === reconciledItems ? contextVisibleScroll : extractVisibleScrollOrder(railItems),
     [railItems, reconciledItems, contextVisibleScroll])
+
+  // Keep bottom pinned as live streaming items arrive or when the user sends a new message.
+  useLayoutEffect(() => {
+    if (!contextModeActive || !state) return
+    const scroller = resolveScrollContainer()
+    if (!scroller) return
+    const branch = branchSignature(state)
+    const ownKey = contextVisibleScroll.lastIsUser ? contextVisibleScroll.lastKey : null
+    const currentTotal = state.chatWindow?.total ?? state.chain.length
+    const isLiveUserTail = reconciledItems.at(-1)?.kind === 'live-native' && contextVisibleScroll.lastIsUser
+    const tracker = ownInputTrackerRef.current
+    if (!tracker || tracker.sessionId !== input.sessionId || tracker.branch !== branch) {
+      if (opened.current === input.sessionId) {
+        ownInputTrackerRef.current = { sessionId: input.sessionId, branch, key: ownKey, total: currentTotal }
+      }
+    } else if (ownKey !== null && ownKey !== tracker.key) {
+      const isNewSubmission = isLiveUserTail || (isAtTailPage(state) && currentTotal > tracker.total)
+      ownInputTrackerRef.current = { sessionId: input.sessionId, branch, key: ownKey, total: currentTotal }
+      if (isNewSubmission && !pendingScrollRestoreRef.current && !contextState.jumping) {
+        followingBottomRef.current = true
+        userUpIntentUntilRef.current = 0
+        if (!isAtTailPage(state)) {
+          reading.save(makeBottomReadingPosition(state, scroller.scrollTop))
+          void contextState.refresh(true)
+          return
+        }
+        pinToBottom(scroller, state, true)
+        return
+      }
+    } else if (tracker.total !== currentTotal) {
+      ownInputTrackerRef.current = { sessionId: input.sessionId, branch, key: ownKey, total: currentTotal }
+    }
+    if (pendingScrollRestoreRef.current || settlePositionRef.current || contextState.jumping || contextState.pendingScrollPlacementId) return
+    if (followingBottomRef.current && isAtTailPage(state) && Date.now() > userUpIntentUntilRef.current) {
+      pinToBottom(scroller, state, true)
+    }
+  }, [contextModeActive, state, input.sessionId, reconciledItems, contextVisibleScroll.lastIsUser, contextVisibleScroll.lastKey,
+    contextState.jumping, contextState.pendingScrollPlacementId, contextState.refresh, reading, resolveScrollContainer, pinToBottom])
   const filteredRawView = useMemo(() => {
     if (!showContextFloatingBar || contextModeActive || !state) return null
     const cursor = state.activeCursor ?? state.graph?.activeCursor
@@ -755,6 +1087,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
             flowColumnRef={navProps.flowColumnRef}
             onNavigateTurn={navProps.onNavigate}
             onSwitchBranch={handleFallbackSwitchBranch}
+            onReleaseFollow={releaseFollowForNavigation}
           />
         )
       },
@@ -772,6 +1105,15 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       hasFloatingBar: true,
       hideLoadOlder: true,
       renderFloatingBar,
+      scrollOverride: {
+        order: [],
+        lastKey: null,
+        turns: [],
+        disableHistoryPaging: true,
+        disableDeferCollapse: true,
+        firstSeq: null,
+        releaseFollowToken,
+      },
       renderNavigator: () => null,
       renderFlow: () => (
         <div
