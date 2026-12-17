@@ -84,5 +84,7 @@ test('nested preview, summary and write agree on the last occurrence of A in A B
   const owner = graph.nodes[graph.placements[ownerPlacementId]!.nodeId]!
   assert.deepEqual(owner.children!.slice(0, 2), [a, b])
   assert.ok(graph.nodes[owner.children![2]!]!.compression)
+  assert.equal(graph.nodes[owner.children![2]!]!.pinned, true)
+  assert.ok(!owner.pinned)
   assert.deepEqual(store.materialize().messages.map(m => m.content), ['repeat-body', 'unique-body', 'third-only'])
 })

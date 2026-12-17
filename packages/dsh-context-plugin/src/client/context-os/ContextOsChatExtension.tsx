@@ -5,6 +5,9 @@ import type { ComponentType } from 'react'
 import { AccordionBranchRail } from './AccordionBranchRail.tsx'
 import { applyContextOp, fetchWorkspaceState } from './api.ts'
 import { ContextFlow } from './ContextFlow.tsx'
+import { CompactNotice } from './CompactNotice.tsx'
+import { InjectionNotices } from './InjectionNotices.tsx'
+import { createContextMeter, type MeterSessionService } from './context-meter.ts'
 import {
   ContextHighlightContext,
   createForkFlipRegistry,
@@ -23,6 +26,7 @@ import {
 import {
   HostKitProvider,
   type ChatFlowContextOsProps,
+  type ChatNode,
   type ChatViewExtension,
   type ChatViewExtensionOverride,
   type ChatViewExtensionWrapperProps,
@@ -63,8 +67,9 @@ function escapeAttrValue(value: string): string {
 }
 
 /** Register one stable wrapper in the generic Chat extension roster. */
-export function createContextOsChatExtension(Settings?: ComponentType): ChatViewExtension {
-  return { id: 'dsh-context-os', priority: 10, Wrapper: props => <ContextOsChatExtensionWrapper {...props} Settings={Settings} /> }
+export function createContextOsChatExtension(Settings?: ComponentType, uiSession?: MeterSessionService): ChatViewExtension {
+  const meter = uiSession?.provide ? createContextMeter(uiSession) : undefined
+  return { id: 'dsh-context-os', priority: 10, Wrapper: props => <ContextOsChatExtensionWrapper {...props} Settings={Settings} meter={meter} /> }
 }
 
 /** Derive ContextOS capability hints without depending on the host's Session row types. */
@@ -87,7 +92,10 @@ function sessionCapabilityHint(input: ChatViewExtensionWrapperProps['input']): S
 }
 
 /** Adapt one native Chat view through explicitly supplied host capabilities. */
-export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settings }: ChatViewExtensionWrapperProps & { Settings?: ComponentType | undefined }) {
+export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settings, meter }: ChatViewExtensionWrapperProps & {
+  Settings?: ComponentType | undefined
+  meter?: ReturnType<typeof createContextMeter> | undefined
+}) {
   const sessionHint = useMemo(() => sessionCapabilityHint(input), [input.sessionRow, input.agentPreset, input.blank])
   const floatingActionsRef = useRef<{ run: () => void; openTraces: () => void } | null>(null)
   const [floatingBusy, setFloatingBusy] = useState(false)
@@ -598,6 +606,28 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
   const showContextFloatingBar =
     bootingContextMode
     || (contextState.available && !input.blank && Boolean(state?.exists) && state?.capabilities?.driver !== 'acp')
+  useLayoutEffect(() => {
+    if (showContextFloatingBar && state?.sessionId === input.sessionId) return meter?.(state)
+  }, [meter, showContextFloatingBar, state, input.sessionId])
+
+  // Raw view has no CompactNotice. A command can finish without changing chat.order.
+  useEffect(() => {
+    if (!meter || contextModeActive || !showContextFloatingBar) return
+    const key = input.chatSnapshot.order.at(-1)
+    if (!key) return
+    const source = input.chatSnapshot.nodes.source(key)
+    const readCommand = () => {
+      const node = source.getSnapshot() as ChatNode | undefined
+      if (node?.kind === 'manual-compaction') return node.data.command
+      return node?.kind === 'command' && node.data.name === 'compact' ? node.data : undefined
+    }
+    const command = readCommand()
+    if (!command || command.outcome) return
+    return source.subscribe(() => {
+      const settled = readCommand()
+      if (settled?.commandId === command.commandId && settled.outcome?.kind === 'success') void contextState.refresh(true)
+    })
+  }, [meter, contextModeActive, showContextFloatingBar, input.chatSnapshot, contextState.refresh])
   const railItems = useMemo(() => contextModeActive && state ? reconcileContextFlowItems({
     chain: navigationChain(state),
     chatSnapshot: input.chatSnapshot,
@@ -697,7 +727,10 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       },
       renderFlow: (flowProps, kit) => (
         <HostKitProvider kit={kit}>
-          <ContextFlow {...flowProps} contextOs={contextOsProps} />
+          <ContextFlow {...flowProps} contextOs={contextOsProps}>
+            <InjectionNotices state={state} />
+            <CompactNotice chat={input.chatSnapshot} state={state} refresh={contextState.refresh} navigate={contextState.navigate} />
+          </ContextFlow>
         </HostKitProvider>
       ),
     }

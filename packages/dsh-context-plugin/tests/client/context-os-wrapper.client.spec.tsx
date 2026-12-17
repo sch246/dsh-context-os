@@ -6,6 +6,8 @@ import { HostKitProvider } from '../../src/client/context-os/host-kit.tsx'
 import { createSettingsPages } from '../../src/client/ContextSettings.tsx'
 import { createHandleVisibilityPreference } from '../../src/client/HandleVisibilitySetting.tsx'
 import { testHostKit } from './fixtures/host.tsx'
+import { CompactNotice } from '../../src/client/context-os/CompactNotice.tsx'
+import { act } from '@testing-library/react'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 const snapshot = { order: [], nodes: { values: () => [], get: () => undefined }, timeline: {turnOrder: [], turns: new Map()}, navigation: {items: () => []} }
@@ -57,15 +59,31 @@ it('opens the shared settings from a collapsed toolbar and reads the form only o
   expect(getForm).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'ContextOS 设置' }))
   expect(screen.getByRole('switch', { name: '始终显示把手' })).toBeTruthy()
-  fireEvent.click(screen.getByText('高级设置'))
-  fireEvent.change(screen.getByLabelText('手动压缩保留的最近轮数'), { target: { value: '5' } })
+  fireEvent.change(screen.getByLabelText('手动压缩保留的最近轮数'), { target: { value: '0' } })
   fireEvent.click(screen.getByLabelText('删除时跳过已钉住的内容'))
   fireEvent.click(screen.getByText('保存设置'))
   await screen.findByText('已保存')
   expect(mutate).toHaveBeenCalledWith(expect.arrayContaining([
-    { op: 'set', path: ['compactKeepRecentTurns'], value: 5 },
+    { op: 'set', path: ['compactKeepRecentTurns'], value: 0 },
     { op: 'set', path: ['deleteSkipsPinned'], value: true },
   ]), 3)
   fireEvent.click(screen.getByRole('button', { name: '关闭设置' }))
   expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('refreshes on compact completion even when the pending notice was dismissed', () => {
+  const command = { commandId: 'compact-test', name: 'compact', time: Date.now(), outcome: null }
+  let node: any = { kind: 'manual-compaction', data: { command } }
+  let notify = () => {}
+  const source = { getSnapshot: () => node, subscribe: (fn: () => void) => { notify = fn; return () => {} } }
+  const chat = { order: ['compact'], nodes: { get: source.getSnapshot, source: () => source } }
+  const refresh = vi.fn()
+  render(<CompactNotice state={{ sessionId: 'notice-test', chain: [] } as any} chat={chat as any} navigate={vi.fn()} refresh={refresh} />)
+  fireEvent.click(screen.getByRole('button', { name: '关闭压缩提示' }))
+  act(() => {
+    node = { ...node, data: { command: { ...command, outcome: { kind: 'success', sourceEventSeq: 4 } } } }
+    notify()
+  })
+  expect(refresh).toHaveBeenCalledWith(true)
+  expect(screen.queryByRole('status')).toBeNull()
 })

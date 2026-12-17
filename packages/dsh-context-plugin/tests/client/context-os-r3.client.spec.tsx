@@ -3901,6 +3901,44 @@ describe('ContextOS R3 Stage ① + ②', () => {
       }
     })
 
+    it('opens the compression summary by slot and only writes generated body and manual edits on group save', async () => {
+      const children = ['P', 'S', 'F'].map(slotId => makeChainNode({
+        kind: slotId === 'S' ? 'context' : 'user', title: `标题-${slotId}`, nodeId: slotId, slotId,
+        placementId: undefined, pinned: slotId === 'P', body: { text: `正文-${slotId}` },
+      }))
+      const group = makeChainNode({ kind: 'container', nodeId: 'g', placementId: 'p', title: '组标题', children,
+        compression: { summarySlotId: 'S', frozenSlotIds: ['F'] } })
+      const pending = Promise.withResolvers<Response>()
+      const fetchMock = vi.fn().mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce(Response.json({ ok: true, state: makeWorkspaceState([group], 2) }))
+      vi.stubGlobal('fetch', fetchMock)
+      const { container } = renderContextFlowHarness([group])
+      const open = () => fireEvent.click(screen.getByRole('button', { name: '编辑组' }))
+      open()
+      fireEvent.change(screen.getByLabelText('摘要正文'), { target: { value: '取消的草稿' } })
+      fireEvent.click(container.querySelector('[data-group-edit-actions] button[title*="取消"]')!)
+      expect(fetchMock).not.toHaveBeenCalled()
+      open()
+      fireEvent.change(screen.getByDisplayValue('正文-S'), { target: { value: '待改写的草稿' } })
+      fireEvent.change(screen.getByLabelText('摘要生成要求'), { target: { value: '保留日期' } })
+      fireEvent.click(screen.getByRole('button', { name: '自动生成' }))
+      expect(JSON.parse(fetchMock.mock.calls[0]![1].body).editor).toEqual({
+        kind: 'compression-summary', fields: { text: '待改写的草稿' }, instruction: '保留日期',
+      })
+      fireEvent.change(screen.getByLabelText('摘要标题'), { target: { value: '手改摘要标题' } })
+      fireEvent.change(screen.getByDisplayValue('组标题'), { target: { value: '手改组标题' } })
+      pending.resolve(Response.json({ text: '生成的正文' }))
+      await screen.findByDisplayValue('生成的正文')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      fireEvent.click(screen.getByRole('button', { name: '保存' }))
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+      expect(JSON.parse(fetchMock.mock.calls[1]![1].body).op).toMatchObject({
+        type: 'group.commitDraft', mode: 'save', placementId: 'p', draft: { title: '手改组标题', children: [
+          { slotId: 'P', text: '正文-P', pinned: true }, { slotId: 'S', title: '手改摘要标题', text: '生成的正文' },
+        ] },
+      })
+    })
+
     it('reads two frozen runs in physical order without enabling edits or changing the workspace', () => {
       const children = ['S','A','B','C','D','E'].map((id) => makeChainNode({
         kind: id === 'S' ? 'context' : 'user', title: id, nodeId: id, slotId: id,
@@ -4039,6 +4077,33 @@ describe('ContextOS R3 Stage ① + ②', () => {
       })
     })
 
+    it('previews root compression around a pin without changing the branch or saving on cancel', async () => {
+      const chain = [0, 1, 2].map(i => makeChainNode({ kind: 'note', title: `原文${i}`, nodeId: `n-src-${i}`,
+        placementId: `p-src-${i}`, pinned: i === 1 }))
+      const fetchMock = vi.fn(async (url: string) => Response.json(url.includes('compress-preview') ? {
+        revision: 1, frozenCount: 2, retainedCount: 1, frozenIndices: [0, 2], warnings: [],
+        branchImpact: { kind: 'middle', affectedBranchCount: 1 },
+      } : {}))
+      vi.stubGlobal('fetch', fetchMock)
+      const { container } = renderContextFlowHarness(chain, vi.fn(), { revision: 1 })
+      const seam = container.querySelector('[data-seam-scope="root"][data-seam-index="0"]')!
+      await revealControls(seam)
+      fireEvent.click(seam.querySelector('[data-seam-slot="below"]')!)
+      fireEvent.click(container.querySelector('[data-temp-selection-rail] button')!)
+      fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
+      const toggles = await screen.findAllByRole('button', { name: /1 项待压缩/ })
+      expect(toggles).toHaveLength(2)
+      expect(container.querySelector('[data-compression-preview] [data-context-node="n-src-1"]')).not.toBeNull()
+      expect(screen.queryByRole('button', { name: '强制压缩' })).toBeNull()
+      expect(screen.getByRole('button', { name: '分支后压缩' })).toBeTruthy()
+      fireEvent.click(toggles[1]!)
+      expect(container.querySelector('[data-context-node="n-src-0"]')).toBeNull()
+      expect(container.querySelector('[data-context-node="n-src-2"]')).not.toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: '取消' }))
+      expect(container.querySelector('[data-context-node="n-src-0"]')).not.toBeNull()
+      expect(fetchMock.mock.calls.some(([url]) => url.includes('context-os.op'))).toBe(false)
+    })
+
     it('accepts real drag-in, drag-out, pin, seam multi-select, and summarize while group edit frame is open, tracking latest revision and preserving uncommitted title + pendingChildPatches', async () => {
       const outsideNote = makeChainNode({
         placementId: 'pl-outside',
@@ -4061,6 +4126,10 @@ describe('ContextOS R3 Stage ① + ②', () => {
       let currentChain: ChainNodeView[] = [outsideNote, topGroup]
 
       const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+        if (String(_url).includes('summarize-model')) return Promise.resolve(Response.json({}))
+        if (String(_url).includes('compress-preview')) return Promise.resolve(Response.json({
+          revision: currentRev, frozenCount: 1, retainedCount: 1, frozenIndices: [0], warnings: [], branchImpact: { kind: 'none' },
+        }))
         const body = JSON.parse(String(init?.body ?? '{}'))
         const op = body.op as Record<string, unknown>
         currentRev += 1
@@ -4182,6 +4251,14 @@ describe('ContextOS R3 Stage ① + ②', () => {
       fireEvent.click(container.querySelector('[data-temp-selection-rail] button')!)
       fireEvent.click(screen.getByRole('menuitem', { name: /压缩/ }))
       const editor = screen.getByRole('region', { name: '上下文压缩内联编辑器' })
+      const toggle = await screen.findByRole('button', { name: /1 项待压缩/ })
+      expect(editor.closest('[data-context-node="n-live-grp"]')).not.toBeNull()
+      expect(container.querySelector('[data-context-node="n-outside"]')).toBeNull()
+      expect(container.querySelector('[data-context-node="n-live-a"]')).not.toBeNull()
+      fireEvent.change(editor.querySelector('textarea')!, { target: { value: '预览草稿' } })
+      fireEvent.click(toggle)
+      expect(container.querySelector('[data-context-node="n-outside"]')).not.toBeNull()
+      expect(editor.querySelector('textarea')!.value).toBe('预览草稿')
       fireEvent.click(Array.from(editor.querySelectorAll('button')).find(b => b.textContent === '取消')!)
       expect(screen.queryByRole('region', { name: '上下文压缩内联编辑器' })).toBeNull()
       // 5. Commit outer group via top-right Save -> sends group.commitDraft with latest expectedRevision=4 and latest tree + title + pendingChildPatches

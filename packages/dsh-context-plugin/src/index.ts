@@ -1,3 +1,4 @@
+import type { Audience, InjectionKey } from './injection-policy.ts'
 import { createEditBudgetFacts } from './edit-budget.ts'
 import z from '@deepseek-ai/schemastery'
 import { homedir } from 'node:os'
@@ -69,13 +70,15 @@ export {
 export const name = 'dsh-context-os'
 export const inject = ['tools']
 
-export interface PluginConfig {
+export interface PluginConfig extends Partial<Record<InjectionKey, Audience>> {
+  compactPrompt?: string
   /** Directory storing per-session context workspaces. Defaults to $DSH_HOME/context-workspaces. */
   rootDir?: string
   /** Recent user/assistant turns retained by manual compaction. Default 2; non-negative integer. */
   compactKeepRecentTurns?: number
-  /** Rules for newly created message nodes. Defaults to system and user; [] disables default pins. */
+  compactInstruction?: string
   deleteSkipsPinned?: boolean
+  /** Newly created system messages, user messages and compression groups default to pinned. */
   defaultPinRules?: readonly DefaultPinRule[]
   /** If true, refuse activation when billion-context is detected in the same profile. Default true. */
   refuseWithBillionContext?: boolean
@@ -88,20 +91,32 @@ const pinKind = z.union([
   z.const('reasoning').description('思考'),
   z.const('assistant').description('助手'),
   z.const('tool-pair').description('工具调用与结果'),
+  z.const('compression-group').description('压缩组'),
 ]).required()
 
-interface ResolvedPluginConfig extends Omit<PluginConfig, 'defaultPinRules' | 'deleteSkipsPinned'> {
+interface ResolvedPluginConfig extends Omit<PluginConfig, 'defaultPinRules' | 'deleteSkipsPinned' | 'compactKeepRecentTurns' | 'compactInstruction' | 'compactPrompt' | InjectionKey>, Record<InjectionKey, { get(): Audience | undefined }> {
+  compactPrompt: { get(): string | undefined }
+  compactKeepRecentTurns: { get(): number | undefined }
+  compactInstruction: { get(): string | undefined }
   deleteSkipsPinned: { get(): boolean | undefined }
   defaultPinRules: { get(): readonly DefaultPinRule[] | undefined }
 }
 
 /** Host settings expose default pin rules as a live, persisted plugin field. */
+function audience(label: string) {
+  return z.union([z.const('inherit'), z.const('user'), z.const('model'), z.const('ignore')]).default('inherit').description(label).volatile()
+}
 export const Config: z<PluginConfig, ResolvedPluginConfig> = z.object({
+  compactPrompt: z.string().default('').description('默认压缩提示词').volatile(),
+  modelNotice: audience('模型切换通知'),
+  timeNotice: audience('时间提醒'),
+  runtimeNotice: audience('运行环境'),
   rootDir: z.string().description('上下文工作区目录'),
-  compactKeepRecentTurns: z.number().min(0).step(1).default(2).description('手动压缩保留的最近轮数'),
+  compactKeepRecentTurns: z.number().min(0).step(1).default(2).description('手动压缩保留的最近轮数，0 表示压到末尾').volatile(),
+  compactInstruction: z.string().default('').description('压缩附加要求').volatile(),
   deleteSkipsPinned: z.boolean().default(false).description('删除会跳过钉住').volatile(),
   defaultPinRules: z.transform(z.array(z.object({ kind: pinKind })), normalizeDefaultPinRules)
-    .default([{ kind: 'system' }, { kind: 'user' }]).description('新消息的默认钉住规则；空列表关闭默认钉住').volatile(),
+    .default([...normalizeDefaultPinRules(undefined)]).description('新消息和压缩组的默认钉住规则，空列表关闭默认钉住').volatile(),
   refuseWithBillionContext: z.boolean().default(true).description('检测到 billion-context 时拒绝启用'),
 }) as z<PluginConfig, ResolvedPluginConfig>
 
@@ -110,6 +125,7 @@ interface CordisLikeContext {
   effect(fn: () => (() => void) | void, label?: string): void
   get?(serviceName: string): unknown
   on?(event: 'agent/pre-step', fn: (payload: { agent: { session: { id: string } }; modelSelection: { provider: string } }, next: () => Promise<{ kind: string }>) => Promise<{ kind: string }>): void
+  on?(event: 'agent/previous-assistant-model', fn: (agent: { session: { id: string } }) => { previous: Selection | null } | undefined): void
   on?(event: 'llm/adapters-updated', fn: () => void): void
   inject?(services: string[], callback: (scope: CordisLikeContext & { connection?: ConnectionLike }) => void): void
   tools: {
@@ -502,6 +518,10 @@ export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig | Resolved
   manager.setDefaultPinRules(rawConfig.defaultPinRules)
   manager.setDeleteSkipsPinned(rawConfig.deleteSkipsPinned)
   manager.setCompactKeepRecentTurns(rawConfig.compactKeepRecentTurns ?? 2)
+  manager.compactInstruction = rawConfig.compactInstruction ?? ''
+  manager.compactPrompt = rawConfig.compactPrompt ?? ''
+  manager.injectionSettings = rawConfig
+  ctx.on?.('agent/previous-assistant-model', agent => manager.previousAssistantModel(agent.session.id))
 
   ctx.provide('contextProvider', manager)
   ctx.effect(() => () => {

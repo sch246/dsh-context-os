@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from 'react'
 import { DefaultPinSettings, type DefaultPinSettingsProps } from './DefaultPinSettings.tsx'
-import { HandleVisibilitySetting, type VisibilityPreference } from './HandleVisibilitySetting.tsx'
+import {
+  CollapseLongMessagesSetting,
+  HandleVisibilitySetting,
+  RailJumpAlignSetting,
+  type VisibilityPreference,
+} from './HandleVisibilitySetting.tsx'
 import { zh, en } from './default-pin-settings-locales.ts'
 import css from './ContextSettings.module.css'
 
@@ -42,6 +47,9 @@ export function createSettingsPages(preference: VisibilityPreference, getForms: 
     } : props.form
     return <div className={css.contextSettings}>
       <HandleVisibilitySetting preference={preference} t={props.t} />
+      <RailJumpAlignSetting t={props.t} />
+      <CollapseLongMessagesSetting role="user" t={props.t} />
+      <CollapseLongMessagesSetting role="assistant" t={props.t} />
       <DefaultPinSettings {...props} form={form} />
     </div>
   }

@@ -1,0 +1,129 @@
+--- a/packages/client/ui-conversation/src/client/skeleton/ContextMeter.tsx
++++ b/packages/client/ui-conversation/src/client/skeleton/ContextMeter.tsx
+@@ -47,22 +47,44 @@
+   return t('number.million', { value: scaled(value / 1_000_000) })
+ }
+ 
++interface ContextEstimate {
++  readonly systemTokens: number
++  readonly messageTokens: number
++}
++
++/** Optional session hook supplied by a context editor through uiSession.provide. */
++export interface ContextEstimateSeat {
++  useContextEstimate?: (selector: (value: ContextEstimate | undefined) => ContextEstimate | undefined) => ContextEstimate | undefined
++}
++
+ export interface ContextMeterProps {
++  estimate?: ContextEstimate | undefined
+   useProjection: UseProjection
+   liveOccupancy?: SessionSnapshot['liveContextOccupancy']
+   /** The owning bar's locale seat, passed down as a plain prop. */
+   t: ComposerBarProps['t']
+ }
+ 
+-export function ContextMeter({ useProjection, t, liveOccupancy }: ContextMeterProps) {
++/** The editor can mount or unload without changing the native meter's hook order. */
++export function EditorContextMeter({ useContextEstimate, ...props }: ContextMeterProps & Required<ContextEstimateSeat>) {
++  const estimate = useContextEstimate(value => value)
++  return <ContextMeter {...props} estimate={estimate} />
++}
++
++export function ContextMeter({ useProjection, t, liveOccupancy, estimate }: ContextMeterProps) {
+   const pressure = useProjection('contextPressure')
+-  const breakdown = useProjection('contextBreakdown')
++  const original = useProjection('contextBreakdown')
++  const edited = liveOccupancy === undefined ? estimate : undefined
++  const toolsTokens = original?.toolsTokens ?? 0
++  const breakdown = edited === undefined ? original : { ...edited, toolsTokens }
+   const [open, setOpen] = useState(false)
+   const rootRef = useRef<HTMLSpanElement | null>(null)
+   const panelRef = useRef<HTMLDivElement | null>(null)
+   const capacity = liveOccupancy?.size ?? pressure?.contextWindow
+-  const context = contextOccupancy(liveOccupancy === undefined || capacity === undefined
+-    ? pressure : { pressureTokens: liveOccupancy.used, contextWindow: capacity })
++  const used = liveOccupancy?.used ?? (edited === undefined
++    ? undefined : edited.systemTokens + edited.messageTokens + toolsTokens)
++  const context = contextOccupancy(used === undefined || capacity === undefined
++    ? pressure : { pressureTokens: used, contextWindow: capacity })
+   const available = context !== null
+   const anchorName = `--dsh-context-${useId().replaceAll(':', '')}`
+   useDismissOnOutsidePointer(rootRef, open && available, setOpen, panelRef)
+@@ -84,7 +106,7 @@
+ 
+   if (context === null) return null
+   const percent = context.percent
+-  const reading = `${percent}%`
++  const reading = `${edited === undefined ? '' : '≈'}${percent}%`
+   const [headBefore = '', headAfter = ''] = t('context.aria', { percent: READING_SLOT })
+     .split(READING_SLOT)
+     .map(part => part.trim())
+--- a/packages/client/ui-conversation/src/client/skeleton/InputBar.tsx
++++ b/packages/client/ui-conversation/src/client/skeleton/InputBar.tsx
+@@ -37,14 +37,14 @@
+ import { resolveSubmitMode } from '../input/submission-policy.ts'
+ import { attachmentErrorText, imageSizeText } from '../image-labels.ts'
+ import { isImageMediaType } from '../service.ts'
+-import { ContextMeter } from './ContextMeter.tsx'
++import { ContextMeter, EditorContextMeter, type ContextEstimateSeat } from './ContextMeter.tsx'
+ import { observeControlRow } from './control-row-layout.ts'
+ import css from './InputBar.module.css'
+ 
+-export type InputBarProps = ComposerBarProps
++export type InputBarProps = ComposerBarProps & ContextEstimateSeat
+ 
+ export const InputBar = memo(function InputBar({
+-  useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
++  useSession, useContextEstimate, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
+   retryFileUpload, registerFileIntake,
+   toggleCommandMenu, stop, retry, t,
+   renderSlot, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
+@@ -610,7 +610,10 @@
+         {variant === 'composer' && input !== undefined && sessionId !== undefined
+           ? renderSlot('conversation.composer.dock', {})
+           : null}
+-        {activity ? null : <ContextMeter useProjection={useProjection} t={t} liveOccupancy={liveOccupancy} />}
++        {activity ? null : useContextEstimate === undefined
++          ? <ContextMeter useProjection={useProjection} t={t} liveOccupancy={liveOccupancy} />
++          : <EditorContextMeter useProjection={useProjection} t={t} liveOccupancy={liveOccupancy}
++              useContextEstimate={useContextEstimate} />}
+       </div>
+     </div>
+   )
+--- a/packages/client/ui-conversation/tests/context-meter.client.spec.tsx
++++ b/packages/client/ui-conversation/tests/context-meter.client.spec.tsx
+@@ -4,7 +4,7 @@
+ import { act, cleanup, fireEvent, render } from '@testing-library/react'
+ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+ import { en as commonEn, zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/index.ts'
+-import { ContextMeter, type ContextMeterProps } from '../src/client/skeleton/ContextMeter.tsx'
++import { ContextMeter, EditorContextMeter, type ContextMeterProps } from '../src/client/skeleton/ContextMeter.tsx'
+ import { contextOccupancy } from '../src/client/context-occupancy.ts'
+ import css from '../src/client/skeleton/ContextMeter.module.css'
+ import { en, zh } from '../src/client/locales.ts'
+@@ -48,6 +48,25 @@
+     expect(view.getByRole('dialog').textContent).toContain('~0 / 100')
+     view.rerender(<ContextMeter {...props} />)
+     expect(view.getByRole('dialog').textContent).toContain('~10 / 100')
++  })
++
++  it('uses the edited message budget plus tool schemas until a real sample arrives', () => {
++    const props = {
++      t,
++      useProjection: projections({
++        contextPressure: { contextWindow: 1000, projectedTokens: 940 },
++        contextBreakdown: { systemTokens: 100, toolsTokens: 50, messageTokens: 790 },
++      }),
++      useContextEstimate: () => ({ systemTokens: 40, messageTokens: 110 }),
++    }
++    const view = render(<EditorContextMeter {...props} />)
++    fireEvent.click(view.getByRole('button', { name: '上下文已用 ≈20%' }))
++    expect(view.getByRole('dialog').textContent).toContain('~200 / 1K')
++    expect(view.getByRole('dialog').textContent).toContain('对话消息~110')
++    view.rerender(<EditorContextMeter {...props} liveOccupancy={{ used: 230 }} />)
++    expect(view.getByRole('button', { name: '上下文已用 23%' })).toBeTruthy()
++    view.rerender(<EditorContextMeter {...props} useContextEstimate={() => undefined} />)
++    expect(view.getByRole('button', { name: '上下文已用 94%' })).toBeTruthy()
+   })
+ 
+   it('renders nothing until both pressure and capacity are known', () => {

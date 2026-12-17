@@ -3085,12 +3085,20 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin: 6px 0;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 52%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 4%, var(--dsw-alias-bg-base, #ffffff));
-  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+  min-width: 0;
+  padding: 6px;
+  scroll-margin-top: 12px;
+}
+
+[data-compression-preview] .inlineCompressCard {
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  margin-bottom: 6px;
+}
+
+.inlineCompressCard .editorInput,
+.inlineCompressCard .editorTextarea {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .inlineCompressHead {
@@ -3216,4 +3224,116 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+.userBlockBody [data-message-bubble]:has(> .messagePreviewToggle) {
+  position: relative;
+  padding-right: 36px;
+}
+
+.userBlockBody[data-message-preview] [data-message-bubble] {
+  max-height: calc(4lh + 20px);
+  overflow: clip;
+}
+
+/* Overflow clips at the padding edge. Cover the next line in the native bottom padding. */
+.userBlockBody[data-message-preview] [data-message-bubble]::after {
+  content: '';
+  position: absolute;
+  inset: auto 32px 0 0;
+  height: 10px;
+  background: var(--dsw-specific-bubble);
+  pointer-events: none;
+}
+
+.assistantContent[data-message-preview] {
+  max-height: 4lh;
+  overflow: clip;
+  mask-image: linear-gradient(to bottom, black 75%, transparent);
+}
+
+.messagePreviewToggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+
+.userBlockBody .messagePreviewToggle {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+}
+
+.messagePreviewToggle:hover,
+.messagePreviewToggle:focus-visible {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #64748b) 10%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+/* Diagnostic block row (turn-error, model-retry, turn-max-tokens) with handle & delete button */
+.diagnosticBlockItem {
+  position: relative;
+}
+
+.diagnosticBlockBody {
+  position: relative;
+  padding-right: 36px;
+}
+
+.diagnosticInlineActions {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.65;
+  transition: opacity 120ms ease;
+}
+
+.diagnosticBlockItem:hover .diagnosticInlineActions,
+.diagnosticBlockItem:focus-within .diagnosticInlineActions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.diagnosticInlineDeleteBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-surface, var(--dsw-alias-bg-base, rgba(255, 255, 255, 0.85)));
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.diagnosticInlineDeleteBtn:hover,
+.diagnosticInlineDeleteBtn:focus-visible,
+.diagnosticDeleteBtn:hover,
+.diagnosticDeleteBtn:focus-visible {
+  color: var(--dsw-alias-state-error-primary, #ef4444);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 10%, var(--dsw-alias-bg-surface, transparent));
+  outline: none;
+}
+
+@media (hover: none) {
+  .diagnosticInlineActions {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }

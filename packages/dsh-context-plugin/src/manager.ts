@@ -1,3 +1,4 @@
+import { injectionSource, injectionSources, readSetting, type Audience, type InjectionKey, type InjectionNotice, type Setting } from './injection-policy.ts'
 import { randomUUID } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs'
@@ -763,7 +764,16 @@ export class DshContextManager {
   /** Secondary index of active runs keyed by `runId`. */
   private readonly activeTurnsByRunId = new Map<string, ActiveTurnTracker>()
   private runtimeBridge: HostRuntimeBridge | undefined
-  private compactKeepRecentTurns = 2
+  private compactKeepRecentTurns: number | { get(): number | undefined } = 2
+  compactInstruction: Setting<string> = ''
+  compactPrompt: Setting<string> = ''
+  injectionSettings: Partial<Record<InjectionKey, Setting<Audience>>> = {}
+  private readonly notices = new WeakMap<ContextWorkspaceStore, { turn: number; anchor: string | undefined; items: InjectionNotice[] }>()
+
+  private summaryPrompt(extra?: string, pinnedOnly = false) {
+    const defaults = readSetting(this.compactInstruction)
+    return compressionPrompt([defaults?.trim(), extra?.trim()].filter(Boolean).join('\n'), pinnedOnly, readSetting(this.compactPrompt))
+  }
   private deletePinSetting: boolean | { get(): boolean | undefined } = false
 
   setDeleteSkipsPinned(value: boolean | { get(): boolean | undefined } = false): void {
@@ -820,13 +830,13 @@ export class DshContextManager {
     }
   }
 
-  private isPinnedByDefault(kind: ContextNodeKind): boolean {
+  private isPinnedByDefault(kind: ContextNodeKind | 'compression-group'): boolean {
     const rules = 'get' in this.defaultPinRules ? normalizeDefaultPinRules(this.defaultPinRules.get()) : this.defaultPinRules
     return rules.some((rule) => rule.kind === kind)
   }
 
-  setCompactKeepRecentTurns(turns: number): void {
-    if (!Number.isSafeInteger(turns) || turns < 0) {
+  setCompactKeepRecentTurns(turns: number | { get(): number | undefined }): void {
+    if (typeof turns === 'number' && (!Number.isSafeInteger(turns) || turns < 0)) {
       throw new Error('compactKeepRecentTurns must be a non-negative integer')
     }
     this.compactKeepRecentTurns = turns
@@ -893,9 +903,9 @@ export class DshContextManager {
     const { entries } = store.getCompiledActiveView()
     if (entries.length === 0) return null
     const expectedRevision = graph.revision ?? 0
-    const keepTurns = trigger === 'context-overflow'
-      ? Math.min(this.compactKeepRecentTurns, 1)
-      : this.compactKeepRecentTurns
+    const setting = this.compactKeepRecentTurns
+    const recent = typeof setting === 'number' ? setting : setting.get() ?? 2
+    const keepTurns = trigger === 'context-overflow' ? Math.min(recent, 1) : recent
     const userIndices = entries.flatMap((entry, index) =>
       entry.kind === 'placement' && graph.nodes[entry.nodeId]?.kind === 'user' ? [index] : [])
     if (keepTurns > 0 && userIndices.length <= keepTurns) return null
@@ -931,7 +941,7 @@ export class DshContextManager {
     const retained = entries.flatMap(entry => entry.kind === 'placement' && !targetSet.has(entry.placementId) ? [entry.placementId] : [])
     const collected = await this.ask({
       sessionId, expectedRevision, signal: input.signal, maxTokens: 4096,
-      prompt: compressionPrompt(),
+      prompt: this.summaryPrompt(),
       map: { mode: 'compact', annotations: [
         { label: 'REMOVE', placementIds: plan.frozenPlacementIds },
         { label: 'KEEP', placementIds: retained },
@@ -1009,6 +1019,7 @@ export class DshContextManager {
         title: `Session ${sessionId}`,
         ...(cwd !== undefined ? { projectRoot: cwd } : {}),
       })
+      store.pinNewCompressionGroup = () => this.isPinnedByDefault('compression-group')
       this.stores.set(sessionId, store)
     }
     return store
@@ -1212,6 +1223,32 @@ export class DshContextManager {
       tracker.following = false
     }
     return stillFollowing
+  }
+
+  /** Return null for an owned branch with no known author. Never borrow a sibling's request header. */
+  previousAssistantModel(sessionId: string) {
+    if (this.isExternalSession(sessionId) || !this.hasWorkspace(sessionId)) return undefined
+    const store = this.getStore(sessionId)
+    const visited = new Set<string>()
+    const visit = (id: string): { provider: string; model: string } | null | undefined => {
+      if (visited.has(id)) return undefined
+      visited.add(id)
+      const node = store.getNodeMeta(id)
+      if (node?.kind === 'container') {
+        for (const child of effectiveChildren(node).slice().reverse()) {
+          const found = visit(child)
+          if (found !== undefined) return found
+        }
+      }
+      if (node?.kind !== 'assistant' && node?.kind !== 'tool-pair' && node?.kind !== 'tool-exchange') return undefined
+      return isValidModelSelection(node.model) ? node.model : null
+    }
+    const { entries } = store.getCompiledActiveView()
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const previous = visit(entries[i]!.nodeId)
+      if (previous !== undefined) return { previous }
+    }
+    return { previous: null }
   }
 
   private getLatestRuntimeContextText(store: ContextWorkspaceStore, cursor?: ContextCursor): string | undefined {
@@ -1663,6 +1700,9 @@ export class DshContextManager {
     const targetSlice = targetCursor.kind === 'slice' ? store.getGraph().slices[targetCursor.sliceId] : undefined
     const sliceNewNodeIds: string[] = []
 
+    const previousNotices = this.notices.get(store)
+    const sameTurn = previousNotices?.turn === input.turn
+    const notices = sameTurn ? [...previousNotices.items] : []
     for (const msg of incomingMessages) {
       if (msg.id) {
         if (seenBatchMessageIds.has(msg.id) || this.hasActiveMessageId(store, msg.id, targetCursor)) {
@@ -1674,6 +1714,25 @@ export class DshContextManager {
         userTitlePrefix: `Turn ${input.turn} User`,
       })
       if (classified.action === 'skip') continue
+
+      // Choose the audience once, at admission. Never apply new preferences to old turns.
+      const source = classified.kind === 'context' && !classified.trigger && msg.role === 'user'
+        ? injectionSource(classified.messageSource['kind']) : undefined
+      if (source) {
+        const audience = readSetting(this.injectionSettings[injectionSources[source]])
+        if (audience === 'ignore') continue
+        if (audience === 'user') {
+          const summary = readNonEmptyString(classified.messageSource, 'summary')
+          if (shouldFollow && !notices.some(item => item.id === msg.id)) {
+            const notice = { id: msg.id, source, text: classified.text, ...(summary ? { summary } : {}) }
+            const previous = notices.findIndex(item => item.source === source)
+            if (previous < 0) notices.push(notice)
+            else notices[previous] = notice
+          }
+          continue
+        }
+        if (audience === 'model') classified.messageSource['contextOsAudience'] = 'model'
+      }
 
       // Avoid appending duplicate identical runtime-context snapshots back-to-back on THIS running line
       if (
@@ -1780,6 +1839,11 @@ export class DshContextManager {
       }
     }
 
+    if (shouldFollow) {
+      const anchor = addedRecords.find(record => record.kind === 'user' || record.trigger)?.origin.messageId
+        ?? (sameTurn ? previousNotices.anchor : undefined)
+      this.notices.set(store, { turn: input.turn, anchor, items: notices })
+    }
     if (input.step === 1 && tracker.openingPlacementId === undefined && preStepPlacementId !== undefined) {
       tracker.openingPlacementId = preStepPlacementId
     }
@@ -1851,9 +1915,10 @@ export class DshContextManager {
         }
       }
 
-      const userSource = node?.messageSource
+      const userSource: Record<string, unknown> = node?.messageSource
         ? structuredClone(node.messageSource)
         : { kind: node?.kind === 'runtime-context' ? 'runtime-context' : 'user' }
+      delete userSource['contextOsAudience']
       return {
         id: `ctx_${msg.nodeId}_usr`,
         role: 'user',
@@ -3283,12 +3348,16 @@ export class DshContextManager {
     const ids = input.ownerPlacementId ? [input.ownerPlacementId] : [...(input.placementIds ?? [])]
     const active = new Set(store.getCompiledActiveView(graph.activeCursor).entries.flatMap(e => e.kind === 'placement' ? [e.placementId] : []))
     if (!ids.length || ids.some(id => !active.has(id))) throw new ContextConflictError('选区已不在当前分支')
-    const { branchImpact, frozenCount, retainedCount, warnings } = planCompressionInGraph(graph, ids)
+    const { branchImpact, frozenCount, retainedCount, warnings, frozenPlacementIds } = planCompressionInGraph(graph, ids)
     const children = this.selectedChildren(graph, input)
-    if (!children) return { branchImpact, frozenCount, retainedCount, warnings, revision }
-    const frozen = children.filter(id => !retainForCompression(graph, id))
-    return { revision, branchImpact, frozenCount: frozen.length, retainedCount: children.length - frozen.length,
-      warnings: frozen.some(id => hasPinnedRecursive(graph, id)) ? ['选中组内的钉住项也会随组冻结。'] : [] }
+    if (!children) {
+      const frozen = new Set(frozenPlacementIds)
+      const frozenIndices = ids.flatMap((id, index) => frozen.has(id) ? [index] : [])
+      return { branchImpact, frozenCount, retainedCount, warnings, revision, frozenIndices }
+    }
+    const frozenIndices = children.flatMap((id, index) => retainForCompression(graph, id) ? [] : [index])
+    return { revision, branchImpact, frozenIndices, frozenCount: frozenIndices.length, retainedCount: children.length - frozenIndices.length,
+      warnings: frozenIndices.some(index => hasPinnedRecursive(graph, children[index]!)) ? ['选中组内的钉住项也会随组冻结。'] : [] }
   }
 
   /** Prepare the same isolated turn for an editable, streaming selection preview. */
@@ -3402,7 +3471,7 @@ export class DshContextManager {
       { label: 'KEEP', placementIds: keep },
     )
     const { messages } = this.readAsk(store, {
-      sessionId, prompt: compressionPrompt(effectiveInstruction, pinnedOnly), map: { mode: 'compact', annotations },
+      sessionId, prompt: this.summaryPrompt(effectiveInstruction, pinnedOnly), map: { mode: 'compact', annotations },
     }, this.getLastModelSelection(sessionId) ?? { provider: 'unknown', model: 'unknown' })
     return {
       messages,
@@ -4304,12 +4373,14 @@ export class DshContextManager {
     sessionId: string
     exists: boolean
     revision: number
+    injectionNotices?: InjectionNotice[]
     recentCommits: CommitReceipt[]
     capabilities: SessionCapabilities
     workspaceDir: string
     graph?: ContextWorkspaceGraph
     activeCursor?: ContextCursor
     budget?: {
+      hasUnsentSummary?: boolean
       totalTokens: number
       byCategory: {
         system: number
@@ -4404,7 +4475,11 @@ export class DshContextManager {
       summary: 0,
       other: 0,
     }
+    let messageCount = 0
+    let hasUnsentSummary = false
     for (const item of mat.items) {
+      messageCount += item.messages.length
+      if (item.kind === 'summary' && item.messages.length && messageCount > kvCache.reusableMessages) hasUnsentSummary = true
       if (item.kind === 'system' || item.kind === 'runtime-context' || item.kind === 'context') {
         byCategory.system += item.estimatedTokens
       } else if (item.kind === 'user') {
@@ -4489,10 +4564,12 @@ export class DshContextManager {
     const continuations = graph.activeCursor.kind === 'slice' ? undefined
       : branchOptions(graph.activeCursor.kind === 'placement' ? graph.activeCursor.placementId : null)
     const rawProjection = this.buildRawProjection(sessionId, store, graph, compiledView)
+    const notices = this.notices.get(store)
 
     return {
       sessionId,
       exists: true,
+      injectionNotices: notices && (!notices.anchor || rawProjection.ownedMessageIds.includes(notices.anchor)) ? notices.items : [],
       deleteSkipsPinned: this.deleteSkipsPinned,
       ...(continuations ? { continuations } : {}),
       revision: graph.revision ?? 0,
@@ -4503,6 +4580,7 @@ export class DshContextManager {
       budget: {
         totalTokens: mat.totalEstimatedTokens,
         byCategory,
+        hasUnsentSummary,
         kvCache,
       },
       chain,

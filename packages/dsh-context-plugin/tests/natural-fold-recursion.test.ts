@@ -24,8 +24,15 @@ test('pinned inner compressed group survives larger compression in UI, summary r
     const innerId = store.applyOp({
       type: 'group.compress', placementIds: [first, hidden], summaryTitle: 'Inner', summaryText: 'INNER_SUMMARY',
     }).createdId!
-    store.applyOp({ type: 'node.setPinned', nodeId: store.getGraph().placements[innerId]!.nodeId, pinned: true })
+    const nodeId = store.getGraph().placements[innerId]!.nodeId
+    assert.equal(store.getGraph().nodes[nodeId]!.pinned, true)
     const placementIds = [before, innerId, dropped, after]
+    assert.deepEqual(manager.previewCompression(sessionId, { placementIds }).warnings, [])
+    store.applyOp({ type: 'node.setPinned', nodeId, pinned: false })
+    const risk = manager.previewCompression(sessionId, { placementIds })
+    assert.equal(risk.frozenCount, 2)
+    assert.match(risk.warnings.join(' '), /钉住/)
+    store.applyOp({ type: 'node.setPinned', nodeId, pinned: true })
     const initialPrompt = JSON.stringify(manager.buildSummarizeMessages(sessionId, { placementIds }))
     assert.match(initialPrompt, /INNER_SUMMARY/)
     assert.doesNotMatch(initialPrompt, /HIDDEN_INNER/)

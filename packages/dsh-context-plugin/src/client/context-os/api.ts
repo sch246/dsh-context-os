@@ -140,6 +140,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T
 }
 
+export function generateDraft(sessionId: string, editor: object, signal: AbortSignal) {
+  return requestJson<{ text: string }>('./api/context-os.generate-draft', {
+    method: 'POST', body: JSON.stringify({ sessionId, editor }), signal,
+  })
+}
+
 export interface ChatPage {
   readonly anchorPlacementId?: string | undefined
   readonly beforePlacementId?: string
@@ -282,6 +288,7 @@ export function previewCompression(sessionId: string, selection: CompressionSele
   return requestJson<{
     revision: number
     branchImpact: { kind: 'none' | 'end' | 'middle'; affectedBranchCount: number }
+    frozenIndices: number[]
     frozenCount: number
     retainedCount: number
     warnings: string[]

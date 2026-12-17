@@ -96,6 +96,29 @@ for (const turns of [0, 1, 2]) {
   })
 }
 
+test('repeated /compact keeps the pinned group and its active members when live defaults change', async t => {
+  const { manager, compact, store, append } = fixture(t, 4, true)
+  let pin = true
+  manager.setDefaultPinRules({ get: () => pin ? [{ kind: 'compression-group' }] : [] })
+  await compact()
+  const { group: first } = compressedGroup(store)
+  assert.equal(first.pinned, true)
+  pin = false
+  append('u5', 'user')
+  append('a5', 'assistant')
+  assert.equal((await compact())?.foldedCount, 2)
+  store.reload()
+  const { group: second, compression } = compressedGroup(store)
+  assert.ok(!second.pinned)
+  assert.equal(store.getGraph().nodes[first.id]!.pinned, true)
+  const index = second.children!.indexOf(first.id)
+  assert.ok(index > 0)
+  assert.ok(!compression.frozenSlotIds.includes(second.childSlotIds![index]!))
+  const messages = store.materialize().messages.map(m => m.content).join(' ')
+  assert.match(messages, /u1 detail/)
+  assert.doesNotMatch(messages, /a1 detail|u3 detail/)
+})
+
 test('second manual compaction is idempotent', async (t) => {
   const { compact, store, calls } = fixture(t)
   await compact()
@@ -188,8 +211,9 @@ test('missing runtime/model report actionable errors; invalid configuration is r
   for (const turns of [-1, 0.5, NaN, Infinity]) assert.throws(() => manager.setCompactKeepRecentTurns(turns), /non-negative integer/)
 })
 
-test('merges an existing compressed group with newly aged conversation and restores both layers', async (t) => {
-  const { compact, store, append, calls } = fixture(t)
+test('merges an unpinned compressed group with newly aged conversation and restores both layers', async (t) => {
+  const { manager, compact, store, append, calls } = fixture(t)
+  manager.setDefaultPinRules([{ kind: 'system' }, { kind: 'user' }])
   await compact()
   const { placement: firstPlacement } = compressedGroup(store)
   append('u5', 'user')

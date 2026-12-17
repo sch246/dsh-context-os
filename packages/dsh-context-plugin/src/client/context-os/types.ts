@@ -295,6 +295,7 @@ export interface ChainNodeView {
 }
 
 export interface WorkspaceViewState {
+  readonly injectionNotices?: readonly import('../../injection-policy.ts').InjectionNotice[]
   /** Only chain[start … end) has bodies. Directory rows must never enter the editor. */
   readonly chatWindow?: {
     readonly start: number
@@ -328,6 +329,7 @@ export interface WorkspaceViewState {
     }>>
   }
   readonly budget?: {
+    readonly hasUnsentSummary?: boolean
     readonly totalTokens: number
     readonly byCategory: {
       readonly system: number

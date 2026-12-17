@@ -46,7 +46,10 @@ test('deleting a whole suffix opens the adjacent branch tip and persists it acro
 })
 
 test('default pin rules apply to newly created messages without changing existing pins', (t) => {
-  assert.deepEqual(Config({}).defaultPinRules.get(), [{ kind: 'system' }, { kind: 'user' }])
+  assert.deepEqual(Config({}).defaultPinRules.get(), [{ kind: 'system' }, { kind: 'user' }, { kind: 'compression-group' }])
+  const original = [{ kind: 'system' }, { kind: 'user' }] as const
+  assert.deepEqual(Config({ defaultPinRules: original }).defaultPinRules.get(), original)
+  assert.deepEqual(Config({ defaultPinRules: [{ kind: 'compression-group' }] }).defaultPinRules.get(), [{ kind: 'compression-group' }])
   assert.deepEqual(Config({ defaultPinRules: [] }).defaultPinRules.get(), [])
   assert.throws(() => Reflect.apply(Config, undefined, [{ defaultPinRules: [{ kind: 'fold' }] }]))
   assert.throws(() => Reflect.apply(Config, undefined, [{ defaultPinRules: [{ kind: 'user', condition: 'x' }] }]))

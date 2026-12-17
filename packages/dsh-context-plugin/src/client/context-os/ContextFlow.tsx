@@ -7,14 +7,25 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type DragEvent,
   type MouseEvent,
   type ReactElement,
+  type ReactNode,
 } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ChatFlowContextOsProps, ChatFlowSlotProps } from './host-kit.tsx'
 import { useHostKit } from './host-kit.tsx'
+import { getRailJumpAlign } from '../HandleVisibilitySetting.tsx'
+import { scrollElementToAlignedPosition } from './scroll-align.ts'
+import { DiagnosticBlockRow } from './DiagnosticBlockRow.tsx'
+import {
+  dismissDiagnosticForSession,
+  dismissedDiagnosticsStore,
+  getDiagnosticDismissKey,
+  isDiagnosticChatNode,
+} from './dismissed-diagnostics.ts'
 import {
   applyContextOp,
   applyContextOps,
@@ -55,6 +66,8 @@ import {
 import css from './ContextOS.module.css'
 import { useContextHighlight, type FlowRangeSelectTarget } from './highlight.ts'
 import { InlineBranchRow } from './InlineBranchRow.tsx'
+import { createPortal } from 'react-dom'
+import { PreviewContext, previewRows, type CompressionPreview } from './CompressionPreview.tsx'
 import { InlineCompressEditor, type CompressionSelection } from './InlineCompressEditor.tsx'
 import { getLiveNodeIndexForSnapshot } from './native-adapters.ts'
 import { RunTraceDrawer } from './RunTraceDrawer.tsx'
@@ -252,6 +265,7 @@ type ShiftAnchorState =
     }
 
 export interface ContextFlowProps extends ChatFlowSlotProps {
+  readonly children?: ReactNode
   readonly contextOs: ChatFlowContextOsProps
 }
 
@@ -265,7 +279,7 @@ function extractCursorIdFromState(state: ChatFlowContextOsProps['state']): strin
 export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): ReactElement {
   const { ChatNodeSeat, PendingSteeringBubble, PendingSubmissionBubble, RunningStatus } = useHostKit().components
   const {
-    contextOs, pendingInputs, deferCollapse,
+    contextOs, pendingInputs, deferCollapse, children,
     useSession, useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation, useConnectionState,
     useStore, actions, renderSlot, renderFactorySlot, t, useGroupAction,
     cwd, openFile, inspectCall, forkAt, loadImage,
@@ -276,6 +290,18 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     setState, refresh, loadDetail, loadAll, pendingScrollPlacementId, clearPendingScroll,
     registerFloatingActions, onFloatingBusyChange,
   } = contextOs
+
+  const dismissedDiagnosticsMap = useSyncExternalStore(
+    dismissedDiagnosticsStore.subscribe,
+    dismissedDiagnosticsStore.getSnapshot,
+  )
+  const dismissedDiagnosticKeys = useMemo(
+    () => new Set(dismissedDiagnosticsMap[sessionId] ?? []),
+    [dismissedDiagnosticsMap, sessionId],
+  )
+  const handleDismissDiagnostic = useCallback((dismissKey: string) => {
+    dismissDiagnosticForSession(sessionId, dismissKey)
+  }, [sessionId])
 
   const chatSnapshot = useChat((s) => s)
   const nodeStore = chatSnapshot.nodes
@@ -324,10 +350,24 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
   }, [])
   const [hoverPreview, setHoverPreview] = useState<{ key: string; intent: HoverPreviewIntent } | null>(null)
   const [tempGroupPreview, setTempGroupPreview] = useState<HoverPreviewIntent>(null)
+  const previewFallback = useRef<HTMLDivElement>(null)
   const [summarizeTarget, setSummarizeTarget] = useState<{
     selection: CompressionSelection
     baseRevision: number
+    preview: CompressionPreview
+    scroller: HTMLElement | null
+    scrollTop: number
   } | null>(null)
+  const updatePreview = useCallback((frozenIndices: readonly number[] | undefined, revision: number) => {
+    setSummarizeTarget(target => target && target.preview.frozenIndices !== frozenIndices
+      ? { ...target, preview: { ...target.preview, frozenIndices: revision === state.revision ? frozenIndices : undefined } }
+      : target)
+  }, [state.revision])
+  const cancelCompression = useCallback(() => {
+    const { scroller, scrollTop } = summarizeTarget ?? {}
+    setSummarizeTarget(null)
+    if (scroller && scrollTop !== undefined) requestAnimationFrame(() => { scroller.scrollTop = scrollTop })
+  }, [summarizeTarget])
   const [deleteSkipsPinned, setDeleteSkipsPinned] = useState(state.deleteSkipsPinned === true)
   useEffect(() => {
     setDeleteSkipsPinned(state.deleteSkipsPinned === true)
@@ -599,7 +639,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         `[data-placement-id="${escapeAttrValue(pendingScrollPlacementId)}"]`,
       )
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        scrollElementToAlignedPosition(el, null, getRailJumpAlign(), 'smooth')
         setJumpFlashId(pendingScrollPlacementId)
         flashTimerId = window.setTimeout(() => setJumpFlashId(null), 1600)
         clearPendingScroll()
@@ -1766,7 +1806,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (pendingCrossBranchDelete) { setPendingCrossBranchDelete(null); return }
-        if (summarizeTarget) { setSummarizeTarget(null); return }
+        if (summarizeTarget) { cancelCompression(); return }
         if (tracesOpen) { setTracesOpen(false); return }
         const latest = Array.from(edits).reverse().find(([, entry]) => entry.before)
         if (latest && !busy) { handleCancelEdit(latest[0]); return }
@@ -1854,7 +1894,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       window.removeEventListener('paste', onPaste)
     }
   }, [
-    pendingCrossBranchDelete, summarizeTarget, tracesOpen,
+    pendingCrossBranchDelete, summarizeTarget, cancelCompression, tracesOpen,
     edits, busy, selectedIdentity, activeSelection, editable,
     state.undoRedo.canUndo, state.undoRedo.canRedo, hoveredSeam, seamAnchor, committedItems,
     handleCopyNodes, handleCancelEdit, handleCommitEdit,
@@ -2008,9 +2048,31 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
       ? { placementIds: nodes.map(node => node.placementId!) }
       : { ownerPlacementId: scope.ownerPlacementId, containerPath: scope.containerPath,
           childSteps: nodes.map((node, i) => ({ index: start + i, expectedNodeId: node.nodeId })) }
-    setSummarizeTarget({ selection, baseRevision: state.revision })
+    const host = document.createElement('div')
+    const scroller = rootRef.current?.closest<HTMLElement>('[data-conversation-scroll]') ?? null
+    setSummarizeTarget({ selection, baseRevision: state.revision, scroller, scrollTop: scroller?.scrollTop ?? 0,
+      preview: { host, fallback: previewFallback, scopeKey: activeSelection.scopeKey, start, count: nodes.length } })
     setSelectedIdentity(null)
   }, [activeSelection, state.revision, summarizeTarget])
+
+  const draftPreview = useMemo(() => {
+    if (!summarizeTarget) return null
+    const { selection, preview } = summarizeTarget
+    if (!('placementIds' in selection)) return preview
+    // Live rows do not have placement IDs and must never get hidden with an unrelated selection.
+    const start = effectiveReconciledItems.findIndex(row => row.kind === 'committed' && row.node.placementId === selection.placementIds[0])
+    if (start < 0 || !selection.placementIds.every((id, i) => {
+      const row = effectiveReconciledItems[start + i]
+      return row?.kind === 'committed' && row.node.placementId === id
+    })) return null
+    return { ...preview, start }
+  }, [summarizeTarget, effectiveReconciledItems])
+  useLayoutEffect(() => {
+    const host = summarizeTarget?.preview.host
+    if (host && !host.isConnected) previewFallback.current?.append(host)
+  }, [summarizeTarget, draftPreview])
+  const previewHost = summarizeTarget?.preview.host
+  useLayoutEffect(() => () => { previewHost?.remove() }, [previewHost])
 
 
   return (
@@ -2099,10 +2161,38 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
 
       {/* Strictly ordered top-level reading anchors for ChatViewport.readVisibleTurn() (②) */}
       <div className={css.flowList} data-chat-read-anchors="true">
-        {effectiveReconciledItems.flatMap((item, flowIdx): ReactElement[] => {
+        <PreviewContext.Provider value={draftPreview?.scopeKey === 'root' ? null : draftPreview}>
+        {previewRows(effectiveReconciledItems.map((item, flowIdx): ReactElement[] => {
           if (item.kind === 'live-native') {
             const readingTurn = turnByOccurrenceKey?.get(item.occurrenceKey)
               ?? turnByOccurrenceKey?.get(item.chatNodeKey)
+            if (isDiagnosticChatNode(item.chatNode)) {
+              const dismissKey = getDiagnosticDismissKey(item.chatNode)
+              if (dismissKey && dismissedDiagnosticKeys.has(dismissKey)) {
+                return []
+              }
+              const kindLabel = item.chatNode.kind === 'model-retry'
+                ? '重试提示'
+                : item.chatNode.kind === 'turn-max-tokens'
+                  ? '截断提示'
+                  : '报错提示'
+              return [
+                <DiagnosticBlockRow
+                  key={item.occurrenceKey}
+                  occurrenceKey={item.occurrenceKey}
+                  dismissKey={dismissKey ?? item.occurrenceKey}
+                  kindLabel={kindLabel}
+                  onDismiss={handleDismissDiagnostic}
+                >
+                  <ChatNodeSeat
+                    {...seatProps}
+                    nodeKey={item.chatNodeKey}
+                    readingTurn={readingTurn}
+                    bypassProcessFolding
+                  />
+                </DiagnosticBlockRow>,
+              ]
+            }
             return [
               <ChatNodeSeat
                 {...seatProps}
@@ -2173,7 +2263,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
                 && item.node.origin?.turn !== undefined
                 && lastAssistantIdxByTurn.get(item.node.origin.turn) === idx
               }
-              editable={editable}
+              editable={editable && !summarizeTarget}
               busy={busy || loading}
               hasClipboard={hasClipboard}
               nodeStore={nodeStore}
@@ -2247,12 +2337,13 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           rowElements.push(windowed ? (
             <WindowedBlock key={itemKey} node={item.node} occurrenceKey={itemKey} index={idx}
               turn={turnByOccurrenceKey?.get(itemKey)} initial={idx >= committedItems.length - 32}
-              retain={editing || jumping || selectionEdge}>
+              retain={editing || jumping || selectionEdge || (!!summarizeTarget && 'ownerPlacementId' in summarizeTarget.selection && pid === summarizeTarget.selection.ownerPlacementId)}>
               {renderBlock}
             </WindowedBlock>
           ) : renderBlock())
           return rowElements
-        })}
+        }), 'root', draftPreview).flat()}
+        </PreviewContext.Provider>
 
         {state.continuations && !windowTruncatedBelow && (
           <InlineBranchRow
@@ -2264,14 +2355,15 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
           />
         )}
 
-        {summarizeTarget && (
+        <div ref={previewFallback} style={{ display: 'contents' }} />
+        {summarizeTarget && createPortal(
           <InlineCompressEditor sessionId={sessionId} busy={busy} selection={summarizeTarget.selection}
             revision={summarizeTarget.baseRevision} currentRevision={state.revision}
-            onCancel={() => setSummarizeTarget(null)}
+            onPreview={updatePreview} onCancel={cancelCompression}
             onConfirm={async (summaryTitle, summaryText, crossBranchStrategy, expectedRevision) => {
               const res = await applyOp({ type: 'group.compress', ...summarizeTarget.selection, summaryTitle, summaryText, crossBranchStrategy }, { expectedRevision })
               if (res) setSummarizeTarget(null)
-            }} />
+            }} />, summarizeTarget.preview.host
         )}
         {/* Shared native pending echoes and running status tail */}
         {pendingInputs.map((item) =>
@@ -2296,6 +2388,7 @@ export const ContextFlow = memo(function ContextFlow(props: ContextFlowProps): R
         {(branchRunning || holding) && (
           <RunningStatus key="running" startTime={runningStartTime} paused={disconnected} holding={holding} t={t} />
         )}
+        {children}
       </div>
 
       {pendingCrossBranchDelete !== null && (

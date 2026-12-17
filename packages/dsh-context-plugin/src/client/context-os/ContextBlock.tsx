@@ -42,6 +42,7 @@ import type {
 } from './host-kit.tsx'
 import type { ChatNodeStore, UserMessageNode } from './host-kit.tsx'
 import { useHostKit } from './host-kit.tsx'
+import { useMessagePreview } from './CollapsibleUserBubble.tsx'
 import {
   ActionMatrix2x2,
   BlockEditor,
@@ -50,7 +51,9 @@ import {
   draftTreeNodeToChainNodeView,
 } from './BlockEditor.tsx'
 import { childKey, hasOpenParent, insertionKey, type EditSession } from './edit-session.ts'
+import { GenerateDraft } from './GenerateDraft.tsx'
 import { useFields, type Fields } from './editor-fields.ts'
+import { collectFrozenRuns, previewRows, useCompressionPreview } from './CompressionPreview.tsx'
 import { resolveBlockHighlight, useContextHighlight } from './highlight.ts'
 import css from './ContextOS.module.css'
 import { EditActionCluster, type DeletePopoverPlacement } from './EditActionCluster.tsx'
@@ -319,14 +322,7 @@ export function resolveChildPathView(
 
 export function frozenRuns(node: ChainNodeView) {
   const frozen = new Set(node.compression?.frozenSlotIds)
-  const runs = new Map<number, { start: number; slot: string; count: number }>()
-  node.children?.forEach(({ slotId }, index) => {
-    if (!slotId || !frozen.has(slotId)) return
-    const run = runs.get(index - 1) ?? { start: index, slot: slotId, count: 0 }
-    run.count++
-    runs.set(index, run)
-  })
-  return runs
+  return collectFrozenRuns((node.children ?? []).map(({ slotId }) => slotId && frozen.has(slotId) ? slotId : undefined))
 }
 
 export function hasPinnedRecursiveView(node: ChainNodeView): boolean {
@@ -566,7 +562,7 @@ const ControlledToolCallSlot = memo(function ControlledToolCallSlot({
   )
 })
 
-export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps): ReactElement {
+export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps): ReactElement | null {
   const { components, utils: hostUtils, styles } = useHostKit()
   const { MessageIconActions } = components
   const { markdownLabels, formatRunDuration } = hostUtils
@@ -600,6 +596,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const [detailPending, setDetailPending] = useState(false)
   const [detailError, setDetailError] = useState<string | null>(null)
 
+  const compressionPreview = useCompressionPreview()
   const highlight = useContextHighlight()
   const {
     setVisibleUser, setLinkedHover, clearLinkedHoverIfSource, flipRegistry,
@@ -896,15 +893,21 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const primaryToolOpen = primaryToolCallKey !== null
     ? (collapsedMap[primaryToolCallKey] !== undefined ? !collapsedMap[primaryToolCallKey]! : false)
     : false
-  const effectiveOpen = primaryToolCallKey !== null ? primaryToolOpen : !collapsed
+  const preview = useMessagePreview(isEditingThis ? null : preparedUser ? 'user' : nativeTurnTail ? 'assistant' : null,
+    preparedUser ?? nativeAssistant)
+  const effectiveOpen = preview.long ? !preview.collapsed : primaryToolCallKey !== null ? primaryToolOpen : !collapsed
 
   const toggleBlockDisclosure = useCallback(() => {
+    if (preview.long) {
+      preview.toggle()
+      return
+    }
     if (primaryToolCallKey !== null) {
       applyCollapse(primaryToolCallKey, primaryToolOpen)
       return
     }
     applyCollapse(collapseKey, !collapsed)
-  }, [primaryToolCallKey, primaryToolOpen, collapseKey, collapsed, applyCollapse])
+  }, [preview.long, preview.toggle, primaryToolCallKey, primaryToolOpen, collapseKey, collapsed, applyCollapse])
 
   const openEditorWithFocus = useCallback((initialToolFocus?: ToolExchangeEditFocus) => {
     if (!editable || busy || node.implicit) return
@@ -1011,7 +1014,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   }, [onDragSourceEnd])
 
   const handleTriggerClick = useCallback((e: MouseEvent<HTMLElement>, disclosure?: { readonly key: string; readonly open: boolean }) => {
-    if (!e.shiftKey && scrollToStickyHandleStart(e.currentTarget)) {
+    if (!preview.long && !e.shiftKey && scrollToStickyHandleStart(e.currentTarget)) {
       e.stopPropagation()
       closeMenuImmediate()
       return
@@ -1041,7 +1044,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     }
     if (disclosure) applyCollapse(disclosure.key, disclosure.open)
     else toggleBlockDisclosure()
-  }, [clearMenuTimers, closeMenuImmediate, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, node.kind, hasHandleMenuItems, openMenuAt, onBlockClick, onRecordShiftAnchor, applyCollapse, toggleBlockDisclosure])
+  }, [preview.long, clearMenuTimers, closeMenuImmediate, effectiveBlockScope, effectiveBlockIndex, editable, flipRegistry, node.kind, hasHandleMenuItems, openMenuAt, onBlockClick, onRecordShiftAnchor, applyCollapse, toggleBlockDisclosure])
 
   const hasTypeIconHandle = node.kind === 'system'
     || node.kind === 'runtime-context'
@@ -1075,7 +1078,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     </Tooltip>
   )
   const showLeftStickyRail = showHandle && !hasHostLeadingHandle
-  const handleTitle = '吸顶时回到片段开头 · 原位点击折叠/展开' + (hasHandleMenuItems ? ' · 拖拽移动 · ← 操作' : '')
+  const handleTitle = (preview.long ? (preview.collapsed ? '展开完整消息' : '收起消息') : '吸顶时回到片段开头 · 原位点击折叠/展开') + (hasHandleMenuItems ? ' · 拖拽移动 · ← 操作' : '')
   const handleLabel = `上下文把手（${handleTitle}）`
   const hostLeadingHandle: LeadingHandleOptions | undefined = showHandle && hasHostLeadingHandle ? {
     label: handleLabel,
@@ -1403,7 +1406,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             </div>
           ) : null
         ) : (
-          children.map((child, cIdx) => {
+          previewRows(children.map((child, cIdx) => {
             const run = runs.get(cIdx)
             const frozenHere = run !== undefined
             const runKey = `${collapseKey}:frozen:${run?.slot}`
@@ -1681,7 +1684,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                 )}
               </div>
             )
-          })
+          }), childScopeKey, compressionPreview)
         )}
       </div>
     )
@@ -1710,7 +1713,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
 
     if (node.kind === 'user' && preparedUser) {
       const firstLine = (preparedUser.text || node.title).split('\n')[0]?.slice(0, 80) || '用户消息'
-      return collapsed ? (
+      return collapsed && !preview.long ? (
         renderIntegratedDisclosureHeader({
           icon: <IconListPenOutlineRegular size={14} />,
           title: '用户',
@@ -1719,20 +1722,16 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           rightControls: renderFragmentActionCluster('编辑'),
         })
       ) : (
-        <div
-          className={`${msgCss.userRow} ${css.userBlockBody}`}
-          data-actions-reveal="always"
-        >
+        <div ref={preview.ref} className={`${msgCss.userRow} ${css.userBlockBody}`}
+          data-actions-reveal="always" data-message-preview={preview.collapsed || undefined}>
           {renderFactorySlot('conversation.chat.user.content', {
             content: preparedUser,
             loadImage,
             facts: EMPTY_TEXT_FACTS,
             interactive: true,
           })}
-          <div
-            className={css.userActionsRow}
-            data-text-interaction-exclude=""
-          >
+          {preview.action}
+          <div className={css.userActionsRow} data-text-interaction-exclude="">
             <MessageIconActions
               text={preparedUser.text}
               time={node.updatedAt}
@@ -1797,12 +1796,11 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
     }
 
     if (node.kind === 'assistant' && nativeAssistant && nativeTurnTail) {
-      const preview = (node.effectiveText ?? node.body.text ?? node.title).split('\n')[0]?.slice(0, 80) || '助手回复'
-      if (collapsed) {
+      if (collapsed && !preview.long) {
         return renderIntegratedDisclosureHeader({
           icon: <IconBrowseOutlineRegular size={14} />,
           title: '助手',
-          subtitle: preview,
+          subtitle: (node.effectiveText ?? node.body.text ?? node.title).split('\n')[0]?.slice(0, 80) || '助手回复',
           open: false,
           rightControls: renderFragmentActionCluster('编辑'),
         })
@@ -1827,11 +1825,14 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
           className={css.assistantBlockBody}
           data-actions-reveal={tailActionsReveal}
         >
-          {renderSlot(
-            'conversation.chat.node',
-            { node: nativeAssistant, cwd, openFile, inspectCall, forkAt, loadImage },
-            { entryKey: 'assistant-step', hookContext: nodeHookContext },
-          )}
+          <div ref={preview.ref} className={css.assistantContent} data-assistant-content="" data-message-preview={preview.collapsed || undefined}>
+            {renderSlot(
+              'conversation.chat.node',
+              { node: nativeAssistant, cwd, openFile, inspectCall, forkAt, loadImage },
+              { entryKey: 'assistant-step', hookContext: nodeHookContext },
+            )}
+          </div>
+          {preview.action}
           <div className={css.assistantTailWrap} data-text-interaction-exclude="">
             {renderSlot(
               'conversation.chat.node',
@@ -2180,6 +2181,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               data-text-interaction-exclude=""
               onClick={(e) => e.stopPropagation()}
             >
+              {isGroupEditingThis && entry && !node.compression && <GenerateDraft sessionId={sessionId} source={entry.fields} busy={busy} />}
               {isGroupEditingThis ? insideDraft ? (
                 <>
                   <button type="button" className={`${css.btn} ${css.btnSm} ${css.btnGhost}`} disabled={busy}
@@ -2244,6 +2246,8 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
       </div>
     )
   }
+
+  if (node.kind === 'context' && node.messageSource?.['contextOsAudience'] === 'model') return null
 
   const resolvedTopTurn = !insideGroup ? (chatTurn ?? node.origin?.turn) : undefined
   const emitOwnFlowHover = (): void => {
@@ -2353,7 +2357,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
               ].filter(Boolean).join(' ')}
               draggable={canDragBlock}
               aria-label={handleLabel}
-              aria-expanded={hasHandleMenuItems && menuOpen ? true : effectiveOpen}
+              aria-expanded={preview.long ? effectiveOpen : (hasHandleMenuItems && menuOpen) || effectiveOpen}
               title={handleTitle}
               onMouseEnter={(e) => scheduleOpenMenuAt(e.currentTarget)}
               onMouseLeave={scheduleCloseMenu}
@@ -2381,6 +2385,8 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             onKeyDown={(event) => {
               if (event.key === 'ArrowRight') { menuAnchorEl?.focus(); closeMenuImmediate() }
             }}>
+            {preview.long && actionIcon(preview.collapsed ? '展开完整消息' : '收起消息',
+              preview.collapsed ? <IconChevronDownOutlineRegular size={15} /> : <IconChevronUpOutlineRegular size={15} />, preview.toggle)}
             {actionIcon(node.pinned ? '取消钉住' : '钉住', <IconPinFillRegular size={15} />, () =>
               onTogglePin(node, insideGroup ? { ownerPlacementId: effectiveOwnerPlacementId, childStepPath } : undefined))}
             {canUngroupBlock && !node.compression && actionIcon('解散组', <IconLayersOutlineRegular size={15} />, handleUngroupBlock)}

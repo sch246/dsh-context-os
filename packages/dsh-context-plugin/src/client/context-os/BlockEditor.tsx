@@ -1,3 +1,4 @@
+import { GenerateDraft } from './GenerateDraft.tsx'
 import { createFields, useFields, type Fields } from './editor-fields.ts'
 import {
   useCallback,
@@ -718,6 +719,7 @@ export function applyPayloadToChainNodeView(
 type MatrixColumn = 'branch' | 'save'
 
 export interface ActionMatrix2x2Props {
+  generate?: ReactNode
   nodeKind: ContextNodeKind
   busy: boolean
   summaryMember?: boolean | undefined
@@ -735,6 +737,7 @@ export interface ActionMatrix2x2Props {
 
 export function ActionMatrix2x2({
   nodeKind,
+  generate,
   busy,
   onSelect,
   summaryMember,
@@ -879,6 +882,7 @@ export function ActionMatrix2x2({
       data-popover-side={effectivePopoverSide}
     >
       <div className={css.matrix}>
+        {generate}
         {summaryMember && <span className={css.editHint}>截断后续前请先解压</span>}
         <button
           type="button"
@@ -2329,6 +2333,7 @@ export function BlockEditor({
     draftMode || (insideGroup !== undefined ? insideGroup : allowBranchActions === false)
   const [local] = useState(() => source ?? createFields(buildInitialFieldsFromChain(node)))
   const fields = useFields(source ?? local)
+  const [summaryInstruction, setSummaryInstruction] = useState('')
   const setFields = (source ?? local).write
   const hadInitialReasoning = Boolean(node.body.reasoning && node.body.reasoning.length > 0)
   const [legacyReasoningOpen, setLegacyReasoningOpen] = useState(hadInitialReasoning)
@@ -2380,6 +2385,8 @@ export function BlockEditor({
     align: 'start' | 'end'
     borderless?: boolean
   }): ReactElement => {
+    const generate = sessionId && <GenerateDraft sessionId={sessionId} source={source ?? local} busy={busy}
+      summaryInstruction={summaryMember ? summaryInstruction : undefined} />
     const inline = placement === 'header'
     const btnSizeClass = inline ? css.btnSm : css.btnCompact
     const containerClass = [
@@ -2397,6 +2404,7 @@ export function BlockEditor({
           data-actions-align={align}
         >
           <div className={css.matrix}>
+            {generate}
             <button
               type="button"
               className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}
@@ -2424,6 +2432,7 @@ export function BlockEditor({
       return (
         <ActionMatrix2x2
           nodeKind={node.kind}
+          generate={generate}
           busy={busy}
           inline={inline}
           placement={placement}
@@ -2443,6 +2452,7 @@ export function BlockEditor({
         data-actions-align={align}
       >
         <div className={css.matrix}>
+          {generate}
           <button
             type="button"
             className={`${css.btn} ${btnSizeClass} ${css.btnGhost}`}
@@ -2738,8 +2748,8 @@ export function BlockEditor({
           className={`${css.editorInput} ${css.inlineTitleInput}`}
           value={fields.title}
           onChange={(e) => setFields((prev) => ({ ...prev, title: e.target.value }))}
-          placeholder="片段标题"
-          aria-label="片段标题"
+          placeholder={summaryMember ? '摘要标题' : '片段标题'}
+          aria-label={summaryMember ? '摘要标题' : '片段标题'}
         />
 
         {isContextKind && (
@@ -2794,11 +2804,18 @@ export function BlockEditor({
         </div>
       )}
 
+      {summaryMember && sessionId && (
+        <div className={css.editorField}>
+          <input className={css.editorInput} value={summaryInstruction} aria-label="摘要生成要求"
+            placeholder="生成要求（可选）" onChange={e => setSummaryInstruction(e.target.value)} />
+        </div>
+      )}
       <div className={css.editorField} data-editor-section="body">
         <AutoGrowTextarea
           className={css.editorTextarea}
           minRows={3}
           maxRows={14}
+          aria-label={summaryMember ? '摘要正文' : undefined}
           value={fields.text}
           onChange={(e) => setFields((prev) => ({ ...prev, text: e.target.value }))}
           placeholder="输入正文内容..."
@@ -3830,6 +3847,10 @@ export function GroupDraftEditor({
     }
   }
 
+  const groupTitle = useMemo<Pick<Fields, 'read' | 'write'>>(() => {
+    const read = (): NodeFieldsValue => ({ kind: 'container', title: draftRef.current.title, text: '', reasoning: '' })
+    return { read, write: update => renameNode(draftRef.current.uid, (typeof update === 'function' ? update(read()) : update).title) }
+  }, [renameNode])
   const directCount = (draft.children ?? []).length
   const totalTokens = estimateDraftTokens(draft)
 
@@ -3880,6 +3901,7 @@ export function GroupDraftEditor({
         <span className={css.groupEditMeta}>
           {directCount} 项 · ~{formatTokensCompact(totalTokens)} tok
         </span>
+        {sessionId && <GenerateDraft sessionId={sessionId} source={groupTitle} busy={busy} />}
         {!insideGroup ? (
           <ActionMatrix2x2
             nodeKind="container"

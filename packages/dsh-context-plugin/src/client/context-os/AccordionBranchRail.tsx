@@ -32,6 +32,8 @@ import {
   useContextHighlight,
   type ViewportVisibleRange,
 } from './highlight.ts'
+import { getRailJumpAlign } from '../HandleVisibilitySetting.tsx'
+import { scrollElementToAlignedPosition } from './scroll-align.ts'
 import type { TurnRailItem } from './host-kit.tsx'
 import {
   buildAccordionRailModel,
@@ -1023,8 +1025,14 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
         ?? column.querySelector<HTMLElement>(
           `[data-context-block="${CSS.escape(bar.anchorOccurrenceKey)}"]`,
         )
-      if (target && typeof target.scrollIntoView === 'function') {
-        target.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'center' })
+      // The placeholder height is an estimate. Let ContextFlow mount the real row before aligning it.
+      if (target && !(target.hasAttribute('data-window-placeholder') && bar.placementId && onNavigatePlacement)) {
+        scrollElementToAlignedPosition(
+          target,
+          scrollContainerRef.current,
+          getRailJumpAlign(),
+          preferredScrollBehavior(),
+        )
         return
       }
     }
@@ -1036,7 +1044,7 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
       const nativeItem = nativeByTurn.get(bar.turn)
       if (nativeItem) onNavigateTurn(nativeItem)
     }
-  }, [flowColumnRef, nativeByTurn, onNavigateTurn, onNavigatePlacement])
+  }, [flowColumnRef, scrollContainerRef, nativeByTurn, onNavigateTurn, onNavigatePlacement])
 
   const scrollToFork = useCallback((fork: RailForkAtom) => {
     const column = flowColumnRef.current
@@ -1044,13 +1052,18 @@ export const AccordionBranchRail = memo(function AccordionBranchRail({
     const target =
       column.querySelector<HTMLElement>(`[data-fork-placement-id="${CSS.escape(fork.forkPlacementId)}"]`)
       ?? column.querySelector<HTMLElement>(`[data-context-block="${CSS.escape(fork.anchorOccurrenceKey)}"]`)
-    if (target && typeof target.scrollIntoView === 'function') {
-      target.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'center' })
+    if (target) {
+      scrollElementToAlignedPosition(
+        target,
+        scrollContainerRef.current,
+        getRailJumpAlign(),
+        preferredScrollBehavior(),
+      )
     } else {
       const child = fork.items[fork.activeIndex]
       if (child) onNavigatePlacement?.(child.id)
     }
-  }, [flowColumnRef, onNavigatePlacement])
+  }, [flowColumnRef, scrollContainerRef, onNavigatePlacement])
 
   const showPreviewForElement = useCallback((el: HTMLElement, title: string, subtitle?: string) => {
     const navRect = navRef.current?.getBoundingClientRect()

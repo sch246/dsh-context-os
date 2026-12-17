@@ -56,7 +56,22 @@ export function openEdit(session: EditSession, key: string, node: ChainNodeView,
   }
   const before = { entries, focus: focus && contains(key, focus.key) ? focus : undefined }
   const fields = session.get(key)?.fields ?? createFields(buildInitialFieldsFromChain(node))
-  return new Map(session).set(key, { target, fields, before })
+  const next = new Map(session).set(key, { target, fields, before })
+  // Open the summary inside the group's savepoint. Preserve any independent editor
+  // already open on this occurrence, including its own cancel history.
+  if (!target.isGroup || !node.compression) return next
+  const { summarySlotId } = node.compression
+  const index = node.children?.findIndex(child => child.slotId === summarySlotId) ?? -1
+  const summary = node.children?.[index]
+  if (!summary) return next
+  const id = childKey(key, summary, index)
+  if (next.get(id)?.before) return next
+  return openEdit(next, id, summary, {
+    nodeId: summary.nodeId,
+    ownerPlacementId: target.ownerPlacementId,
+    childStepPath: [...target.childStepPath ?? [], { index, expectedNodeId: summary.nodeId }],
+    baseRevision: target.baseRevision,
+  })
 }
 
 export function hasOpenParent(session: EditSession, key: string) {

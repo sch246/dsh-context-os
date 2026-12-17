@@ -47,6 +47,19 @@
 }
 
 .field summary { cursor: pointer; }
+.compactEditor { margin-top: 12px; }
+.compactEditor textarea, .audience {
+  box-sizing: border-box;
+  font: inherit;
+  color: inherit;
+  background: var(--dsw-alias-bg-surface);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+.compactEditor textarea { width: 100%; min-width: 0; resize: vertical; }
+.compactEditor > button { margin-top: 4px; color: var(--dsw-alias-brand-primary); }
+.compactEditor > button:disabled { opacity: .5; cursor: default; }
 
 .input {
   display: grid;
@@ -71,3 +84,39 @@
 
 .actions [role=alert] { color: var(--dsw-alias-state-error-primary); }
 .actions button { flex: none; }
+
+.segmented {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  background: var(--dsw-alias-fill-secondary, rgba(128, 128, 128, 0.12));
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.18));
+}
+
+.segmentBtn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.segmentBtn:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.segmentBtnActive {
+  background: var(--dsw-alias-bg-surface, var(--dsw-alias-bg-base, #fff));
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}

@@ -1409,6 +1409,7 @@ function createCompressionGroup(
   members: string[],
   slots: string[],
   frozen: boolean[],
+  pinned: boolean,
   title: string,
   text: string,
   now: number,
@@ -1418,7 +1419,7 @@ function createCompressionGroup(
   const summarySlotId = allocateSlotId(graph)
   const children = members.map((id, i) => frozen[i] ? snapshotCompressionMember(graph, bodies, id, now) : id)
   const id = createNodeDraft(graph, bodies, {
-    kind: 'container', title, children: [summary, ...children], childSlotIds: [summarySlotId, ...slots],
+    kind: 'container', title, pinned, children: [summary, ...children], childSlotIds: [summarySlotId, ...slots],
   }, now)
   graph.nodes[id]!.compression = { summarySlotId, frozenSlotIds: slots.filter((_, i) => frozen[i]) }
   return id
@@ -1932,6 +1933,8 @@ function materializeDraftTreeNode(
 
 export class ContextWorkspaceStore {
   readonly dir: string
+  /** Read the host policy at creation time, including on cached workspaces. */
+  pinNewCompressionGroup: () => boolean = () => false
   private backend: SqliteContextBackend
   private graph: ContextWorkspaceGraph
   private bodies: Map<string, LoadedNodeContent>
@@ -3173,7 +3176,7 @@ export class ContextWorkspaceStore {
           const slots = [...ensureContainerChildSlotIds(nextGraph, cowParent)]
           const group = createCompressionGroup(nextGraph, nextBodies,
             children.slice(start, start + frozen.length), slots.slice(start, start + frozen.length),
-            frozen, title, op.summaryText, now)
+            frozen, this.pinNewCompressionGroup(), title, op.summaryText, now)
           const groupSlot = allocateSlotId(nextGraph)
           children.splice(start, frozen.length, group)
           slots.splice(start, frozen.length, groupSlot)
@@ -3203,7 +3206,7 @@ export class ContextWorkspaceStore {
         const group = createCompressionGroup(nextGraph, nextBodies,
           selected.map((placement) => placement.nodeId),
           selected.map((placement) => (!fork && placement.slotId) || allocateSlotId(nextGraph)),
-          selected.map((placement) => frozen.has(placement.id)), title, op.summaryText, now)
+          selected.map((placement) => frozen.has(placement.id)), this.pinNewCompressionGroup(), title, op.summaryText, now)
         createdId = makeId('p')
         replaceCompressionPlacements(nextGraph, selected, [{
           id: createdId, nodeId: group, parentId: null, slotId: allocateSlotId(nextGraph), createdAt: now,

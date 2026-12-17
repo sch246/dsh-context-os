@@ -86,11 +86,12 @@ interface InlineCompressEditorProps {
   revision: number
   currentRevision: number
   busy: boolean
+  onPreview?: (indices: readonly number[] | undefined, revision: number) => void
   onCancel: () => void
   onConfirm: (title: string, text: string, strategy: CompressionStrategy, revision: number) => Promise<void>
 }
 
-export function InlineCompressEditor({ sessionId, selection, revision, currentRevision, busy: externalBusy, onCancel, onConfirm }: InlineCompressEditorProps): ReactElement {
+export function InlineCompressEditor({ sessionId, selection, revision, currentRevision, busy: externalBusy, onPreview, onCancel, onConfirm }: InlineCompressEditorProps): ReactElement {
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof previewCompression>> | null>(null)
   const [request, setRequest] = useState({ revision })
   const [instruction, setInstruction] = useState('')
@@ -145,6 +146,9 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
   }, [sessionId, selection, request])
   const selectedCount = 'placementIds' in selection ? selection.placementIds.length : selection.childSteps.length
   const stale = (preview?.revision ?? request.revision) !== currentRevision
+  useEffect(() => {
+    onPreview?.(stale ? undefined : preview?.frozenIndices, request.revision)
+  }, [preview, stale, onPreview, request.revision])
   const busy = generating || submitting || externalBusy || stale || !preview?.frozenCount
   const impact = preview?.branchImpact
   useEffect(() => { if (stale && generationRef.current) stopGeneration() }, [stale, stopGeneration])
@@ -158,8 +162,9 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
     setError(null)
     setAiStatus(null)
     try {
-      const trimmedInstruction = instruction.trim()
-      const res = await requestContextualSummary(sessionId, selection, trimmedInstruction || undefined, {
+      const draft = `请生成用于修改上下文的摘要。编辑框结构与当前草稿（仅供参考，遵守选区范围和输出格式）\n${JSON.stringify({ title, summaryText })}`
+      const trimmedInstruction = [instruction.trim(), draft].filter(Boolean).join('\n')
+      const res = await requestContextualSummary(sessionId, selection, trimmedInstruction, {
         expectedRevision: request.revision,
         signal: controller.signal,
         onModel: (selection) => {
@@ -196,7 +201,7 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
         setGenerating(false)
       }
     }
-  }, [busy, instruction, selection, selectedCount, sessionId, request])
+  }, [busy, instruction, title, summaryText, selection, selectedCount, sessionId, request])
 
   const effectiveSummaryText = stripResidualTitleHeader(summaryText)
 
@@ -279,6 +284,27 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
         {stale && '上下文已变化，草稿已保留。'}
         <button type="button" disabled={generating || submitting} onClick={() => setRequest({ revision: currentRevision })}>重新预览</button>
       </div>}
+      <div className={css.inlineCompressFields}>
+        <input
+          type="text"
+          className={css.editorInput}
+          value={title}
+          disabled={submitting}
+          aria-label="摘要标题"
+          placeholder="摘要标题"
+          onChange={(e) => setTitle(e.target.value)}
+        />
+        <textarea
+          className={css.editorTextarea}
+          rows={6}
+          value={summaryText}
+          disabled={submitting}
+          aria-label="摘要正文"
+          placeholder="输入摘要，或点击上方自动生成..."
+          onChange={(e) => setSummaryText(e.target.value)}
+        />
+      </div>
+
       <div className={css.inlineCompressAiBar}>
         <input
           type="text"
@@ -303,7 +329,7 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
             disabled={busy || selectedCount === 0}
             onClick={() => void handleGenerate()}
           >
-            {generating ? '✨ 生成中…' : '✨ AI 生成摘要'}
+            {generating ? '✨ 生成中…' : '自动生成'}
           </button>
           {generating && <button type="button" className={`${css.btn} ${css.btnSm}`} onClick={() => stopGeneration()}>停止生成</button>}
           <span className={css.summarizeAiStatus} data-summarize-model="true">
@@ -349,27 +375,6 @@ export function InlineCompressEditor({ sessionId, selection, revision, currentRe
           </div>
         </div>
       )}
-
-      <div className={css.inlineCompressFields}>
-        <input
-          type="text"
-          className={css.editorInput}
-          value={title}
-          disabled={submitting}
-          aria-label="摘要标题"
-          placeholder="摘要标题"
-          onChange={(e) => { if (generationRef.current) stopGeneration(); setTitle(e.target.value) }}
-        />
-        <textarea
-          className={css.editorTextarea}
-          rows={6}
-          value={summaryText}
-          disabled={submitting}
-          aria-label="摘要正文"
-          placeholder="输入摘要，或点击上方 AI 生成..."
-          onChange={(e) => { if (generationRef.current) stopGeneration(); setSummaryText(e.target.value) }}
-        />
-      </div>
 
       <div className={css.inlineCompressFoot}>
         <span className={css.editHint}>Esc 取消{impact?.kind === 'none' && ' · Ctrl/⌘ + Enter 确认压缩'}</span>

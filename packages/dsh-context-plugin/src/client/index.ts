@@ -410,7 +410,7 @@ export function apply(ctx: ClientContextLike): void {
   ctx.inject?.(['uiChatExtensions'], (scope) => {
     const registry = getService<{ register(extension: ChatViewExtension): () => void }>(scope, 'uiChatExtensions')
     if (!registry) throw new Error('uiChatExtensions service is unavailable in its injection scope')
-    registerEffect(scope, () => registry.register(createContextOsChatExtension(settings.QuickSettings)), 'dsh-context-os: chat-extension')
+    registerEffect(scope, () => registry.register(createContextOsChatExtension(settings.QuickSettings, getService(scope, 'uiSession'))), 'dsh-context-os: chat-extension')
   })
 
   const openGlobalTree = (): void => {
