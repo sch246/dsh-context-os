@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react'
 import { defaultHostUtils, type ChatExtensionHostKit } from '../../../src/client/context-os/host-kit.tsx'
-// These fixtures retain the host seams exercised by the original client tests.
-// They do not implement ContextOS decisions, editing, projection or API behavior.
+// Thin adapter harness stubs for isolated plugin client tests.
+// Scope boundary: these stubs only satisfy the ChatExtensionHostKit seam so ContextOS
+// components can mount in jsdom. Do NOT treat tests against these stubs as host UI
+// acceptance (real host seam acceptance lives in the DSH engine test runtime).
 export const bindControlledDisclosure = (...args: Parameters<typeof defaultHostUtils.bindControlledDisclosure>) => defaultHostUtils.bindControlledDisclosure(...args)
 export function MessageIconActions({text, time, clock, onBranch, branchUnavailable, leadingActions, extraActions, trailingActions, usageAction, t, className}: any) {
   const [copied, setCopied] = useState(false)

@@ -1,3 +1,6 @@
+// Thin UI-primitive adapter harness aliased in vitest.config.ts for isolated plugin tests.
+// Scope boundary: provides minimal accessible DOM semantics (roles, aria-*, portals) without
+// styling or host design-system behavior; real primitive rendering belongs to the host runtime.
 import { createPortal } from 'react-dom'
 import { cloneElement, useState, type ReactElement, type ReactNode, type ButtonHTMLAttributes } from 'react'
 export function Tooltip({ children, label, side = 'right' }: {children: ReactElement<any>; label: string | (() => string); side?: string; [key: string]: unknown}) {

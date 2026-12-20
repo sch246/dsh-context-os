@@ -1,5 +1,6 @@
-// Host reading-anchor algorithm copied in shape from ChatViewport.readVisibleTurn.
-// Only attachment, ordered-turn input and detach are needed by this contract test.
+// Thin adapter harness mimicking the host ChatViewport.readVisibleTurn DOM lookup shape.
+// Scope boundary: verifies ContextFlow emits the expected [data-chat-read-anchors] /
+// [data-chat-turn] contract in jsdom. Real host viewport behavior is owned by the DSH engine.
 export class ChatViewport {
   private column: HTMLElement | null = null
   private turns: readonly {turn: number}[] = []
