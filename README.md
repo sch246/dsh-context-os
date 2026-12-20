@@ -1,5 +1,7 @@
 # DSH ContextOS (`dsh-context-os`)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 > 状态：`v0.2.0-alpha`（适用 DeepSeek Harness `0.2.2-rc.5`，已完成 Phase ①–⑤）
 
 面向 DeepSeek Harness (DSH) 的 **Context-First（可变上下文优先）** 外部插件集合。它将「发给模型的活上下文」与「只追加的会话历史 / 运行审计」彻底解耦，让人类与 Agent 都能像操作文件系统和分支树一样，直接编辑、分叉、重排、钉住和可逆折叠上下文。
@@ -151,4 +153,4 @@ pnpm test:client   # 前端交互与投影测试（Vitest + jsdom）
 
 ## License
 
-[MIT](./LICENSE)
+[MITNC-1.0](./LICENSE) (MIT + NO CLAUDE)

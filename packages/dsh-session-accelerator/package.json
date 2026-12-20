@@ -1,5 +1,6 @@
 {
   "name": "@dsh-external/dsh-session-accelerator",
+  "license": "SEE LICENSE IN LICENSE",
   "version": "0.2.0",
   "private": true,
   "type": "module",

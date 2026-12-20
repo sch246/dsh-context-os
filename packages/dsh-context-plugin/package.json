@@ -1,5 +1,6 @@
 {
   "name": "@dsh-external/dsh-context-os",
+  "license": "SEE LICENSE IN LICENSE",
   "version": "0.1.0",
   "description": "Mutable, file-backed, agent-controllable ContextOS layer for DeepSeek Harness.",
   "private": true,
