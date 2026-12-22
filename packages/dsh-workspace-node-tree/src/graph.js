@@ -7,7 +7,6 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 
 const graphCache = new Map()
-const headerCache = new Map()
 const sessionFileCache = new Map()      // absFilePath -> { stamp, parsed }
 const sessionLogTreeCache = new Map()   // absFilePath -> { stamp, sidecarSig, parsed }
 const sessionFilePathIndex = new Map()  // sessionId -> absFilePath
@@ -1809,14 +1808,14 @@ function findSessionOnDisk(sid) {
     const direct = path.join(wsDir, sid)
     const directFile = findSessionFile(direct)
     if (directFile) {
-      const parsed = parseSessionFile(directFile, sid)
+      const parsed = readSessionHeader(directFile, sid)
       if (parsed?.cwd) return parsed.cwd
     }
     for (const groupDir of listSubdirs(wsDir)) {
       const nested = path.join(groupDir, sid)
       const nestedFile = findSessionFile(nested)
       if (nestedFile) {
-        const parsed = parseSessionFile(nestedFile, sid)
+        const parsed = readSessionHeader(nestedFile, sid)
         if (parsed?.cwd) return parsed.cwd
       }
     }
@@ -2808,7 +2807,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
   }
 }
 
-function readContextSummary(sid, sessionFilePath = null) {
+function readContextSummary(sid, sessionFilePath, deferLog) {
   const sqlitePath = resolveContextSqlitePath(sid)
   if (sqlitePath) {
     const sig = sqliteFileSignature(sqlitePath)
@@ -2836,6 +2835,15 @@ function readContextSummary(sid, sessionFilePath = null) {
   // Fallback for agy-acp / non-ContextOS sessions: parse turns directly from session .jsonl.zstd
   const logFile = sessionFilePath || resolveSessionLogFile(sid)
   if (logFile) {
+    if (deferLog) {
+      return {
+        hasContextTree: false,
+        hasTimeline: true,
+        timelineSource: 'session-log',
+        summaryPending: true,
+        contextSummary: { ...EMPTY_CONTEXT_SUMMARY },
+      }
+    }
     const logTree = parseSessionLogAsTree(logFile, sid)
     if (logTree.hasContextTree) {
       return {
@@ -2855,29 +2863,40 @@ function readContextSummary(sid, sessionFilePath = null) {
   }
 }
 
-// Session headers normally occupy the first independent zstd frame. Legacy
-// single-frame files and accidental magic bytes fall back to the normal parser.
-function readSessionHeader(file, id) {
+// v4 appends independently compressed records. Never follow an incomplete
+// frame into a large body; a small legacy single-frame log also fits here.
+function readPrefix(file, size, limit = 4096) {
+  const fd = fs.openSync(file, 'r')
   try {
-    const sig = fileSignature(file)
-    const cached = headerCache.get(file)
-    if (sig && cached?.sig === sig) return cached.header
-    const fd = fs.openSync(file, 'r')
-    try {
-      const buf = Buffer.allocUnsafe(8192)
-      const bytes = fs.readSync(fd, buf)
-      const end = buf.subarray(0, bytes).indexOf(ZSTD_MAGIC, 4)
-      if (end > 0) {
-        const event = JSON.parse(zlib.zstdDecompressSync(buf.subarray(0, end)).toString())
-        if (event.type === 'session') {
-          const header = { cwd: (event.data || event).cwd }
-          headerCache.set(file, { sig, header })
-          return header
-        }
+    const buf = Buffer.allocUnsafe(Math.min(size, limit))
+    const bytes = fs.readSync(fd, buf)
+    let end = bytes === size ? bytes : buf.subarray(0, bytes).lastIndexOf(ZSTD_MAGIC)
+    while (end > 0) {
+      try {
+        const raw = zlib.zstdDecompressSync(buf.subarray(0, end), { maxOutputLength: limit * 16 })
+        return decodeJsonLines(raw, metadataTypes)
+      } catch {
+        // A magic sequence inside compressed data is not a frame boundary.
+        end = buf.lastIndexOf(ZSTD_MAGIC, Math.floor(end / 2))
       }
-    } finally { fs.closeSync(fd) }
-  } catch {}
-  return parseSessionFile(file, id)
+    }
+    return []
+  } finally { fs.closeSync(fd) }
+}
+
+function readSessionHeader(file, id) {
+  return parseSessionFile(file, id, true)
+}
+
+// Projection rows supply late renames and model switches outside the prefix.
+function readProjection(file, head) {
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false })
+    if (!st || st.size > 512 * 1024) return null
+    const { identity, rows } = JSON.parse(fs.readFileSync(file, 'utf8')).record
+    if (identity.cwd !== head.cwd || identity.createdAt !== head.createdAt) return null
+    return rows
+  } catch { return null }
 }
 
 const ZSTD_MAGIC = Buffer.from('28b52ffd', 'hex')
@@ -2886,7 +2905,10 @@ const timelineTypes = new Set(['session', 'session/title', 'title', 'turn/start'
 const timingTypes = new Set(['step/start', 'step/end', 'user/message', 'tool/call', 'tool/result'])
 
 function readZstdJsonLines(file, types, includeTimeline = false) {
-  const raw = zlib.zstdDecompressSync(fs.readFileSync(file))
+  return decodeJsonLines(zlib.zstdDecompressSync(fs.readFileSync(file)), types, includeTimeline)
+}
+
+function decodeJsonLines(raw, types, includeTimeline = false) {
   const events = []
   let start = 0
   while (start < raw.length) {
@@ -2910,7 +2932,7 @@ function readZstdJsonLines(file, types, includeTimeline = false) {
   return events
 }
 
-function parseSessionFile(file, fallbackId, forGraph = false) {
+function parseSessionFile(file, fallbackId, lightweight, prefixLimit = 4096) {
   let st
   try {
     st = fs.statSync(file)
@@ -2920,14 +2942,14 @@ function parseSessionFile(file, fallbackId, forGraph = false) {
   }
 
   const cached = sessionFileCache.get(file)
-  if (cached && cached.stamp === stamp(st)) {
+  if (cached && cached.stamp === stamp(st) && (lightweight || !cached.lightweight)) {
     return cached.parsed
   }
 
-  const includeTimeline = forGraph && !resolveContextSqlitePath(fallbackId)
+  const includeTimeline = !lightweight && !resolveContextSqlitePath(fallbackId)
   let events
   try {
-    events = readZstdJsonLines(file, metadataTypes, includeTimeline)
+    events = lightweight ? readPrefix(file, st.size, prefixLimit) : readZstdJsonLines(file, metadataTypes, includeTimeline)
   } catch {
     return null
   }
@@ -2965,6 +2987,28 @@ function parseSessionFile(file, fallbackId, forGraph = false) {
     }
   }
 
+  if (lightweight) {
+    const projection = path.join(getHome(), 'storages', 'session_projcache', 'sessions', `${fallbackId}.json`)
+    const rows = readProjection(projection, hd)
+    if (rows?.subagent?.val?.identity) descriptor = { ...descriptor, ...rows.subagent.val.identity }
+    const title = rows?.title?.val
+    // The title projection also includes automatic fallback text. It must
+    // not override a normal subagent label. Seeded forks inherit the source
+    // title, which can be thousands of records beyond the header.
+    if (typeof title === 'string' && title.trim()) {
+      if (explicitTitle || !descriptor.label || hd.isSeeded || (fallbackTitle && title !== fallbackTitle)) {
+        explicitTitle = title.trim()
+      } else fallbackTitle = title.trim()
+    }
+    const model = rows?.modelSelection?.val?.lastUsed?.model || rows?.sessionModel?.val?.model
+    if (!modelFromRequest && typeof model === 'string' && model.trim()) modelFromRequest = model.trim()
+    // Some imported histories start with a batch of inherited events.
+    // Retry only incomplete headers, still with a hard input/output ceiling.
+    if (st.size > prefixLimit && prefixLimit < 49152 && (!hd.cwd ||
+        !(descriptor.agentModel || descriptor.model || modelFromRequest || hd.model))) {
+      return parseSessionFile(file, fallbackId, true, 49152)
+    }
+  }
   const sid = hd.id || fallbackId
   const label = typeof descriptor.label === 'string' && descriptor.label.trim() ? descriptor.label.trim() : null
   const title = explicitTitle || label || fallbackTitle || sid.slice(0, 18)
@@ -3001,7 +3045,7 @@ function parseSessionFile(file, fallbackId, forGraph = false) {
     agentPreset: hd.agentPreset || null,
     mode: descriptor.mode || null,
     provider: descriptor.provider || null,
-    messageCount,
+    messageCount: lightweight ? null : messageCount,
     createdAt,
     updatedAt,
     mtimeMs: st.mtimeMs,
@@ -3013,29 +3057,26 @@ function parseSessionFile(file, fallbackId, forGraph = false) {
     parseLog(file, sid, {}, { stamp: stamp(st), events })
   }
   sessionFilePathIndex.set(sid, file)
-  sessionFileCache.set(file, { stamp: stamp(st), parsed })
+  sessionFileCache.set(file, { stamp: stamp(st), parsed, lightweight })
   return parsed
 }
 
 function collectWorkspaceSessions(workspace) {
   const rootDir = path.join(getHome(), 'sessions', encodeWorkspace(workspace))
-  const results = []
-  for (const entryDir of listSubdirs(rootDir)) {
-    const directFile = findSessionFile(entryDir)
-    if (directFile) {
-      const parsed = parseSessionFile(directFile, path.basename(entryDir), true)
-      if (parsed) results.push(parsed)
-    } else {
-      for (const nestedDir of listSubdirs(entryDir)) {
-        const nestedFile = findSessionFile(nestedDir)
-        if (nestedFile) {
-          const parsed = parseSessionFile(nestedFile, path.basename(nestedDir), true)
-          if (parsed) results.push(parsed)
-        }
-      }
+  const files = []
+  for (const dir of listSubdirs(rootDir)) {
+    const direct = findSessionFile(dir)
+    if (direct) files.push(direct)
+    else for (const nested of listSubdirs(dir)) {
+      const file = findSessionFile(nested)
+      if (file) files.push(file)
     }
   }
-  return results
+  // Preserve exact eager summaries for small workspaces, but bound both
+  // fan-out and compressed input (a few huge sessions can also stall a scan).
+  const lightweight = files.length > 64 || files.reduce((sum, file) =>
+    sum + (fs.statSync(file, { throwIfNoEntry: false })?.size || 0), 0) > 4 * 1024 * 1024
+  return files.map(file => parseSessionFile(file, path.basename(path.dirname(file)), lightweight)).filter(Boolean)
 }
 
 function breakParentCycles(sessions, byId) {
@@ -3191,11 +3232,17 @@ export function scanWorkspace(workspaceArg, opts = {}) {
   })
 
   const rawSessions = collectWorkspaceSessions(workspace)
+  const sidecar = sqliteFileSignature(path.join(getHome(), 'dsh-acp', 'sidecar.sqlite'))
+  const deferredLogs = new Set()
   const dependencies = rawSessions.map(s => {
     const db = resolveContextSqlitePath(s.id)
-    return db && `${db}:${sqliteFileSignature(db)}`
+    const meta = sessionFileCache.get(s.sessionFilePath)
+    const tree = sessionLogTreeCache.get(JSON.stringify([s.sessionFilePath, s.id, null]))
+    const deferred = meta?.lightweight && s.bytes && s.id !== activeSessionId &&
+      !(tree && tree.stamp === meta.stamp && tree.sidecarSig === sidecar)
+    if (deferred) deferredLogs.add(s)
+    return `${db && sqliteFileSignature(db)}:${deferred ? 'pending' : 'ready'}`
   })
-  const sidecar = sqliteFileSignature(path.join(getHome(), 'dsh-acp', 'sidecar.sqlite'))
   const hit = graphCache.get(workspace)
   if (hit && hit.sidecar === sidecar && hit.rawSessions.length === rawSessions.length &&
       rawSessions.every((s, i) => s === hit.rawSessions[i] && dependencies[i] === hit.dependencies[i])) {
@@ -3236,7 +3283,7 @@ export function scanWorkspace(workspaceArg, opts = {}) {
       edgeKind: edgeType,
     })
 
-    const ctxInfo = readContextSummary(s.id, s.sessionFilePath)
+    const ctxInfo = readContextSummary(s.id, s.sessionFilePath, deferredLogs.has(s))
     const cs = ctxInfo.contextSummary
     return {
       ...s,
@@ -3247,6 +3294,7 @@ export function scanWorkspace(workspaceArg, opts = {}) {
       hasContextTree: ctxInfo.hasContextTree,
       hasTimeline: ctxInfo.hasTimeline,
       timelineSource: ctxInfo.timelineSource,
+      summaryPending: ctxInfo.summaryPending || false,
       turnCount: cs.turnCount || 0,
       contextSummary: cs,
       // Compatibility flat fields
@@ -3313,6 +3361,7 @@ export function scanWorkspace(workspaceArg, opts = {}) {
       mains,
       children,
       trees,
+      pending: sessionNodes.filter(s => s.summaryPending).length,
       groups: totalGroups,
       compressionGroups: totalCompressions,
       frozenItems: totalFrozen,
@@ -3376,6 +3425,5 @@ export function clearGraphCaches() {
   contextTreeCache.clear()
   acpSidecarCache.clear()
   sessionCallTimingCache.clear()
-  headerCache.clear()
   workspacesCache = null
 }

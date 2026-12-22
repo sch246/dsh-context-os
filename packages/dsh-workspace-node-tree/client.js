@@ -11670,15 +11670,16 @@ window.__ModuleLoader__.load({
         }
 
         if (n.kind === 'session') {
-          const cs = n.contextSummary || {}
+          const loadedSummary = treeCache[n.id]?.summary
+          const cs = loadedSummary || n.contextSummary || {}
           const dotColor = n.id === activeSid ? '#15803d' : (n.edgeType === 'lineage' ? '#2563eb' : (n.edgeType === 'spawn' ? '#d97706' : '#475569'))
           return h('div', { className: 'nt-tooltip', 'data-tooltip-placement': tipPlacement, style },
             h('div', { className: 'nt-tip-title' }, shortText(n.title, 52)),
             renderFooter(dotColor, [
               edgeTypeLabel(n.edgeType),
-              n.hasContextTree
+              loadedSummary || n.hasContextTree
                 ? `${cs.placementCount || 0} 步`
-                : (n.messageCount > 0 ? `${n.messageCount} 条` : null),
+                : n.summaryPending ? '按需加载' : (n.messageCount > 0 ? `${n.messageCount} 条` : null),
               cs.compressionGroupCount > 0 ? `${cs.compressionGroupCount} 压缩` : null,
               cs.groupCount > 0 ? `${cs.groupCount} 折叠` : null,
               cs.forkPointCount > 0 ? `${cs.forkPointCount} 分叉` : null,
@@ -11771,7 +11772,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'nt-k' }, '路径'),
               h('span', { className: 'nt-v' }, graph?.workspace || '—'),
               h('span', { className: 'nt-k' }, '结构'),
-              h('span', { className: 'nt-v' }, `${st.trees || 0} 树 · ${st.groups || 0} 折叠 · ${st.compressionGroups || 0} 压缩 · ${st.forkPoints || 0} 分叉`),
+              h('span', { className: 'nt-v' }, `${st.pending ? `已统计 ${st.total - st.pending}/${st.total} 会话 · ` : ''}${st.trees || 0} 树 · ${st.groups || 0} 折叠 · ${st.compressionGroups || 0} 压缩 · ${st.forkPoints || 0} 分叉`),
             ),
           )
         }

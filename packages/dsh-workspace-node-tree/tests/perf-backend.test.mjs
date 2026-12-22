@@ -6,7 +6,9 @@ import { join, dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { gunzipSync, zstdCompressSync } from 'node:zlib'
+import { syncBuiltinESMExports } from 'node:module'
+import { randomBytes } from 'node:crypto'
+import zlib, { gunzipSync, zstdCompressSync } from 'node:zlib'
 import { registerNodeTreeRoutes } from '../src/http.js'
 import { clearGraphCaches, encodeWorkspace, sessionTree, scanWorkspace } from '../src/graph.js'
 
@@ -134,6 +136,70 @@ test('a WAL-only context commit invalidates both graph and tree before TTL', asy
       assert.equal(route === 'graph' ? data.nodes[1].placementCount : data.placements.length, 2)
     }
   } finally { writer.close() }
+})
+
+test('large workspace graph reads frame headers, then only the opened session materializes and caches its timeline', t => {
+  const { home, workspace, sid } = setup(t)
+  const ids = [sid, ...Array.from({ length: 64 }, (_, i) => `fixture-${i}`)]
+  const frame = event => zstdCompressSync(JSON.stringify(event) + '\n')
+  const event = (seq, type, data) => frame({ seq, time: seq * 1000, type, data })
+  // Keep the compressed log large too: a repeated string fits in a tiny prefix.
+  const payload = randomBytes(512 * 1024).toString('base64')
+  const body = [
+    event(2, 'turn/start', { turn: 1 }),
+    event(3, 'user/message', { turn: 1, id: 'user', text: 'question' }),
+    event(4, 'tool/call', { turn: 1, callId: 'bulk', name: 'example', arguments: payload }),
+    event(5, 'tool/call', { turn: 1, callId: 'tail', name: 'example', arguments: 'input' }),
+    event(6, 'assistant/message', { turn: 1, content: 'answer' }),
+  ]
+  for (const id of ids) {
+    const dir = join(home, 'sessions', encodeWorkspace(workspace), id)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat([
+      frame({ type: 'session', id, cwd: workspace, model: 'example', parentSession: id === sid ? null : sid }),
+      event(1, 'session/title', { title: `Title ${id}` }),
+      ...body,
+    ]))
+  }
+
+  let decoded = 0
+  const decompress = zlib.zstdDecompressSync
+  t.after(() => {
+    zlib.zstdDecompressSync = decompress
+    syncBuiltinESMExports()
+  })
+  zlib.zstdDecompressSync = (...args) => {
+    const result = decompress(...args)
+    decoded += (Buffer.isBuffer(result) ? result : result.buffer).length
+    return result
+  }
+  syncBuiltinESMExports()
+
+  const sessions = scanWorkspace(workspace).nodes.filter(n => n.kind === 'session')
+  assert.equal(sessions.length, ids.length)
+  assert.ok(decoded < payload.length, `graph decoded ${decoded} bytes`)
+  for (const node of sessions) {
+    assert.equal(node.title, `Title ${node.id}`)
+    assert.equal(node.model, 'example')
+    assert.equal(node.parentId, node.id === sid ? 'WORKSPACE_ROOT' : sid)
+    assert.equal(node.summaryPending, true)
+    assert.equal(node.hasTimeline, true)
+    assert.equal(node.timelineSource, 'session-log')
+  }
+
+  decoded = 0
+  const { placements } = sessionTree(sid)
+  assert.ok(placements.some(p => p.containerChildren?.some(c => c.callId === 'tail')))
+  assert.ok(decoded >= payload.length && decoded < 2 * payload.length, `tree decoded ${decoded} bytes`)
+  decoded = 0
+  assert.equal(sessionTree(sid).placements, placements)
+  const hydrated = scanWorkspace(workspace)
+  assert.equal(hydrated.stats.pending, ids.length - 1)
+  assert.equal(hydrated.nodes.find(n => n.id === sid).placementCount, placements.length)
+  assert.equal(decoded, 0)
+  const active = scanWorkspace(workspace, { activeSessionId: ids[1] })
+  assert.equal(active.stats.pending, ids.length - 2)
+  assert.equal(active.nodes.find(n => n.id === ids[1]).placementCount, placements.length)
 })
 
 test('ACP sidecar WAL-only updates invalidate both layers, including display fallback', async t => {
