@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-workspace-node-tree
+      name: '@local/dsh-workspace-node-tree'
+      config: {}

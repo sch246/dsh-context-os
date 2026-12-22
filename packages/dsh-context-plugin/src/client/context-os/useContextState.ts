@@ -36,7 +36,7 @@ export interface UseContextStateOptions {
 export interface UseContextStateResult {
   readonly loadAll: () => Promise<WorkspaceViewState>
   readonly loadDetail: (placementId: string) => Promise<ChainNodeView>
-  readonly loadPage: (page: ChatPage) => Promise<void>
+  readonly loadPage: (page: ChatPage) => Promise<WorkspaceViewState | null>
   readonly navigate: (placementId: string) => void
   readonly jumping: boolean
   readonly available: boolean
@@ -290,24 +290,25 @@ export function useContextState({
     return request
   }, [])
 
-  const loadPage = useCallback(async (page: ChatPage) => {
+  const loadPage = useCallback(async (page: ChatPage): Promise<WorkspaceViewState | null> => {
     const snapshot = stateRef.current
-    if (!snapshot?.chatWindow) return
+    if (!snapshot?.chatWindow) return null
     const gen = sessionGenRef.current
     const token = ++pageGeneration.current
     try {
       const next = await fetchWorkspaceState(snapshot.sessionId, effectiveHintRef.current, undefined, page)
       const current = stateRef.current
       if (gen !== sessionGenRef.current || token !== pageGeneration.current || !current
-        || next.sessionId !== current.sessionId || current.revision !== snapshot.revision || next.revision !== current.revision) return
+        || next.sessionId !== current.sessionId || current.revision !== snapshot.revision || next.revision !== current.revision) return null
       const merged = mergePage(current, next)
       if (!page.anchorPlacementId) {
         // A vanished boundary must never silently replace the viewport with the tail.
-        if (merged === next) return
+        if (merged === next) return null
       }
-      commitState(current.sessionId, gen, merged)
+      return commitState(current.sessionId, gen, merged)
     } catch (err) {
       if (gen === sessionGenRef.current && token === pageGeneration.current) setError(errorMessage(err))
+      return null
     }
   }, [commitState])
 

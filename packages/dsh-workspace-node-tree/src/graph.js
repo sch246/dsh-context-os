@@ -1,0 +1,3168 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+
+const GRAPH_CACHE_TTL_MS = 1200
+const WORKSPACES_CACHE_TTL_MS = 5000
+const graphCache = new Map()            // workspace -> { expires, value }
+const sessionFileCache = new Map()      // absFilePath -> { mtimeMs, size, parsed }
+const sessionLogTreeCache = new Map()   // absFilePath -> { mtimeMs, size, sidecarSig, parsed }
+const sessionFilePathIndex = new Map()  // sessionId -> absFilePath
+const contextSummaryCache = new Map()   // absSqlitePath -> { sig, parsed }
+const contextTreeCache = new Map()      // absSqlitePath -> { sig, parsed }
+const acpSidecarCache = new Map()       // absSidecarPath -> { sig, bySession: Map<sid, Array> }
+const sessionCallTimingCache = new Map() // absLogPath -> { mtimeMs, size, byCallId: Map<callId, object> }
+const sessionWorkspaceIndex = new Map() // sessionId -> workspacePath
+let workspacesCache = null              // { expires, value }
+
+export const getHome = () => process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+
+export const encodeWorkspace = (cwd) =>
+  `--${String(cwd || '')
+    .replace(/^\/+/, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-|-$/g, '')}--`
+
+function getService(ctx, serviceName) {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    try {
+      const val = ctx.get(serviceName)
+      if (val !== undefined) return val
+    } catch {}
+  }
+  try {
+    return ctx[serviceName]
+  } catch {
+    return undefined
+  }
+}
+
+function extractCwdFromRecord(rec) {
+  if (!rec || typeof rec !== 'object') return null
+  const cwd =
+    rec.session?.header?.cwd ||
+    rec.session?.cwd ||
+    rec.header?.cwd ||
+    rec.meta?.cwd ||
+    rec.cwd ||
+    null
+  return typeof cwd === 'string' && cwd.trim() ? cwd.trim() : null
+}
+
+function iterateCollection(col) {
+  if (!col) return []
+  if (Array.isArray(col)) return col
+  if (col instanceof Map || col instanceof Set) return [...col.values()]
+  if (typeof col.list === 'function') {
+    try {
+      const res = col.list()
+      if (res && typeof res[Symbol.iterator] === 'function') return [...res]
+    } catch {}
+  }
+  if (typeof col.values === 'function') {
+    try {
+      return [...col.values()]
+    } catch {}
+  }
+  if (typeof col[Symbol.iterator] === 'function') {
+    try {
+      return [...col]
+    } catch {}
+  }
+  if (typeof col === 'object') {
+    return Object.values(col)
+  }
+  return []
+}
+
+function lookupCwdInCollection(col, sid) {
+  if (!col || !sid) return null
+  try {
+    if (typeof col.get === 'function') {
+      const found = col.get(sid)
+      const cwd = extractCwdFromRecord(found)
+      if (cwd) return cwd
+    }
+  } catch {}
+  try {
+    if (typeof col === 'object' && !(col instanceof Map) && sid in col) {
+      const cwd = extractCwdFromRecord(col[sid])
+      if (cwd) return cwd
+    }
+  } catch {}
+  for (const item of iterateCollection(col)) {
+    const id = item?.id ?? item?.sessionId ?? item?.session?.id ?? item?.session?.header?.id ?? item?.header?.id
+    if (id === sid) {
+      const cwd = extractCwdFromRecord(item)
+      if (cwd) return cwd
+    }
+  }
+  return null
+}
+
+function listSubdirs(dir) {
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(dir, d.name))
+  } catch {
+    return []
+  }
+}
+
+function findSessionFile(dir) {
+  for (const name of ['session.v4.jsonl.zstd', 'session.jsonl.zstd']) {
+    const p = path.join(dir, name)
+    if (fs.existsSync(p)) return p
+  }
+  return null
+}
+
+function safeJsonParse(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve the read-only context.sqlite path for a sessionId.
+ * Supports both `<sid>` and `session-<sid>` directory conventions in context-workspaces.
+ */
+export function resolveContextSqlitePath(sessionId, homeDir = getHome()) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sid) return null
+  // Guard against path traversal
+  if (sid.includes('/') || sid.includes('\\') || sid.includes('..')) return null
+
+  const base = path.join(homeDir, 'context-workspaces')
+  const candidates = [sid]
+  if (sid.startsWith('session-')) {
+    candidates.push(sid.slice('session-'.length))
+  } else {
+    candidates.push(`session-${sid}`)
+  }
+
+  for (const name of candidates) {
+    if (!name) continue
+    const sqlitePath = path.join(base, name, 'context.sqlite')
+    if (fs.existsSync(sqlitePath)) return sqlitePath
+  }
+  return null
+}
+
+function sqliteFileSignature(sqlitePath) {
+  try {
+    const st = fs.statSync(sqlitePath)
+    let walSig = ''
+    try {
+      const wst = fs.statSync(`${sqlitePath}-wal`)
+      walSig = `:${wst.mtimeMs}:${wst.size}`
+    } catch {}
+    return `${st.mtimeMs}:${st.size}${walSig}`
+  } catch {
+    return null
+  }
+}
+
+function estimateTokens(bodyBytes, inlineLen, explicitTokens) {
+  if (Number.isFinite(Number(explicitTokens)) && Number(explicitTokens) > 0) {
+    return Math.round(Number(explicitTokens))
+  }
+  const totalBytes = (Number(bodyBytes) || 0) + (Number(inlineLen) || 0)
+  return totalBytes > 0 ? Math.max(1, Math.round(totalBytes / 3.5)) : 0
+}
+
+export const EMPTY_CONTEXT_SUMMARY = Object.freeze({
+  placementCount: 0,
+  nodeCount: 0,
+  turnCount: 0,
+  branchCount: 0,
+  forkPointCount: 0,
+  groupCount: 0,
+  manualGroupCount: 0,
+  autoGroupCount: 0,
+  compressionGroupCount: 0,
+  frozenItemCount: 0,
+  legacyFoldCount: 0,
+  foldedCount: 0,
+  pinnedCount: 0,
+  omittedCount: 0,
+  effectiveTokens: 0,
+  totalTokens: 0,
+  activeCursorPlacementId: null,
+  activeCursorKind: 'empty',
+  activeViewCount: 0,
+  source: 'empty',
+})
+
+function countFrozenSubtreeOccurrences(item, depth = 0) {
+  if (!item || typeof item !== 'object' || depth > 32) return 0
+  const kids = Array.isArray(item.children)
+    ? item.children
+    : Array.isArray(item.containerChildren)
+      ? item.containerChildren
+      : []
+  const isCont =
+    item.semanticKind === 'compression' ||
+    item.semanticKind === 'fold-group' ||
+    item.semanticKind === 'auto-group' ||
+    item.containerKind === 'compression' ||
+    item.containerKind === 'group' ||
+    item.containerKind === 'auto-group' ||
+    item.kind === 'container' ||
+    kids.length > 0
+  if (!isCont || kids.length === 0) return 1
+  let total = 0
+  for (const ch of kids) {
+    total += countFrozenSubtreeOccurrences(ch, depth + 1)
+  }
+  return total
+}
+
+function isCompressionContainer(item) {
+  if (!item || typeof item !== 'object') return false
+  return (
+    item.semanticKind === 'compression' ||
+    item.containerKind === 'compression' ||
+    Boolean(item.isCompressionGroup) ||
+    Boolean(item.compression)
+  )
+}
+
+function isGroupContainer(item) {
+  if (!item || typeof item !== 'object') return false
+  if (isCompressionContainer(item)) return false
+  const kids = Array.isArray(item.children)
+    ? item.children
+    : Array.isArray(item.containerChildren)
+      ? item.containerChildren
+      : []
+  if (item.isLegacyFold && !item.containerKind && kids.length === 0) {
+    return false
+  }
+  return (
+    item.semanticKind === 'fold-group' ||
+    item.semanticKind === 'auto-group' ||
+    item.containerKind === 'group' ||
+    item.containerKind === 'auto-group' ||
+    Boolean(item.isGroup) ||
+    Boolean(item.isAutoGroup) ||
+    item.kind === 'container'
+  )
+}
+
+/**
+ * Pure materialization compiler for a specific branch tip placement.
+ * Context truth lives on (branchTipPlacementId, materialization, occurrenceKey/slotId)
+ * rather than a global `isInContext(nodeId)` flag.
+ *
+ * - Walks upward from `branchTipPlacementId` to root, reversed to root -> tip order.
+ * - Skips `omitted === true` placements (recorded in `omittedPlacementIds`).
+ * - When a non-empty `activeViewPlacementSet` is supplied, also excludes placements absent from it.
+ * - Ordinary node -> emits `{ occurrenceKey: 'p:' + p.id, placementId, parentPlacementId, nodeId, slotId, slotRole, kind, effectiveTokens }`.
+ * - Ordinary / auto group (`fold-group` / `auto-group`) -> penetrates all children recursively in physical order.
+ * - Compression group (`compression`) -> penetrates ONLY `slotRole === 'summary'` and `slotRole === 'retained'`
+ *   children recursively; NEVER penetrates `slotRole === 'frozen'` or `frozen === true` items.
+ */
+export function computeBranchMaterialization(placements, branchTipPlacementId, activeViewPlacementSet = null) {
+  const tipId =
+    branchTipPlacementId != null && String(branchTipPlacementId).trim()
+      ? String(branchTipPlacementId)
+      : null
+
+  const empty = {
+    branchTipPlacementId: tipId,
+    pathPlacementIds: [],
+    activePlacementIds: [],
+    omittedPlacementIds: [],
+    effectiveOccurrences: [],
+    frozenOccurrencesCount: 0,
+  }
+
+  if (!placements || !tipId) return empty
+
+  const byId =
+    placements instanceof Map
+      ? placements
+      : new Map(
+          Array.isArray(placements)
+            ? placements.filter((p) => p && p.id != null).map((p) => [String(p.id), p])
+            : [],
+        )
+
+  if (!byId.has(tipId)) return empty
+
+  const avSet =
+    activeViewPlacementSet instanceof Set
+      ? activeViewPlacementSet
+      : Array.isArray(activeViewPlacementSet)
+        ? new Set(activeViewPlacementSet.map(String))
+        : null
+  const useActiveViewFilter = Boolean(avSet && avSet.size > 0)
+
+  const chain = []
+  const seen = new Set()
+  let cur = byId.get(tipId)
+  while (cur && !seen.has(String(cur.id))) {
+    const curId = String(cur.id)
+    seen.add(curId)
+    chain.push(cur)
+    const parentId = cur.parentId != null ? String(cur.parentId) : null
+    cur = parentId && parentId !== curId ? byId.get(parentId) : null
+  }
+  chain.reverse()
+
+  const pathPlacementIds = chain.map((p) => String(p.id))
+  const activePlacementIds = []
+  const omittedPlacementIds = []
+  const effectiveOccurrences = []
+  let frozenOccurrencesCount = 0
+
+  const MAX_DEPTH = 32
+
+  const walkChildren = (children, rootPlacementId, parentKey, inCompression, depth) => {
+    if (!Array.isArray(children) || children.length === 0 || depth > MAX_DEPTH) return
+    for (let i = 0; i < children.length; i++) {
+      const ch = children[i]
+      if (!ch || typeof ch !== 'object') continue
+
+      const slotRole = ch.slotRole ?? 'member'
+      const isFrozen = ch.frozen === true || slotRole === 'frozen'
+
+      if (isFrozen) {
+        frozenOccurrencesCount += countFrozenSubtreeOccurrences(ch, depth)
+        continue
+      }
+
+      if (inCompression && slotRole !== 'summary' && slotRole !== 'retained') {
+        continue
+      }
+
+      const fallbackSlot = ch.slotId != null ? String(ch.slotId) : `pos${ch.position ?? i}`
+      const occurrenceKey = ch.key ? String(ch.key) : `${parentKey}/${fallbackSlot}`
+      const nestedKids = Array.isArray(ch.children)
+        ? ch.children
+        : Array.isArray(ch.containerChildren)
+          ? ch.containerChildren
+          : []
+
+      if (isCompressionContainer(ch)) {
+        walkChildren(nestedKids, rootPlacementId, occurrenceKey, true, depth + 1)
+      } else if (isGroupContainer(ch)) {
+        walkChildren(nestedKids, rootPlacementId, occurrenceKey, false, depth + 1)
+      } else {
+        effectiveOccurrences.push({
+          occurrenceKey,
+          placementId: rootPlacementId,
+          parentPlacementId: rootPlacementId,
+          nodeId: ch.nodeId != null ? String(ch.nodeId) : null,
+          slotId: ch.slotId != null ? String(ch.slotId) : null,
+          slotRole,
+          kind: ch.kind || 'node',
+          effectiveTokens: Number(ch.effectiveTokens) || 0,
+        })
+      }
+    }
+  }
+
+  for (const p of chain) {
+    const pid = String(p.id)
+    if (p.omitted === true) {
+      omittedPlacementIds.push(pid)
+      continue
+    }
+    if (useActiveViewFilter && !avSet.has(pid)) {
+      continue
+    }
+
+    activePlacementIds.push(pid)
+
+    if (isCompressionContainer(p)) {
+      walkChildren(p.containerChildren, pid, `p:${pid}`, true, 1)
+    } else if (isGroupContainer(p)) {
+      walkChildren(p.containerChildren, pid, `p:${pid}`, false, 1)
+    } else {
+      effectiveOccurrences.push({
+        occurrenceKey: `p:${pid}`,
+        placementId: pid,
+        parentPlacementId: p.parentId != null ? String(p.parentId) : null,
+        nodeId: p.nodeId != null ? String(p.nodeId) : null,
+        slotId: p.slotId != null ? String(p.slotId) : null,
+        slotRole: null,
+        kind: p.kind || 'node',
+        effectiveTokens: Number(p.effectiveTokens) || 0,
+      })
+    }
+  }
+
+  return {
+    branchTipPlacementId: tipId,
+    pathPlacementIds,
+    activePlacementIds,
+    omittedPlacementIds,
+    effectiveOccurrences,
+    frozenOccurrencesCount,
+  }
+}
+
+/**
+ * Resolve a session's on-disk .jsonl.zstd file path (supports both `<sid>` and `session-<sid>`).
+ */
+export function resolveSessionLogFile(sessionId, homeDir = getHome()) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..')) return null
+
+  const indexed = sessionFilePathIndex.get(sid)
+  if (indexed && fs.existsSync(indexed)) return indexed
+
+  const candidates = [sid]
+  if (sid.startsWith('session-')) candidates.push(sid.slice('session-'.length))
+  else candidates.push(`session-${sid}`)
+
+  const sessionsRoot = path.join(homeDir, 'sessions')
+  for (const wsDir of listSubdirs(sessionsRoot)) {
+    for (const name of candidates) {
+      if (!name) continue
+      const directFile = findSessionFile(path.join(wsDir, name))
+      if (directFile) {
+        sessionFilePathIndex.set(sid, directFile)
+        return directFile
+      }
+    }
+    for (const groupDir of listSubdirs(wsDir)) {
+      for (const name of candidates) {
+        if (!name) continue
+        const nestedFile = findSessionFile(path.join(groupDir, name))
+        if (nestedFile) {
+          sessionFilePathIndex.set(sid, nestedFile)
+          return nestedFile
+        }
+      }
+    }
+  }
+  return null
+}
+
+function extractMessageText(content) {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  const textParts = []
+  const reasoningParts = []
+  for (const blk of content) {
+    if (!blk || typeof blk !== 'object') continue
+    if (blk.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
+      textParts.push(blk.text.trim())
+    } else if (typeof blk.text === 'string' && blk.type === 'reasoning' && blk.text.trim()) {
+      reasoningParts.push(blk.text.trim())
+    }
+  }
+  if (textParts.length > 0) return textParts.join('\n').trim()
+  return reasoningParts.join('\n').trim()
+}
+
+function extractAssistantPrimaryText(content) {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  const textParts = []
+  for (const blk of content) {
+    if (blk && blk.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
+      textParts.push(blk.text.trim())
+    }
+  }
+  return textParts.join('\n').trim()
+}
+
+function extractAssistantReasoningBlocks(content) {
+  if (!Array.isArray(content)) return []
+  const blocks = []
+  for (const blk of content) {
+    if (
+      blk &&
+      (blk.type === 'reasoning' || blk.type === 'thinking') &&
+      typeof blk.text === 'string' &&
+      blk.text.trim()
+    ) {
+      blocks.push(blk.text.trim())
+    }
+  }
+  return blocks
+}
+
+function extractToolResultText(content) {
+  if (content == null) return ''
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    const parts = []
+    for (const blk of content) {
+      if (typeof blk === 'string') parts.push(blk)
+      else if (blk && typeof blk === 'object') {
+        if (typeof blk.text === 'string') parts.push(blk.text)
+        else if (typeof blk.content === 'string') parts.push(blk.content)
+        else parts.push(JSON.stringify(blk))
+      }
+    }
+    return parts.join('\n')
+  }
+  if (typeof content === 'object') {
+    if (typeof content.text === 'string') return content.text
+    try {
+      return JSON.stringify(content)
+    } catch {
+      return String(content)
+    }
+  }
+  return String(content)
+}
+
+function splitConservedTokens(totalTokens, callBytes, resultBytes, hasResult) {
+  const total = Math.max(0, Math.round(Number(totalTokens) || 0))
+  if (!hasResult) return { callTokens: total, resultTokens: 0 }
+  if (total === 0) return { callTokens: 0, resultTokens: 0 }
+  const cB = Math.max(0, Number(callBytes) || 0)
+  const rB = Math.max(0, Number(resultBytes) || 0)
+  if (total === 1) {
+    return rB > cB ? { callTokens: 0, resultTokens: 1 } : { callTokens: 1, resultTokens: 0 }
+  }
+  const sum = cB + rB
+  let callTok = sum > 0 ? Math.round((total * cB) / sum) : Math.floor(total / 2)
+  if (cB > 0 && rB > 0) {
+    callTok = Math.max(1, Math.min(total - 1, callTok))
+  } else if (cB === 0) {
+    callTok = 0
+  } else {
+    callTok = total
+  }
+  return { callTokens: callTok, resultTokens: Math.max(0, total - callTok) }
+}
+
+function resolveAcpSidecarPath(filePath, explicitPath = null) {
+  if (explicitPath) {
+    return fs.existsSync(explicitPath) ? explicitPath : null
+  }
+  if (!filePath) return null
+  // Walk up from .../sessions/<ws>/<sid>/session.v4.jsonl.zstd -> .../dsh-acp/sidecar.sqlite
+  let cur = path.dirname(path.resolve(filePath))
+  for (let i = 0; i < 6; i++) {
+    if (path.basename(cur) === 'sessions') {
+      const candidate = path.join(path.dirname(cur), 'dsh-acp', 'sidecar.sqlite')
+      if (fs.existsSync(candidate)) return candidate
+      break
+    }
+    const parent = path.dirname(cur)
+    if (!parent || parent === cur) break
+    cur = parent
+  }
+  return null
+}
+
+function extractAcpPartText(rawObj, displayDetail = '') {
+  if (rawObj && typeof rawObj === 'object') {
+    if (rawObj.content != null) {
+      const t = extractToolResultText(rawObj.content)
+      if (t) return t
+    }
+    if (typeof rawObj.diff === 'string' && rawObj.diff) return rawObj.diff
+    if (typeof rawObj.oldText === 'string' || typeof rawObj.newText === 'string') {
+      const header = rawObj.path ? `${rawObj.path}\n` : ''
+      return `${header}${rawObj.oldText || ''}\n${rawObj.newText || ''}`.trim()
+    }
+    if (typeof rawObj.text === 'string' && rawObj.text) return rawObj.text
+    if (rawObj.rawOutput != null) {
+      const t = extractToolResultText(rawObj.rawOutput)
+      if (t) return t
+    }
+  }
+  return typeof displayDetail === 'string' ? displayDetail : ''
+}
+
+function parseAcpActivityId(activityId, kind) {
+  const aid = String(activityId || '')
+  const toolMatch = aid.match(/:tool:([^:]+)$/)
+  if (toolMatch) return { role: 'tool', callId: toolMatch[1] }
+  const partMatch = aid.match(/:part:([^:]+):/)
+  if (partMatch) return { role: 'part', callId: partMatch[1] }
+  if (kind === 'tool') return { role: 'tool', callId: aid }
+  if (kind === 'diff' || kind === 'other') return { role: 'part', callId: aid }
+  return null
+}
+
+function loadAcpSidecarActivities(sidecarPath, sessionId, { refresh = false } = {}) {
+  if (!sidecarPath || !sessionId || !fs.existsSync(sidecarPath)) return []
+  const sig = sqliteFileSignature(sidecarPath)
+  if (!sig) return []
+
+  let bucket = !refresh ? acpSidecarCache.get(sidecarPath) : null
+  if (!bucket || bucket.sig !== sig) {
+    bucket = { sig, bySession: new Map() }
+    acpSidecarCache.set(sidecarPath, bucket)
+  }
+  if (bucket.bySession.has(sessionId)) {
+    return bucket.bySession.get(sessionId)
+  }
+
+  let db
+  try {
+    const { DatabaseSync } = require('node:sqlite')
+    db = new DatabaseSync(sidecarPath, { readOnly: true })
+    const hasTable = db
+      .prepare("select 1 from sqlite_master where type = 'table' and name = 'activity_journal' limit 1")
+      .get()
+    if (!hasTable) {
+      bucket.bySession.set(sessionId, [])
+      return []
+    }
+
+    const rows = db
+      .prepare(
+        `select activity_id, prompt_anchor_message_id, activity_seq, revision_seq, time, kind, status, raw_detail, display_detail
+         from activity_journal
+         where dsh_session_id = ?
+         order by time asc, activity_seq asc, revision_seq asc`,
+      )
+      .all(sessionId)
+
+    const grouped = new Map()
+    const order = []
+
+    for (const r of rows) {
+      const parsedId = parseAcpActivityId(r.activity_id, r.kind)
+      if (!parsedId || !parsedId.callId) continue
+      const anchorId = r.prompt_anchor_message_id ? String(r.prompt_anchor_message_id) : ''
+      const groupKey = `${anchorId}::${parsedId.callId}`
+      let entry = grouped.get(groupKey)
+      if (!entry) {
+        entry = {
+          callId: parsedId.callId,
+          anchorMessageId: anchorId || null,
+          name: '',
+          inputStr: '',
+          callTimeMs: 0,
+          runningTimeMs: 0,
+          resultTimeMs: 0,
+          hasResult: false,
+          status: '',
+          partTexts: [],
+          rawOutputText: '',
+          isDiff: false,
+          firstSeq: Number(r.activity_seq) || 0,
+        }
+        grouped.set(groupKey, entry)
+        order.push(entry)
+      }
+
+      const t = Number(r.time) || 0
+      const status = String(r.status || '').toLowerCase()
+      const kind = String(r.kind || '').toLowerCase()
+      const rawObj = safeJsonParse(r.raw_detail)
+
+      if (parsedId.role === 'tool') {
+        if (rawObj && typeof rawObj === 'object') {
+          const toolName = String(rawObj.toolName || rawObj.name || rawObj.toolKind || '').trim()
+          if (toolName && !entry.name) entry.name = toolName
+          if (rawObj.rawInput !== undefined && !entry.inputStr) {
+            entry.inputStr =
+              typeof rawObj.rawInput === 'string'
+                ? rawObj.rawInput
+                : JSON.stringify(rawObj.rawInput)
+          }
+          if (rawObj.rawOutput !== undefined) {
+            const outTxt = extractToolResultText(rawObj.rawOutput)
+            if (outTxt && outTxt.length >= entry.rawOutputText.length) {
+              entry.rawOutputText = outTxt
+            }
+          }
+        }
+        if (status === 'running') {
+          if (t > 0 && (!entry.runningTimeMs || t < entry.runningTimeMs)) entry.runningTimeMs = t
+          if (t > 0 && (!entry.callTimeMs || t < entry.callTimeMs)) entry.callTimeMs = t
+        } else if (status === 'completed' || status === 'failed') {
+          entry.hasResult = true
+          entry.status = status
+          if (t > entry.resultTimeMs) entry.resultTimeMs = t
+          if (t > 0 && !entry.callTimeMs) entry.callTimeMs = t
+        } else if (t > 0 && !entry.callTimeMs) {
+          entry.callTimeMs = t
+        }
+      } else {
+        if (kind === 'diff') entry.isDiff = true
+        const partText = extractAcpPartText(rawObj, r.display_detail)
+        if (partText) entry.partTexts.push(partText)
+        entry.hasResult = true
+        if (t > entry.resultTimeMs) entry.resultTimeMs = t
+        if (t > 0 && !entry.callTimeMs) entry.callTimeMs = t
+      }
+    }
+
+    const result = order.map((e) => {
+      const name = e.name || (e.isDiff ? 'diff' : 'tool')
+      const callTimeMs = e.runningTimeMs || e.callTimeMs || 0
+      const resultText = e.partTexts.length > 0 ? e.partTexts.join('\n') : e.rawOutputText
+      const callPayload = e.inputStr ? `${name} ${e.inputStr}` : name
+      const callBytes = Buffer.byteLength(callPayload, 'utf8')
+      const resultBytes = Buffer.byteLength(resultText || '', 'utf8')
+      const preview = e.inputStr
+        ? cleanSnippet(`${name}(${e.inputStr.slice(0, 120)})`, 140)
+        : cleanSnippet(name, 140)
+      const resultPreview = resultText ? cleanSnippet(resultText, 120) : ''
+      return {
+        callId: e.callId,
+        anchorMessageId: e.anchorMessageId,
+        name,
+        step: 0,
+        callBytes,
+        resultBytes,
+        bytes: callBytes + resultBytes,
+        hasResult: Boolean(e.hasResult || resultBytes > 0),
+        preview,
+        resultPreview,
+        timeMs: callTimeMs,
+        resultTimeMs: e.resultTimeMs || 0,
+        fromAcpSidecar: true,
+      }
+    })
+
+    bucket.bySession.set(sessionId, result)
+    return result
+  } catch {
+    return []
+  } finally {
+    try {
+      db?.close()
+    } catch {}
+  }
+}
+
+function readToolPairBody(wsDir, bodyFile) {
+  if (!wsDir || !bodyFile || typeof bodyFile !== 'string') return null
+  const normalized = path.normalize(bodyFile)
+  if (path.isAbsolute(normalized) || normalized.startsWith('..')) return null
+  const absPath = path.join(wsDir, normalized)
+  if (!fs.existsSync(absPath)) return null
+  try {
+    const raw = fs.readFileSync(absPath, 'utf8')
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function loadSessionLogCallTimings(logFile, { refresh = false } = {}) {
+  if (!logFile || !fs.existsSync(logFile)) return null
+  let st
+  try {
+    st = fs.statSync(logFile)
+  } catch {
+    return null
+  }
+  const cached = !refresh ? sessionCallTimingCache.get(logFile) : null
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.byCallId
+  }
+
+  let events
+  try {
+    events = readZstdJsonLines(logFile)
+  } catch {
+    return null
+  }
+
+  const MAX_GAP_MS = 15 * 60 * 1000
+  const byCallId = new Map()
+  let prevAnchorMs = 0
+
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue
+    const type = ev.type || ''
+    const d = ev.data || ev
+    const timeMs = Number(ev.time || ev.timestamp || ev.createdAt || 0)
+    if (type === 'user/message' || type === 'step/start') {
+      if (timeMs > 0) prevAnchorMs = timeMs
+    } else if (type === 'tool/call') {
+      const callId = d.callId ? String(d.callId) : ''
+      if (!callId) continue
+      const dt = timeMs > 0 && prevAnchorMs > 0 ? timeMs - prevAnchorMs : 0
+      const callDurMs = dt >= 50 && dt <= MAX_GAP_MS ? dt : null
+      byCallId.set(callId, {
+        callTimeMs: timeMs,
+        callDurMs,
+        resultTimeMs: 0,
+        execDurMs: null,
+      })
+      if (timeMs > prevAnchorMs) prevAnchorMs = timeMs
+    } else if (type === 'tool/result') {
+      const msg = d.message || d
+      const callId = String(msg.toolCallId || msg.source?.callId || d.callId || '')
+      if (callId && byCallId.has(callId)) {
+        const rec = byCallId.get(callId)
+        if (timeMs > rec.resultTimeMs) {
+          rec.resultTimeMs = timeMs
+          const execDt = rec.callTimeMs > 0 && timeMs > rec.callTimeMs ? timeMs - rec.callTimeMs : 0
+          rec.execDurMs = execDt > 0 && execDt <= MAX_GAP_MS ? execDt : null
+        }
+      }
+      if (timeMs > prevAnchorMs) prevAnchorMs = timeMs
+    }
+  }
+
+  sessionCallTimingCache.set(logFile, { mtimeMs: st.mtimeMs, size: st.size, byCallId })
+  return byCallId
+}
+
+function isInjectedHostUserMessage(evData, text) {
+  const srcKind = evData?.source?.kind ? String(evData.source.kind).toLowerCase() : ''
+  if (
+    srcKind &&
+    srcKind !== 'user' &&
+    srcKind !== 'human' &&
+    srcKind !== 'subagent' &&
+    srcKind !== 'delegate' &&
+    srcKind !== 'task'
+  ) {
+    return true
+  }
+  const trimmed = String(text || '').trim()
+  if (!trimmed) return true
+  if (
+    trimmed.startsWith('<system-reminder>') ||
+    trimmed.startsWith('[INTENT-TREE-CONTEXT') ||
+    trimmed.startsWith('<SYSTEM_MESSAGE>') ||
+    trimmed.startsWith('<environment_context>') ||
+    trimmed.startsWith('<agent-instructions>')
+  ) {
+    return true
+  }
+  return false
+}
+
+function cleanSnippet(text, maxLen = 180) {
+  const oneLine = String(text || '').replace(/\s+/g, ' ').trim()
+  if (oneLine.length <= maxLen) return oneLine
+  return oneLine.slice(0, Math.max(8, maxLen - 1)) + '…'
+}
+
+/**
+ * Fallback parser for agy-acp / non-ContextOS sessions that do not have a context.sqlite.
+ * Parses real turns from session.v4.jsonl.zstd / session.jsonl.zstd into standard placements:
+ *   user prompt -> [optional auto-group for tool calls] -> assistant reply
+ */
+export function parseSessionLogAsTree(filePath, sessionId = '', { refresh = false, acpSidecarPath = null } = {}) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return {
+      sessionId,
+      hasContextTree: false,
+      hasTimeline: false,
+      source: 'empty',
+      activeCursor: { kind: 'empty', placementId: null, sliceId: null },
+      activeCursorPlacementId: null,
+      branchHeads: [],
+      materialization: computeBranchMaterialization([], null),
+      revision: 0,
+      projectRoot: null,
+      placements: [],
+      summary: { ...EMPTY_CONTEXT_SUMMARY },
+    }
+  }
+
+  let st
+  try {
+    st = fs.statSync(filePath)
+  } catch {
+    sessionLogTreeCache.delete(filePath)
+    return {
+      sessionId,
+      hasContextTree: false,
+      hasTimeline: false,
+      source: 'empty',
+      activeCursor: { kind: 'empty', placementId: null, sliceId: null },
+      activeCursorPlacementId: null,
+      branchHeads: [],
+      materialization: computeBranchMaterialization([], null),
+      revision: 0,
+      projectRoot: null,
+      placements: [],
+      summary: { ...EMPTY_CONTEXT_SUMMARY },
+    }
+  }
+
+  const sidecarPath = resolveAcpSidecarPath(filePath, acpSidecarPath)
+  const sidecarSig = sidecarPath ? sqliteFileSignature(sidecarPath) : null
+  const cacheKey = acpSidecarPath ? `${filePath}::${acpSidecarPath}` : filePath
+
+  const cached = !refresh ? sessionLogTreeCache.get(cacheKey) : null
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.sidecarSig === sidecarSig) {
+    return sessionId && cached.parsed.sessionId !== sessionId
+      ? { ...cached.parsed, sessionId }
+      : cached.parsed
+  }
+
+  let events
+  try {
+    events = readZstdJsonLines(filePath)
+  } catch (err) {
+    return {
+      sessionId,
+      hasContextTree: false,
+      hasTimeline: false,
+      source: 'session-log',
+      error: err instanceof Error ? err.message : String(err),
+      activeCursor: { kind: 'empty', placementId: null, sliceId: null },
+      activeCursorPlacementId: null,
+      branchHeads: [],
+      materialization: computeBranchMaterialization([], null),
+      revision: 0,
+      projectRoot: null,
+      placements: [],
+      summary: { ...EMPTY_CONTEXT_SUMMARY },
+    }
+  }
+
+  const head = events.find((e) => e.type === 'session') || {}
+  const hd = head.data || head
+  const resolvedSid = sessionId || hd.id || path.basename(path.dirname(filePath))
+  const projectRoot = hd.cwd || null
+
+  let sessionTitle = ''
+  let currentTurn = 0
+  const turnOrder = []
+  const turns = new Map()
+
+  const ensureTurn = (turnNum, timeMs = 0) => {
+    const t = Number(turnNum) > 0 ? Number(turnNum) : Math.max(1, currentTurn || 1)
+    if (!turns.has(t)) {
+      turns.set(t, {
+        turn: t,
+        startTime: timeMs || 0,
+        endTime: timeMs || 0,
+        users: [],
+        tools: [],
+        reasonings: [],
+        assistants: [],
+        segments: [],
+        steps: new Set(),
+      })
+      turnOrder.push(t)
+    }
+    const rec = turns.get(t)
+    if (timeMs && (!rec.startTime || timeMs < rec.startTime)) rec.startTime = timeMs
+    if (timeMs && timeMs > rec.endTime) rec.endTime = timeMs
+    return rec
+  }
+
+  const getCurrentSegment = (rec) => {
+    if (!rec.segments.length) {
+      rec.segments.push({ user: null, tools: [], reasonings: [], assistants: [] })
+    }
+    return rec.segments[rec.segments.length - 1]
+  }
+
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue
+    const type = ev.type || ''
+    const d = ev.data || ev
+    const timeMs = Number(ev.time || ev.timestamp || ev.createdAt || 0)
+
+    if (type === 'session/title' || type === 'title') {
+      const candidate = String(d.title || d.text || '').trim()
+      if (candidate && d.source?.kind !== 'fallback') sessionTitle = candidate
+      else if (candidate && !sessionTitle) sessionTitle = candidate
+      continue
+    }
+
+    if (type === 'turn/start') {
+      const t = Number(d.turn) || currentTurn + 1
+      currentTurn = t
+      ensureTurn(t, timeMs)
+      continue
+    }
+
+    if (type === 'turn/end') {
+      const t = Number(d.turn) || currentTurn
+      if (t > 0) ensureTurn(t, timeMs)
+      continue
+    }
+
+    if (type === 'user/message') {
+      const text = extractMessageText(d.content ?? d.message?.content ?? d.text)
+      if (isInjectedHostUserMessage(d, text)) continue
+      const t = Number(d.turn) || currentTurn || 1
+      currentTurn = Math.max(currentTurn, t)
+      const rec = ensureTurn(t, timeMs)
+      const isDirectUser = d?.source?.kind === 'user'
+      const userObj = {
+        id: d.id ? String(d.id) : `log_u_${t}_${rec.users.length}`,
+        text,
+        isDirectUser,
+        timeMs,
+      }
+      rec.users.push(userObj)
+      // Start a new segment within the same turn whenever a direct steering user message arrives
+      // after previous user/tool/assistant activity so multi-step ACP turns stay 1:1 with chat DOM!
+      const curSeg = rec.segments.length ? rec.segments[rec.segments.length - 1] : null
+      if (!curSeg) {
+        rec.segments.push({ user: userObj, tools: [], reasonings: [], assistants: [] })
+      } else if (!curSeg.user) {
+        curSeg.user = userObj
+      } else if (isDirectUser && (!curSeg.user.isDirectUser || curSeg.tools.length > 0 || curSeg.reasonings.length > 0 || curSeg.assistants.length > 0)) {
+        if (!curSeg.user.isDirectUser && curSeg.tools.length === 0 && curSeg.reasonings.length === 0 && curSeg.assistants.length === 0) {
+          curSeg.user = userObj
+        } else {
+          rec.segments.push({ user: userObj, tools: [], reasonings: [], assistants: [] })
+        }
+      }
+      continue
+    }
+
+    if (type === 'tool/call') {
+      const t = Number(d.turn) || currentTurn || 1
+      const rec = ensureTurn(t, timeMs)
+      if (d.step != null) rec.steps.add(Number(d.step))
+      const callId = d.callId ? String(d.callId) : `tc_${t}_${rec.tools.length}`
+      const name = String(d.name || d.toolName || 'tool')
+      const argStr = typeof d.arguments === 'string' ? d.arguments : JSON.stringify(d.arguments || '')
+      const callPayload = argStr ? `${name} ${argStr}` : name
+      const callBytes = Buffer.byteLength(callPayload, 'utf8')
+      const toolObj = {
+        callId,
+        name,
+        step: Number(d.step) || 0,
+        callBytes,
+        resultBytes: 0,
+        bytes: callBytes,
+        hasResult: false,
+        preview: cleanSnippet(`${name}(${argStr.slice(0, 120)})`, 140),
+        resultPreview: '',
+        timeMs,
+        resultTimeMs: 0,
+      }
+      rec.tools.push(toolObj)
+      getCurrentSegment(rec).tools.push(toolObj)
+      continue
+    }
+
+    if (type === 'tool/result') {
+      const t = Number(d.turn) || currentTurn || 1
+      const rec = ensureTurn(t, timeMs)
+      const msg = d.message || d
+      const callId = String(msg.toolCallId || msg.source?.callId || d.callId || '')
+      const resText = extractMessageText(msg.content ?? d.content)
+      const resBytes = Buffer.byteLength(resText || '', 'utf8')
+      const matched = callId ? rec.tools.find((x) => x.callId === callId) : null
+      if (matched) {
+        matched.resultBytes += resBytes
+        matched.bytes += resBytes
+        matched.hasResult = true
+        if (timeMs > (matched.resultTimeMs || 0)) matched.resultTimeMs = timeMs
+        if (resText && !matched.resultPreview) matched.resultPreview = cleanSnippet(resText, 120)
+      } else {
+        const resObj = {
+          callId: callId || `tr_${t}_${rec.tools.length}`,
+          name: 'tool-result',
+          step: Number(d.step) || 0,
+          callBytes: 0,
+          resultBytes: resBytes,
+          bytes: resBytes,
+          hasResult: true,
+          isOrphanResult: true,
+          preview: cleanSnippet(resText || 'tool result', 120),
+          resultPreview: cleanSnippet(resText || 'tool result', 120),
+          timeMs,
+          resultTimeMs: timeMs,
+        }
+        rec.tools.push(resObj)
+        getCurrentSegment(rec).tools.push(resObj)
+      }
+      continue
+    }
+
+    if (type === 'assistant/message') {
+      const t = Number(d.turn) || currentTurn || 1
+      const rec = ensureTurn(t, timeMs)
+      if (d.step != null) rec.steps.add(Number(d.step))
+      const msg = d.message || d
+      const asstId = msg.id ? String(msg.id) : `log_a_${t}_${rec.assistants.length}`
+      const reasoningBlocks = extractAssistantReasoningBlocks(msg.content)
+      const seg = getCurrentSegment(rec)
+      for (let rIdx = 0; rIdx < reasoningBlocks.length; rIdx++) {
+        const rText = reasoningBlocks[rIdx]
+        const rObj = {
+          id: `${asstId}_r${rIdx}`,
+          assistantId: asstId,
+          step: Number(d.step) || 0,
+          text: rText,
+          bytes: Buffer.byteLength(rText, 'utf8'),
+          timeMs,
+        }
+        rec.reasonings.push(rObj)
+        seg.reasonings.push(rObj)
+      }
+      const primaryText = extractAssistantPrimaryText(msg.content)
+      const anyText = primaryText || (reasoningBlocks.length === 0 ? extractMessageText(msg.content) : '')
+      if (!anyText) continue
+      const asstObj = {
+        id: asstId,
+        step: Number(d.step) || 0,
+        primaryText,
+        text: anyText,
+        timeMs,
+      }
+      rec.assistants.push(asstObj)
+      seg.assistants.push(asstObj)
+    }
+  }
+
+  turnOrder.sort((a, b) => a - b)
+
+  // Merge historical ACP tool calls / diffs from read-only sidecar.sqlite activity_journal
+  if (sidecarPath) {
+    const acpTools = loadAcpSidecarActivities(sidecarPath, resolvedSid, { refresh })
+    if (acpTools.length > 0) {
+      const segByAnchor = new Map()
+      const allSegs = []
+      for (const t of turnOrder) {
+        const rec = turns.get(t)
+        if (!rec) continue
+        if (rec.segments.length === 0 && (rec.users.length > 0 || rec.tools.length > 0 || rec.reasonings.length > 0 || rec.assistants.length > 0)) {
+          rec.segments.push({
+            user: rec.users.find((u) => u.isDirectUser) || rec.users[0] || null,
+            tools: rec.tools,
+            reasonings: rec.reasonings,
+            assistants: rec.assistants,
+          })
+        }
+        for (const seg of rec.segments) {
+          const startTime = seg.user?.timeMs || rec.startTime || 0
+          const slot = { turn: t, rec, seg, startTime }
+          allSegs.push(slot)
+          if (seg.user?.id) segByAnchor.set(seg.user.id, slot)
+        }
+      }
+      allSegs.sort((a, b) => a.startTime - b.startTime)
+
+      const touchedSegs = new Set()
+      for (const tool of acpTools) {
+        let target = tool.anchorMessageId ? segByAnchor.get(tool.anchorMessageId) : null
+        if (!target && allSegs.length > 0) {
+          if (tool.timeMs > 0) {
+            for (const cand of allSegs) {
+              if (cand.startTime <= tool.timeMs) target = cand
+              else break
+            }
+          }
+          if (!target) target = allSegs[0]
+        }
+        if (!target) {
+          const rec = ensureTurn(1, tool.timeMs)
+          const seg = getCurrentSegment(rec)
+          target = { turn: 1, rec, seg, startTime: tool.timeMs }
+          allSegs.push(target)
+        }
+        if (target.seg.tools.some((x) => x.callId === tool.callId)) continue
+        target.rec.tools.push(tool)
+        target.seg.tools.push(tool)
+        touchedSegs.add(target.seg)
+      }
+      for (const seg of touchedSegs) {
+        seg.tools.sort((a, b) => (a.timeMs || 0) - (b.timeMs || 0))
+      }
+    }
+  }
+
+  const placements = []
+  let prevPlacementId = null
+  let autoGroupCount = 0
+  let effectiveTokensSum = 0
+
+  const pushPlacement = (entry) => {
+    const item = {
+      ...entry,
+      parentId: prevPlacementId,
+      childIds: [],
+      source: 'session-log',
+      isOnActivePath: true,
+      inActiveModelView: true,
+      isForkPoint: false,
+      isBranchHead: false,
+      isCursor: false,
+      pinned: false,
+      hasPinnedDescendant: false,
+      omitted: false,
+      folded: false,
+      foldedCount: 0,
+      isLegacyFold: false,
+      isFoldedItem: false,
+    }
+    if (prevPlacementId) {
+      const prev = placements[placements.length - 1]
+      if (prev) prev.childIds.push(item.id)
+    }
+    placements.push(item)
+    prevPlacementId = item.id
+    effectiveTokensSum += item.effectiveTokens
+  }
+
+  for (const t of turnOrder) {
+    const rec = turns.get(t)
+    if (!rec) continue
+    const hasContent = rec.users.length > 0 || rec.tools.length > 0 || rec.reasonings.length > 0 || rec.assistants.length > 0
+    if (!hasContent) continue
+
+    const segments = rec.segments.length > 0
+      ? rec.segments
+      : [{
+          user: rec.users.find((u) => u.isDirectUser) || rec.users[0] || null,
+          tools: rec.tools,
+          reasonings: rec.reasonings,
+          assistants: rec.assistants,
+        }]
+    const multiSeg = segments.length > 1
+
+    for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+      const seg = segments[segIdx]
+      const segSuffix = multiSeg && segIdx > 0 ? `_s${segIdx}` : ''
+      const segReasonings = Array.isArray(seg.reasonings) ? seg.reasonings : []
+
+      // 1. User message node (preserves steering user messages inside multi-step ACP turns!)
+      const chosenUser = seg.user
+      if (chosenUser) {
+        const bytes = Buffer.byteLength(chosenUser.text, 'utf8')
+        const tokens = estimateTokens(bytes, 0, 0)
+        const pid = `log_t${t}_user${segSuffix}`
+        pushPlacement({
+          id: pid,
+          placementId: pid,
+          nodeId: chosenUser.id,
+          messageId: chosenUser.id,
+          slotId: null,
+          turn: t,
+          step: segIdx + 1,
+          kind: 'user',
+          type: 'user',
+          semanticKind: 'node',
+          containerKind: null,
+          isGroup: false,
+          isAutoGroup: false,
+          isCompressionGroup: false,
+          autoGroup: null,
+          compression: null,
+          summaryChild: null,
+          containerChildren: [],
+          memberCount: 0,
+          frozenCount: 0,
+          retainedCount: 0,
+          deepFrozenCount: 0,
+          role: 'user',
+          model: hd.model || null,
+          title: `Turn ${t} · ${cleanSnippet(chosenUser.text, 44)}`,
+          summary: cleanSnippet(chosenUser.text, 180),
+          label: '',
+          tokens,
+          effectiveTokens: tokens,
+          totalTokens: tokens,
+          estimatedTokens: tokens,
+          subtreeStats: { manualGroups: 0, autoGroups: 0, compressionGroups: 0, frozenItems: 0, pinnedNodes: 0 },
+          createdAt: chosenUser.timeMs || rec.startTime || 0,
+        })
+      }
+
+      // 2. Compact auto-group node for tool calls (split into tool-call input + tool-result output) & reasoning blocks
+      const MAX_STEP_GAP_MS = 15 * 60 * 1000
+      const userTimeMs = seg.user?.timeMs || rec.startTime || 0
+      const withPrimaryAssts = seg.assistants.filter((a) => a.primaryText)
+      const chosenAsst = seg.assistants.length > 0
+        ? (withPrimaryAssts.length > 0 ? withPrimaryAssts[withPrimaryAssts.length - 1] : seg.assistants[seg.assistants.length - 1])
+        : null
+      const chosenAsstText = chosenAsst ? (chosenAsst.primaryText || chosenAsst.text) : ''
+      const chosenAsstBytes = chosenAsst ? Buffer.byteLength(chosenAsstText, 'utf8') : 0
+
+      let lastToolsEndMs = 0
+      let asstAllocatedDurationMs = null
+      if (seg.tools.length > 0 || segReasonings.length > 0) {
+        autoGroupCount += 1
+        const pid = `log_t${t}_tools${segSuffix}`
+        const firstToolMs = seg.tools[0]?.timeMs || segReasonings[0]?.timeMs || userTimeMs || rec.startTime || 0
+        const firstAsstMs = seg.assistants.length > 0 ? (seg.assistants[0]?.timeMs || 0) : 0
+        let groupTokens = 0
+        const processChildren = []
+        let cursorTimeMs = userTimeMs || rec.startTime || 0
+
+        for (let idx = 0; idx < seg.tools.length; idx++) {
+          const tc = seg.tools[idx]
+          const tcStart = tc.timeMs || firstToolMs || 0
+          const nextToolMs = seg.tools[idx + 1]?.timeMs || 0
+          const tcEnd = tc.resultTimeMs && tc.resultTimeMs > tcStart
+            ? tc.resultTimeMs
+            : (nextToolMs > tcStart ? nextToolMs : (firstAsstMs > tcStart ? firstAsstMs : (rec.endTime > tcStart ? rec.endTime : 0)))
+          if (tcEnd > lastToolsEndMs) lastToolsEndMs = tcEnd
+          else if (tcStart > lastToolsEndMs) lastToolsEndMs = tcStart
+
+          if (!tc.isOrphanResult) {
+            const callTok = estimateTokens(tc.callBytes ?? tc.bytes ?? 0, 0, 0)
+            const callDt = tcStart > 0 && cursorTimeMs > 0 ? tcStart - cursorTimeMs : 0
+            const callDurMs = callDt >= 50 && callDt <= MAX_STEP_GAP_MS ? callDt : null
+            groupTokens += callTok
+            processChildren.push({
+              key: `p:${pid}/tool_${idx}/call`,
+              placementId: pid,
+              nodeId: tc.callId,
+              callId: tc.callId,
+              slotId: `tool_${idx}_call`,
+              position: processChildren.length,
+              kind: 'tool-call',
+              semanticKind: 'node',
+              containerKind: null,
+              title: tc.name,
+              summary: tc.preview,
+              role: 'assistant',
+              turn: t,
+              step: tc.step,
+              pinned: false,
+              frozen: false,
+              slotRole: 'member',
+              autoGroup: null,
+              compression: null,
+              summaryChild: null,
+              children: [],
+              memberCount: 0,
+              frozenCount: 0,
+              retainedCount: 0,
+              deepFrozenCount: 0,
+              effectiveTokens: callTok,
+              totalTokens: callTok,
+              hasPinnedDescendant: false,
+              stats: { manualGroups: 0, autoGroups: 0, compressionGroups: 0, frozenItems: 0, pinnedNodes: 0 },
+              createdAt: tcStart,
+              durationMs: callDurMs,
+            })
+          }
+
+          if (tc.hasResult || (tc.resultBytes || 0) > 0 || tc.resultPreview || tc.isOrphanResult) {
+            const resTok = estimateTokens(tc.resultBytes || 0, 0, 0)
+            const execDt = tc.resultTimeMs && tcStart > 0 && tc.resultTimeMs > tcStart
+              ? tc.resultTimeMs - tcStart
+              : 0
+            const execDurMs = execDt > 0 && execDt <= MAX_STEP_GAP_MS ? execDt : null
+            groupTokens += resTok
+            processChildren.push({
+              key: `p:${pid}/tool_${idx}/result`,
+              placementId: pid,
+              nodeId: tc.callId,
+              callId: tc.callId,
+              slotId: `tool_${idx}_result`,
+              position: processChildren.length,
+              kind: 'tool-result',
+              semanticKind: 'node',
+              containerKind: null,
+              title: tc.name,
+              summary: tc.resultPreview || tc.preview,
+              role: 'tool',
+              turn: t,
+              step: tc.step,
+              pinned: false,
+              frozen: false,
+              slotRole: 'member',
+              autoGroup: null,
+              compression: null,
+              summaryChild: null,
+              children: [],
+              memberCount: 0,
+              frozenCount: 0,
+              retainedCount: 0,
+              deepFrozenCount: 0,
+              effectiveTokens: resTok,
+              totalTokens: resTok,
+              hasPinnedDescendant: false,
+              stats: { manualGroups: 0, autoGroups: 0, compressionGroups: 0, frozenItems: 0, pinnedNodes: 0 },
+              createdAt: tc.resultTimeMs || tcStart,
+              durationMs: execDurMs,
+            })
+          }
+
+          const adv = Math.max(tc.resultTimeMs || 0, tcStart)
+          if (adv > cursorTimeMs) cursorTimeMs = adv
+        }
+
+        // Emit reasoning blocks inside the process auto-group before final assistant text
+        let reasoningDurSumMs = 0
+        if (segReasonings.length > 0) {
+          const tailAnchorEnd = chosenAsst?.timeMs || segReasonings[segReasonings.length - 1]?.timeMs || rec.endTime || 0
+          const tailBaseStart = lastToolsEndMs > 0 ? lastToolsEndMs : (userTimeMs || rec.startTime || 0)
+          const rawTailSpan = tailAnchorEnd > tailBaseStart ? tailAnchorEnd - tailBaseStart : 0
+          const tailSpanMs = rawTailSpan >= 50 && rawTailSpan <= MAX_STEP_GAP_MS ? rawTailSpan : 0
+          const totalReasoningBytes = segReasonings.reduce((acc, r) => acc + (r.bytes || 0), 0)
+          const totalTailBytes = totalReasoningBytes + chosenAsstBytes
+
+          if (tailSpanMs > 0 && totalTailBytes > 0 && chosenAsstBytes > 0) {
+            const allocAsst = Math.round((tailSpanMs * chosenAsstBytes) / totalTailBytes)
+            asstAllocatedDurationMs = allocAsst >= 50 ? allocAsst : null
+          }
+
+          for (let rIdx = 0; rIdx < segReasonings.length; rIdx++) {
+            const rb = segReasonings[rIdx]
+            const rTok = estimateTokens(rb.bytes || 0, 0, 0)
+            let rDurMs = null
+            if (tailSpanMs > 0 && totalTailBytes > 0 && (rb.bytes || 0) > 0) {
+              const alloc = Math.round((tailSpanMs * rb.bytes) / totalTailBytes)
+              if (alloc >= 50) rDurMs = alloc
+            }
+            if (rDurMs != null) reasoningDurSumMs += rDurMs
+            groupTokens += rTok
+            processChildren.push({
+              key: `p:${pid}/reasoning_${rIdx}`,
+              placementId: pid,
+              nodeId: rb.id,
+              slotId: `reasoning_${rIdx}`,
+              position: processChildren.length,
+              kind: 'reasoning',
+              semanticKind: 'node',
+              containerKind: null,
+              title: `思考 · ${cleanSnippet(rb.text, 40)}`,
+              summary: cleanSnippet(rb.text, 180),
+              role: 'assistant',
+              turn: t,
+              step: rb.step,
+              pinned: false,
+              frozen: false,
+              slotRole: 'member',
+              autoGroup: null,
+              compression: null,
+              summaryChild: null,
+              children: [],
+              memberCount: 0,
+              frozenCount: 0,
+              retainedCount: 0,
+              deepFrozenCount: 0,
+              effectiveTokens: rTok,
+              totalTokens: rTok,
+              hasPinnedDescendant: false,
+              stats: { manualGroups: 0, autoGroups: 0, compressionGroups: 0, frozenItems: 0, pinnedNodes: 0 },
+              createdAt: rb.timeMs || cursorTimeMs || firstToolMs,
+              durationMs: rDurMs,
+            })
+          }
+        }
+
+        let maxToolEndMs = firstToolMs
+        for (const tc of seg.tools) {
+          const endCand = Math.max(tc.resultTimeMs || 0, tc.timeMs || 0)
+          if (endCand > maxToolEndMs) maxToolEndMs = endCand
+        }
+        const toolsEndCandidate = maxToolEndMs > firstToolMs
+          ? maxToolEndMs
+          : (firstAsstMs > firstToolMs ? firstAsstMs : (rec.endTime > firstToolMs ? rec.endTime : 0))
+        if (toolsEndCandidate > lastToolsEndMs) lastToolsEndMs = toolsEndCandidate
+        let durationMs = 0
+        if (seg.tools.length > 0) {
+          durationMs = toolsEndCandidate > firstToolMs
+            ? toolsEndCandidate - firstToolMs
+            : (rec.endTime && rec.startTime && rec.endTime >= rec.startTime ? rec.endTime - rec.startTime : 0)
+        } else if (reasoningDurSumMs > 0) {
+          durationMs = reasoningDurSumMs
+        }
+
+        const uniqueToolNames = [...new Set(seg.tools.map((x) => x.name))].slice(0, 4).join(', ')
+        const groupTitle = seg.tools.length > 0 && segReasonings.length > 0
+          ? `Turn ${t} 过程组 · ${seg.tools.length} 工具 / ${segReasonings.length} 思考`
+          : seg.tools.length > 0
+            ? `Turn ${t} 过程组 · ${seg.tools.length} 次工具`
+            : `Turn ${t} 思考过程 · ${segReasonings.length} 段`
+        const groupSummary = seg.tools.length > 0
+          ? (uniqueToolNames ? `工具调用：${uniqueToolNames}（共 ${seg.tools.length} 次）` : `共 ${seg.tools.length} 次工具调用`)
+          : cleanSnippet(segReasonings[0]?.text || '思考过程', 160)
+
+        pushPlacement({
+          id: pid,
+          placementId: pid,
+          nodeId: `n_${pid}`,
+          messageId: null,
+          slotId: null,
+          turn: t,
+          step: segIdx + 1,
+          kind: 'container',
+          type: 'container',
+          semanticKind: 'auto-group',
+          containerKind: 'auto-group',
+          isGroup: true,
+          isAutoGroup: true,
+          isCompressionGroup: false,
+          autoGroup: {
+            kind: 'turn-process',
+            turn: t,
+            toolCount: seg.tools.length,
+            reasoningCount: segReasonings.length,
+            stepCount: Math.max(1, rec.steps.size),
+            durationMs,
+          },
+          compression: null,
+          summaryChild: null,
+          containerChildren: processChildren,
+          memberCount: processChildren.length,
+          frozenCount: 0,
+          retainedCount: processChildren.length,
+          deepFrozenCount: 0,
+          role: 'assistant',
+          model: hd.model || null,
+          title: groupTitle,
+          summary: groupSummary,
+          label: '',
+          tokens: groupTokens,
+          effectiveTokens: groupTokens,
+          totalTokens: groupTokens,
+          estimatedTokens: groupTokens,
+          subtreeStats: { manualGroups: 0, autoGroups: 1, compressionGroups: 0, frozenItems: 0, pinnedNodes: 0 },
+          createdAt: firstToolMs,
+          durationMs: durationMs > 0 ? durationMs : null,
+        })
+      }
+
+      // 3. Assistant final reply node for this segment
+      if (chosenAsst) {
+        const text = chosenAsstText
+        const bytes = chosenAsstBytes
+        const tokens = estimateTokens(bytes, 0, 0)
+        const pid = `log_t${t}_assistant${segSuffix}`
+        const asstEndMs = chosenAsst.timeMs || rec.endTime || rec.startTime || 0
+        const asstStartMs = lastToolsEndMs > 0 && asstEndMs > lastToolsEndMs
+          ? lastToolsEndMs
+          : (userTimeMs > 0 && asstEndMs > userTimeMs ? userTimeMs : (rec.startTime > 0 && asstEndMs > rec.startTime ? rec.startTime : 0))
+        const asstDurationMs = asstAllocatedDurationMs != null
+          ? asstAllocatedDurationMs
+          : (asstStartMs > 0 && asstEndMs > asstStartMs ? (asstEndMs - asstStartMs) : null)
+        pushPlacement({
+          id: pid,
+          placementId: pid,
+          nodeId: chosenAsst.id,
+          messageId: chosenAsst.id,
+          slotId: null,
+          turn: t,
+          step: chosenAsst.step || (segIdx + 1),
+          kind: 'assistant',
+          type: 'assistant',
+          semanticKind: 'node',
+          containerKind: null,
+          isGroup: false,
+          isAutoGroup: false,
+          isCompressionGroup: false,
+          autoGroup: null,
+          compression: null,
+          summaryChild: null,
+          containerChildren: [],
+          memberCount: 0,
+          frozenCount: 0,
+          retainedCount: 0,
+          deepFrozenCount: 0,
+          role: 'assistant',
+          model: hd.model || null,
+          title: `Turn ${t} 回复 · ${cleanSnippet(text, 40)}`,
+          summary: cleanSnippet(text, 180),
+          label: '',
+          tokens,
+          effectiveTokens: tokens,
+          totalTokens: tokens,
+          estimatedTokens: tokens,
+          subtreeStats: { manualGroups: 0, autoGroups: 0, compressionGroups: 0, frozenItems: 0, pinnedNodes: 0 },
+          createdAt: asstEndMs,
+          durationMs: asstDurationMs,
+        })
+      }
+    }
+  }
+
+  let activeCursorPlacementId = null
+  if (placements.length > 0) {
+    const last = placements[placements.length - 1]
+    last.isCursor = true
+    last.isBranchHead = true
+    activeCursorPlacementId = last.id
+  }
+
+  const realTurnCount = turnOrder.filter((t) => {
+    const r = turns.get(t)
+    return r && (r.users.length > 0 || r.tools.length > 0 || r.reasonings.length > 0 || r.assistants.length > 0)
+  }).length
+
+  const summary = {
+    ...EMPTY_CONTEXT_SUMMARY,
+    placementCount: placements.length,
+    nodeCount: placements.length,
+    turnCount: realTurnCount,
+    branchCount: placements.length > 0 ? 1 : 0,
+    groupCount: autoGroupCount,
+    autoGroupCount,
+    effectiveTokens: effectiveTokensSum,
+    totalTokens: effectiveTokensSum,
+    activeCursorPlacementId,
+    activeCursorKind: activeCursorPlacementId ? 'placement' : 'empty',
+    activeViewCount: placements.length,
+    source: 'session-log',
+  }
+
+  const branchHeads = activeCursorPlacementId ? [activeCursorPlacementId] : []
+  const materialization = computeBranchMaterialization(placements, activeCursorPlacementId)
+
+  const parsed = {
+    sessionId: resolvedSid,
+    hasContextTree: placements.length > 0,
+    hasTimeline: placements.length > 0,
+    source: 'session-log',
+    title: sessionTitle || resolvedSid,
+    revision: Math.round(st.mtimeMs),
+    projectRoot,
+    activeCursor: activeCursorPlacementId
+      ? { kind: 'placement', placementId: activeCursorPlacementId, sliceId: null }
+      : { kind: 'empty', placementId: null, sliceId: null },
+    activeCursorPlacementId,
+    branchHeads,
+    materialization,
+    placements,
+    summary,
+  }
+
+  sessionLogTreeCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, sidecarSig, parsed })
+  return parsed
+}
+
+function findSessionOnDisk(sid) {
+  if (!sid) return null
+  const sessionsRoot = path.join(getHome(), 'sessions')
+  for (const wsDir of listSubdirs(sessionsRoot)) {
+    const direct = path.join(wsDir, sid)
+    const directFile = findSessionFile(direct)
+    if (directFile) {
+      const parsed = parseSessionFile(directFile, sid)
+      if (parsed?.cwd) return parsed.cwd
+    }
+    for (const groupDir of listSubdirs(wsDir)) {
+      const nested = path.join(groupDir, sid)
+      const nestedFile = findSessionFile(nested)
+      if (nestedFile) {
+        const parsed = parseSessionFile(nestedFile, sid)
+        if (parsed?.cwd) return parsed.cwd
+      }
+    }
+  }
+  const sqlitePath = resolveContextSqlitePath(sid)
+  if (sqlitePath) {
+    let db
+    try {
+      const { DatabaseSync } = require('node:sqlite')
+      db = new DatabaseSync(sqlitePath, { readOnly: true })
+      const row = db.prepare('select project_root from workspace_meta limit 1').get()
+      if (row?.project_root && String(row.project_root).trim()) {
+        return String(row.project_root).trim()
+      }
+    } catch {} finally {
+      try { db?.close() } catch {}
+    }
+  }
+  return null
+}
+
+/**
+ * List known workspaces across runtime registry and on-disk $DSH_HOME/sessions.
+ * Purely read-only and cached briefly for responsive dropdown switching.
+ */
+export function listWorkspaces({ ctx = null, rootCtx = null, refresh = false } = {}) {
+  if (!refresh && workspacesCache && workspacesCache.expires > Date.now()) {
+    return workspacesCache.value
+  }
+
+  const byPath = new Map()
+  const upsert = (wsPath, patch = {}) => {
+    const clean = typeof wsPath === 'string' ? wsPath.trim() : ''
+    if (!clean) return
+    const prev = byPath.get(clean) || {
+      path: clean,
+      name: path.basename(clean) || clean,
+      sessionCount: 0,
+      updatedAt: 0,
+    }
+    byPath.set(clean, {
+      ...prev,
+      name: patch.name || prev.name || path.basename(clean) || clean,
+      sessionCount: Math.max(prev.sessionCount, Number(patch.sessionCount) || 0),
+      updatedAt: Math.max(prev.updatedAt, Number(patch.updatedAt) || 0),
+    })
+  }
+
+  // 1. Runtime workspaceRegistry
+  for (const c of [ctx, rootCtx]) {
+    if (!c) continue
+    const wsReg = getService(c, 'workspaceRegistry')
+    if (wsReg) {
+      for (const ws of iterateCollection(wsReg)) {
+        if (ws?.path) {
+          upsert(String(ws.path), {
+            name: ws.name || path.basename(String(ws.path)),
+            sessionCount: Array.isArray(ws.sessionIds) ? ws.sessionIds.length : 0,
+            updatedAt: Number(ws.updatedAt) || 0,
+          })
+        }
+      }
+    }
+  }
+
+  // 2. Scan $DSH_HOME/sessions/* directories (lightweight stat + sample 1 file for real cwd)
+  const sessionsRoot = path.join(getHome(), 'sessions')
+  for (const wsDir of listSubdirs(sessionsRoot)) {
+    const sessionFiles = []
+    let maxMtime = 0
+    for (const entryDir of listSubdirs(wsDir)) {
+      const f = findSessionFile(entryDir)
+      if (f) {
+        try {
+          const st = fs.statSync(f)
+          sessionFiles.push({ file: f, id: path.basename(entryDir), mtimeMs: st.mtimeMs })
+          if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
+        } catch {}
+      } else {
+        for (const nestedDir of listSubdirs(entryDir)) {
+          const nf = findSessionFile(nestedDir)
+          if (nf) {
+            try {
+              const st = fs.statSync(nf)
+              sessionFiles.push({ file: nf, id: path.basename(nestedDir), mtimeMs: st.mtimeMs })
+              if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
+            } catch {}
+          }
+        }
+      }
+    }
+    if (sessionFiles.length === 0) continue
+
+    sessionFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    let resolvedCwd = ''
+    // Inspect up to 3 most-recent files to determine real cwd
+    for (let i = 0; i < Math.min(3, sessionFiles.length); i++) {
+      const parsed = parseSessionFile(sessionFiles[i].file, sessionFiles[i].id)
+      if (parsed?.cwd) {
+        resolvedCwd = parsed.cwd
+        break
+      }
+    }
+    if (!resolvedCwd) continue
+    upsert(resolvedCwd, {
+      sessionCount: sessionFiles.length,
+      updatedAt: Math.round(maxMtime),
+    })
+  }
+
+  const list = [...byPath.values()].sort((a, b) => {
+    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+    return b.sessionCount - a.sessionCount
+  })
+
+  workspacesCache = { value: list, expires: Date.now() + WORKSPACES_CACHE_TTL_MS }
+  return list
+}
+
+export function resolveWorkspace({ workspace, activeSessionId, ctx, rootCtx } = {}) {
+  if (typeof workspace === 'string' && workspace.trim()) {
+    return workspace.trim()
+  }
+
+  const sid = typeof activeSessionId === 'string' ? activeSessionId.trim() : ''
+  if (sid) {
+    // 1. Runtime ctx lookup (agents -> workspaceRegistry -> sessions)
+    for (const c of [ctx, rootCtx]) {
+      if (!c) continue
+      const agents = getService(c, 'agents')
+      const cwdFromAgents = lookupCwdInCollection(agents, sid)
+      if (cwdFromAgents) return cwdFromAgents
+
+      const wsReg = getService(c, 'workspaceRegistry')
+      if (wsReg) {
+        for (const ws of iterateCollection(wsReg)) {
+          if (ws?.path && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sid)) {
+            return String(ws.path).trim()
+          }
+        }
+      }
+
+      const sessions = getService(c, 'sessions')
+      const cwdFromSessions = lookupCwdInCollection(sessions, sid)
+      if (cwdFromSessions) return cwdFromSessions
+    }
+
+    // 2. Previously scanned in-memory index
+    const indexed = sessionWorkspaceIndex.get(sid)
+    if (indexed) return indexed
+
+    // 3. On-disk lookup across $DSH_HOME/sessions & context-workspaces
+    const diskCwd = findSessionOnDisk(sid)
+    if (diskCwd) {
+      sessionWorkspaceIndex.set(sid, diskCwd)
+      return diskCwd
+    }
+  }
+
+  // 4. Fallback: pick the most recently active workspace with sessions instead of blind process.cwd()
+  const known = listWorkspaces({ ctx, rootCtx })
+  if (known.length > 0) {
+    const withSessions = known.find((w) => w.sessionCount > 0)
+    return (withSessions || known[0]).path
+  }
+
+  return process.cwd()
+}
+
+/* ============================================================================
+   P5R5 CONTEXTOS SQLITE PARSER (STRICTLY READ-ONLY)
+   Reads:
+   - workspace_meta (active_cursor_json, revision, project_root, lineage_json)
+   - placements (branching, omitted, slot_id, label)
+   - nodes (kind, title, inline_text, pinned, auto_group_json, compression_json,
+            has_children_array, message_role, trigger_flag, model_json, origin_json)
+   - container_children (ordered by position, preserving slot_id; supports reuse)
+   - node_body_files (accurate byte_size for token estimation)
+   - branch_heads, active_view_meta, active_view_cache
+   - Legacy folds / placement_folded_ids fallback (only if rows exist)
+   ============================================================================ */
+
+export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = false, includeToolTimings = false, logFile = null } = {}) {
+  if (!sqlitePath || !fs.existsSync(sqlitePath)) {
+    return {
+      sessionId,
+      hasContextTree: false,
+      hasTimeline: false,
+      source: 'empty',
+      activeCursor: { kind: 'empty', placementId: null, sliceId: null },
+      activeCursorPlacementId: null,
+      branchHeads: [],
+      materialization: computeBranchMaterialization([], null),
+      revision: 0,
+      projectRoot: null,
+      placements: [],
+      summary: { ...EMPTY_CONTEXT_SUMMARY },
+    }
+  }
+
+  const sig = sqliteFileSignature(sqlitePath)
+  const cacheKey = includeToolTimings || logFile ? `${sqlitePath}::timed:${logFile || ''}` : sqlitePath
+  const cached = !refresh && sig ? contextTreeCache.get(cacheKey) : null
+  if (cached && cached.sig === sig) {
+    return sessionId && cached.parsed.sessionId !== sessionId
+      ? { ...cached.parsed, sessionId }
+      : cached.parsed
+  }
+
+  let db
+  try {
+    const { DatabaseSync } = require('node:sqlite')
+    db = new DatabaseSync(sqlitePath, { readOnly: true })
+    const tableSet = new Set(
+      db.prepare("select name from sqlite_master where type = 'table'").all().map((r) => r.name),
+    )
+
+    if (!tableSet.has('placements')) {
+      return {
+        sessionId,
+        hasContextTree: false,
+        activeCursor: { kind: 'empty', placementId: null, sliceId: null },
+        activeCursorPlacementId: null,
+        branchHeads: [],
+        materialization: computeBranchMaterialization([], null),
+        revision: 0,
+        projectRoot: null,
+        placements: [],
+        summary: { ...EMPTY_CONTEXT_SUMMARY },
+      }
+    }
+
+    const hasNodes = tableSet.has('nodes')
+    const hasContainerChildren = tableSet.has('container_children')
+    const hasBodyFiles = tableSet.has('node_body_files')
+
+    // 1. workspace_meta
+    let activeCursor = { kind: 'empty', placementId: null, sliceId: null }
+    let revision = 0
+    let projectRoot = null
+    let workspaceTitle = ''
+    if (tableSet.has('workspace_meta')) {
+      try {
+        const meta = db.prepare('select * from workspace_meta limit 1').get()
+        if (meta) {
+          revision = Number(meta.revision) || 0
+          projectRoot = meta.project_root ? String(meta.project_root) : null
+          workspaceTitle = meta.title ? String(meta.title) : ''
+          const parsedCursor = safeJsonParse(meta.active_cursor_json)
+          if (parsedCursor && typeof parsedCursor === 'object') {
+            activeCursor = {
+              kind: parsedCursor.kind || (parsedCursor.placementId ? 'placement' : 'empty'),
+              placementId: parsedCursor.placementId ? String(parsedCursor.placementId) : null,
+              sliceId: parsedCursor.sliceId ? String(parsedCursor.sliceId) : null,
+            }
+          }
+        }
+      } catch {}
+    }
+
+    const activeCursorPlacementId = activeCursor.kind === 'placement' ? activeCursor.placementId : null
+
+    // 2. branch_heads
+    const branchHeadSet = new Set()
+    if (tableSet.has('branch_heads')) {
+      try {
+        for (const r of db.prepare('select * from branch_heads').all()) {
+          const tip = r.tip_placement_id ?? r.placement_id ?? r.id
+          if (tip != null) branchHeadSet.add(String(tip))
+        }
+      } catch {}
+    }
+
+    // 3. active_view_cache (verify active model entries for current cursor)
+    const activeViewPlacementSet = new Set()
+    let activeViewCount = 0
+    if (tableSet.has('active_view_cache') && activeCursorPlacementId) {
+      try {
+        const expectedKey = `v3:placement:${activeCursorPlacementId}`
+        const avRows = db
+          .prepare('select placement_id, node_id, entry_kind from active_view_cache where cache_key = ? order by position asc')
+          .all(expectedKey)
+        if (avRows.length > 0) {
+          activeViewCount = avRows.length
+          for (const r of avRows) {
+            if (r.placement_id != null) activeViewPlacementSet.add(String(r.placement_id))
+          }
+        }
+      } catch {}
+    }
+
+    // 4. Legacy folds / placement_folded_ids (backward compat only)
+    const legacyFoldedItemSet = new Set()
+    const legacyFoldedChildrenCount = new Map()
+    if (tableSet.has('placement_folded_ids')) {
+      try {
+        for (const r of db.prepare('select placement_id, folded_placement_id from placement_folded_ids').all()) {
+          const pid = String(r.placement_id)
+          const fid = String(r.folded_placement_id)
+          legacyFoldedItemSet.add(fid)
+          legacyFoldedChildrenCount.set(pid, (legacyFoldedChildrenCount.get(pid) || 0) + 1)
+        }
+      } catch {}
+    }
+    const legacyFoldSummaryNodeIds = new Set()
+    let legacyFoldCount = 0
+    if (tableSet.has('folds')) {
+      try {
+        const foldRows = db.prepare('select id, summary_node_id from folds').all()
+        legacyFoldCount = foldRows.length
+        for (const r of foldRows) {
+          if (r.summary_node_id != null) legacyFoldSummaryNodeIds.add(String(r.summary_node_id))
+        }
+      } catch {}
+    }
+
+    // 5. Load body byte sizes
+    const bodyBytesByNode = new Map()
+    if (hasBodyFiles) {
+      try {
+        for (const r of db.prepare('select node_id, byte_size from node_body_files').all()) {
+          bodyBytesByNode.set(String(r.node_id), Number(r.byte_size) || 0)
+        }
+      } catch {}
+    }
+
+    // 6. Load all nodes (handling both v4 P5R5 columns and older schemas gracefully)
+    const nodesById = new Map()
+    if (hasNodes) {
+      const nodeCols = new Set(db.prepare('pragma table_info(nodes)').all().map((r) => r.name))
+      const sel = [
+        'id',
+        'kind',
+        'title',
+        'body_file',
+        "substr(coalesce(inline_text, ''), 1, 240) as inline_preview",
+        "length(coalesce(inline_text, '')) as inline_len",
+        nodeCols.has('pinned') ? 'pinned' : '0 as pinned',
+        nodeCols.has('auto_group_json') ? 'auto_group_json' : 'null as auto_group_json',
+        nodeCols.has('compression_json') ? 'compression_json' : 'null as compression_json',
+        nodeCols.has('has_children_array') ? 'has_children_array' : '0 as has_children_array',
+        nodeCols.has('message_role') ? 'message_role' : 'null as message_role',
+        nodeCols.has('trigger_flag') ? 'trigger_flag' : '0 as trigger_flag',
+        nodeCols.has('model_json') ? 'model_json' : 'null as model_json',
+        nodeCols.has('origin_json') ? 'origin_json' : 'null as origin_json',
+        nodeCols.has('message_source_json') ? 'message_source_json' : 'null as message_source_json',
+        nodeCols.has('created_at') ? 'created_at' : '0 as created_at',
+        nodeCols.has('updated_at') ? 'updated_at' : '0 as updated_at',
+      ]
+      for (const r of db.prepare(`select ${sel.join(', ')} from nodes`).all()) {
+        const id = String(r.id)
+        const autoGroup = safeJsonParse(r.auto_group_json)
+        const compression = safeJsonParse(r.compression_json)
+        const model = safeJsonParse(r.model_json)
+        const origin = safeJsonParse(r.origin_json)
+        const messageSource = safeJsonParse(r.message_source_json)
+        const bodyBytes = bodyBytesByNode.get(id) || 0
+        const inlineLen = Number(r.inline_len) || 0
+        const ownTokens = estimateTokens(bodyBytes, inlineLen, 0)
+        const parsedTurn =
+          (Number.isFinite(Number(origin?.turn)) && Number(origin.turn) > 0 ? Number(origin.turn) : null) ??
+          (Number.isFinite(Number(autoGroup?.turn)) && Number(autoGroup.turn) > 0 ? Number(autoGroup.turn) : null) ??
+          (Number.isFinite(Number(messageSource?.turn)) && Number(messageSource.turn) > 0 ? Number(messageSource.turn) : null)
+        const parsedStep =
+          (Number.isFinite(Number(origin?.step)) && Number(origin.step) > 0 ? Number(origin.step) : null)
+        const parsedMessageId =
+          (origin?.messageId ? String(origin.messageId) : null) ??
+          (messageSource?.messageId ? String(messageSource.messageId) : null)
+        nodesById.set(id, {
+          id,
+          kind: String(r.kind || 'node'),
+          title: r.title ? String(r.title).trim() : '',
+          bodyFile: r.body_file ? String(r.body_file) : null,
+          inlinePreview: r.inline_preview ? String(r.inline_preview).replace(/\s+/g, ' ').trim() : '',
+          inlineLen,
+          bodyBytes,
+          ownTokens,
+          pinned: Boolean(r.pinned),
+          autoGroup: autoGroup && typeof autoGroup === 'object' ? autoGroup : null,
+          compression:
+            compression && typeof compression === 'object' && compression.summarySlotId
+              ? {
+                  summarySlotId: String(compression.summarySlotId),
+                  frozenSlotIds: Array.isArray(compression.frozenSlotIds)
+                    ? compression.frozenSlotIds.map(String)
+                    : [],
+                }
+              : null,
+          hasChildrenArray: Boolean(r.has_children_array),
+          role: r.message_role ? String(r.message_role) : null,
+          trigger: Boolean(r.trigger_flag),
+          model: model && typeof model === 'object' ? model : null,
+          origin: origin && typeof origin === 'object' ? origin : null,
+          messageSource: messageSource && typeof messageSource === 'object' ? messageSource : null,
+          turn: parsedTurn,
+          step: parsedStep,
+          messageId: parsedMessageId,
+          createdAt: Number(r.created_at) || 0,
+          updatedAt: Number(r.updated_at) || 0,
+        })
+      }
+    }
+
+    // 7. Load container_children ordered by position (preserving slot_id!)
+    const childrenByContainer = new Map()
+    if (hasContainerChildren) {
+      try {
+        for (const r of db
+          .prepare('select container_id, position, child_id, slot_id from container_children order by container_id asc, position asc')
+          .all()) {
+          const cid = String(r.container_id)
+          if (!childrenByContainer.has(cid)) childrenByContainer.set(cid, [])
+          childrenByContainer.get(cid).push({
+            position: Number(r.position) || 0,
+            childId: String(r.child_id),
+            slotId: r.slot_id != null ? String(r.slot_id) : null,
+          })
+        }
+      } catch {}
+    }
+
+    // Build recursive container subtree for a node, keeping slot identity distinct
+    // (the same nodeId may appear in multiple slots, so pathKey uses slotId/position).
+    const MAX_CONTAINER_DEPTH = 12
+    const wsDir = path.dirname(sqlitePath)
+    let hasToolPairNodes = false
+    for (const m of nodesById.values()) {
+      if (m.kind === 'tool-pair') {
+        hasToolPairNodes = true
+        break
+      }
+    }
+    const siblingLogFile = hasToolPairNodes && (logFile || (includeToolTimings && sessionId))
+      ? (logFile || resolveSessionLogFile(sessionId))
+      : null
+    const callTimingByCallId = siblingLogFile ? loadSessionLogCallTimings(siblingLogFile, { refresh }) : null
+
+    function hydrateNodeStructure(nodeId, pathKey, inheritedFrozen, ancestrySet, depth, rootPlacementId = null) {
+      const meta = nodesById.get(nodeId)
+      const rawKids = childrenByContainer.get(nodeId) || []
+
+      if (!meta) {
+        return {
+          key: pathKey,
+          nodeId,
+          kind: 'node',
+          containerKind: null,
+          title: nodeId,
+          summary: '',
+          role: null,
+          pinned: false,
+          frozen: inheritedFrozen,
+          slotRole: inheritedFrozen ? 'frozen' : 'member',
+          autoGroup: null,
+          compression: null,
+          summaryChild: null,
+          children: [],
+          memberCount: 0,
+          frozenCount: 0,
+          retainedCount: 0,
+          deepFrozenCount: 0,
+          effectiveTokens: 0,
+          totalTokens: 0,
+          hasPinnedDescendant: false,
+          stats: { manualGroups: 0, autoGroups: 0, compressionGroups: 0, frozenItems: 0, pinnedNodes: 0 },
+          createdAt: 0,
+        }
+      }
+
+      const isCompression = Boolean(meta.compression)
+      const isAutoGroup = !isCompression && Boolean(meta.autoGroup)
+      const isManualGroup =
+        !isCompression &&
+        !isAutoGroup &&
+        (meta.kind === 'container' || meta.hasChildrenArray || rawKids.length > 0)
+      const containerKind = isCompression
+        ? 'compression'
+        : isAutoGroup
+          ? 'auto-group'
+          : isManualGroup
+            ? 'group'
+            : null
+
+      const frozenSlotSet = isCompression ? new Set(meta.compression.frozenSlotIds) : null
+      const summarySlotId = isCompression ? meta.compression.summarySlotId : null
+
+      const nextAncestry = new Set(ancestrySet)
+      nextAncestry.add(nodeId)
+
+      const children = []
+      let summaryChild = null
+      let directFrozenCount = 0
+      let directRetainedCount = 0
+      let deepFrozenCount = 0
+      let effectiveTokens = 0
+      let totalTokens = meta.ownTokens
+      let hasPinnedDescendant = meta.pinned
+
+      const subStats = {
+        manualGroups: containerKind === 'group' ? 1 : 0,
+        autoGroups: containerKind === 'auto-group' ? 1 : 0,
+        compressionGroups: containerKind === 'compression' ? 1 : 0,
+        frozenItems: 0,
+        pinnedNodes: meta.pinned ? 1 : 0,
+      }
+
+      if (rawKids.length > 0 && depth < MAX_CONTAINER_DEPTH) {
+        for (let i = 0; i < rawKids.length; i++) {
+          const edge = rawKids[i]
+          const slotKey = edge.slotId || `pos${edge.position}`
+          const childPathKey = `${pathKey}/${slotKey}`
+
+          let slotRole = 'member'
+          let childFrozen = inheritedFrozen
+          if (isCompression) {
+            if (edge.slotId && edge.slotId === summarySlotId) {
+              slotRole = 'summary'
+              childFrozen = inheritedFrozen
+            } else if (edge.slotId && frozenSlotSet.has(edge.slotId)) {
+              slotRole = 'frozen'
+              childFrozen = true
+              directFrozenCount += 1
+            } else {
+              slotRole = 'retained'
+              childFrozen = inheritedFrozen
+              directRetainedCount += 1
+            }
+          }
+
+          if (nextAncestry.has(edge.childId)) continue
+
+          const childObj = hydrateNodeStructure(
+            edge.childId,
+            childPathKey,
+            childFrozen,
+            nextAncestry,
+            depth + 1,
+            rootPlacementId,
+          )
+          childObj.slotId = edge.slotId
+          childObj.position = edge.position
+          childObj.slotRole = slotRole
+          childObj.frozen = childFrozen
+
+          const childMeta = nodesById.get(edge.childId)
+          const toolBody =
+            !childObj.containerKind && childObj.kind === 'tool-pair' && childMeta?.bodyFile
+              ? readToolPairBody(wsDir, childMeta.bodyFile)
+              : null
+
+          if (toolBody && (toolBody.call || toolBody.result)) {
+            const callObj = toolBody.call && typeof toolBody.call === 'object' ? toolBody.call : null
+            const resultObj = toolBody.result && typeof toolBody.result === 'object' ? toolBody.result : null
+            const callName = String(callObj?.name || resultObj?.name || childObj.title || 'tool')
+            const callId = String(callObj?.callId || resultObj?.callId || childObj.nodeId)
+            const callArgsStr = callObj?.arguments == null
+              ? ''
+              : (typeof callObj.arguments === 'string' ? callObj.arguments : JSON.stringify(callObj.arguments))
+            const resultStr = resultObj ? extractToolResultText(resultObj.content) : ''
+            const callBytes = Buffer.byteLength(callArgsStr ? `${callName} ${callArgsStr}` : callName, 'utf8')
+            const resultBytes = Buffer.byteLength(resultStr, 'utf8')
+            const hasResult = resultObj != null
+            const { callTokens, resultTokens } = splitConservedTokens(
+              childObj.totalTokens,
+              callBytes,
+              resultBytes,
+              hasResult,
+            )
+            const timing = callTimingByCallId ? callTimingByCallId.get(callId) : null
+            const callPreview = callArgsStr
+              ? cleanSnippet(`${callName}(${callArgsStr.slice(0, 120)})`, 140)
+              : cleanSnippet(callName, 140)
+            const resultPreview = resultStr ? cleanSnippet(resultStr, 120) : ''
+
+            const callChild = {
+              ...childObj,
+              key: `${childObj.key}/call`,
+              placementId: rootPlacementId,
+              callId,
+              kind: 'tool-call',
+              role: 'assistant',
+              title: callName,
+              summary: callPreview,
+              effectiveTokens: childFrozen ? 0 : callTokens,
+              totalTokens: callTokens,
+              createdAt: timing?.callTimeMs || childObj.createdAt,
+              durationMs: timing?.callDurMs ?? null,
+            }
+            children.push(callChild)
+
+            if (hasResult) {
+              const resultChild = {
+                ...childObj,
+                key: `${childObj.key}/result`,
+                placementId: rootPlacementId,
+                callId,
+                kind: 'tool-result',
+                role: 'tool',
+                title: callName,
+                summary: resultPreview || callPreview,
+                effectiveTokens: childFrozen ? 0 : resultTokens,
+                totalTokens: resultTokens,
+                createdAt: timing?.resultTimeMs || childObj.createdAt,
+                durationMs: timing?.execDurMs ?? null,
+              }
+              children.push(resultChild)
+            }
+          } else {
+            children.push(childObj)
+          }
+
+          if (slotRole === 'summary') {
+            summaryChild = {
+              key: childObj.key,
+              nodeId: childObj.nodeId,
+              slotId: edge.slotId,
+              title: childObj.title,
+              summary: childObj.summary,
+              tokens: childObj.totalTokens,
+            }
+          }
+
+          totalTokens += childObj.totalTokens
+          if (!childFrozen) {
+            effectiveTokens += childObj.effectiveTokens
+            if (childObj.hasPinnedDescendant) hasPinnedDescendant = true
+          } else {
+            deepFrozenCount += 1 + childObj.deepFrozenCount
+          }
+
+          subStats.manualGroups += childObj.stats.manualGroups
+          subStats.autoGroups += childObj.stats.autoGroups
+          subStats.compressionGroups += childObj.stats.compressionGroups
+          subStats.frozenItems += (slotRole === 'frozen' ? 1 : 0) + childObj.stats.frozenItems
+          subStats.pinnedNodes += childObj.stats.pinnedNodes
+        }
+      }
+
+      if (!containerKind) {
+        effectiveTokens = inheritedFrozen ? 0 : meta.ownTokens
+      } else if (!inheritedFrozen && children.length === 0) {
+        effectiveTokens = meta.ownTokens
+      }
+
+      const displayTitle =
+        meta.title ||
+        (isCompression && summaryChild?.title) ||
+        meta.inlinePreview?.slice(0, 48) ||
+        meta.kind ||
+        nodeId
+
+      const summaryText =
+        (isCompression && (summaryChild?.summary || summaryChild?.title)) ||
+        meta.inlinePreview ||
+        ''
+
+      const inferredTurn =
+        meta.turn ??
+        children.find((ch) => Number.isFinite(ch.turn) && ch.turn > 0)?.turn ??
+        null
+      const inferredMessageId =
+        meta.messageId ??
+        children.find((ch) => ch.messageId)?.messageId ??
+        null
+      const semanticKind = containerKind === 'compression'
+        ? 'compression'
+        : containerKind === 'auto-group'
+          ? 'auto-group'
+          : containerKind === 'group'
+            ? 'fold-group'
+            : 'node'
+
+      return {
+        key: pathKey,
+        nodeId,
+        kind: meta.kind,
+        semanticKind,
+        containerKind,
+        title: displayTitle,
+        summary: summaryText,
+        role: meta.role,
+        model: meta.model?.model || null,
+        trigger: meta.trigger,
+        turn: inferredTurn,
+        step: meta.step || null,
+        messageId: inferredMessageId,
+        pinned: meta.pinned,
+        frozen: inheritedFrozen,
+        slotRole: inheritedFrozen ? 'frozen' : 'member',
+        autoGroup: meta.autoGroup,
+        compression: meta.compression
+          ? {
+              summarySlotId: meta.compression.summarySlotId,
+              frozenSlotIds: meta.compression.frozenSlotIds,
+              frozenCount: directFrozenCount || meta.compression.frozenSlotIds.length,
+              retainedCount: directRetainedCount,
+              summaryNodeId: summaryChild?.nodeId || null,
+              summaryTitle: summaryChild?.title || '',
+              summaryPreview: summaryChild?.summary || '',
+            }
+          : null,
+        summaryChild,
+        children,
+        memberCount: children.length,
+        frozenCount: directFrozenCount,
+        retainedCount: directRetainedCount,
+        deepFrozenCount,
+        effectiveTokens,
+        totalTokens,
+        hasPinnedDescendant,
+        stats: subStats,
+        createdAt: meta.createdAt,
+      }
+    }
+
+    // 8. Load placements
+    const placementRows = db
+      .prepare('select * from placements order by created_at asc, rowid asc')
+      .all()
+
+    const byId = new Map()
+    const list = []
+
+    for (const r of placementRows) {
+      const id = String(r.id ?? r.placementId)
+      const nodeId = r.node_id != null ? String(r.node_id) : null
+      const parentRaw = r.parent_id ?? r.parentId ?? r.parentPlacementId ?? null
+      const parentId = parentRaw != null && String(parentRaw) !== id ? String(parentRaw) : null
+      const omitted = Boolean(r.omitted)
+      const label = r.label ? String(r.label).trim() : ''
+
+      const structure = nodeId
+        ? hydrateNodeStructure(nodeId, `p:${id}`, omitted, new Set(), 0, id)
+        : null
+
+      const legacyFoldedCount = legacyFoldedChildrenCount.get(id) || 0
+      const isLegacyFoldedItem = legacyFoldedItemSet.has(id)
+      const isLegacyFold =
+        Boolean(r.has_folded_ids) ||
+        legacyFoldedCount > 0 ||
+        isLegacyFoldedItem ||
+        (nodeId ? legacyFoldSummaryNodeIds.has(nodeId) : false)
+
+      const containerKind = structure?.containerKind || null
+      const isCompressionGroup = containerKind === 'compression'
+      const isGroup = containerKind === 'group' || containerKind === 'auto-group'
+      const semanticKind = isCompressionGroup
+        ? 'compression'
+        : containerKind === 'auto-group'
+          ? 'auto-group'
+          : (containerKind === 'group' || isLegacyFold)
+            ? 'fold-group'
+            : 'node'
+      const folded = isCompressionGroup || isLegacyFold
+      const foldedCount = isCompressionGroup
+        ? (structure?.compression?.frozenCount ?? structure?.frozenCount ?? 0)
+        : legacyFoldedCount
+
+      const kind = structure?.kind || String(r.kind || 'node')
+      const title = label || structure?.title || kind || id
+      const summary =
+        structure?.summary ||
+        (label && structure?.title && label !== structure.title ? structure.title : '')
+
+      const effectiveTokens = omitted ? 0 : (structure?.effectiveTokens || 0)
+      const totalTokens = structure?.totalTokens || 0
+
+      const item = {
+        id,
+        placementId: id,
+        nodeId,
+        slotId: r.slot_id != null ? String(r.slot_id) : null,
+        parentId,
+        childIds: [],
+        kind,
+        type: kind,
+        semanticKind,
+        containerKind,
+        source: 'context-sqlite',
+        turn: structure?.turn ?? null,
+        step: structure?.step ?? null,
+        messageId: structure?.messageId ?? null,
+        isGroup,
+        isAutoGroup: containerKind === 'auto-group',
+        isCompressionGroup,
+        autoGroup: structure?.autoGroup || null,
+        compression: structure?.compression || null,
+        summaryChild: structure?.summaryChild || null,
+        containerChildren: structure?.children || [],
+        memberCount: structure?.memberCount || 0,
+        frozenCount: structure?.frozenCount || 0,
+        retainedCount: structure?.retainedCount || 0,
+        deepFrozenCount: structure?.deepFrozenCount || 0,
+        role: structure?.role || null,
+        model: structure?.model || null,
+        title,
+        summary,
+        label,
+        tokens: effectiveTokens,
+        effectiveTokens,
+        totalTokens,
+        estimatedTokens: effectiveTokens,
+        pinned: Boolean(structure?.pinned),
+        hasPinnedDescendant: Boolean(structure?.hasPinnedDescendant),
+        omitted,
+        folded,
+        foldedCount,
+        isLegacyFold,
+        isFoldedItem: isLegacyFoldedItem,
+        isForkPoint: false,
+        isBranchHead: branchHeadSet.has(id),
+        isCursor: activeCursorPlacementId === id,
+        isOnActivePath: false,
+        inActiveModelView: false,
+        subtreeStats: structure?.stats || {
+          manualGroups: 0,
+          autoGroups: 0,
+          compressionGroups: 0,
+          frozenItems: 0,
+          pinnedNodes: 0,
+        },
+        createdAt: Number(r.created_at) || structure?.createdAt || 0,
+      }
+
+      byId.set(id, item)
+      list.push(item)
+    }
+
+    // Wire parent -> childIds & detect fork points
+    const rootPlacements = []
+    for (const item of list) {
+      if (item.parentId && byId.has(item.parentId)) {
+        byId.get(item.parentId).childIds.push(item.id)
+      } else {
+        item.parentId = null
+        rootPlacements.push(item)
+      }
+    }
+
+    let forkPointCount = 0
+    for (const item of list) {
+      if (item.childIds.length > 1) {
+        item.isForkPoint = true
+        forkPointCount += 1
+      }
+    }
+    if (rootPlacements.length > 1) {
+      forkPointCount += 1
+    }
+
+    // Mark leaves as branch heads when branch_heads table is empty
+    const leaves = list.filter((p) => p.childIds.length === 0)
+    if (branchHeadSet.size === 0 && leaves.length > 1) {
+      for (const leaf of leaves) leaf.isBranchHead = true
+    }
+
+    // Mark active path from cursor up to root
+    let materializationTipId = null
+    if (activeCursorPlacementId && byId.has(activeCursorPlacementId)) {
+      materializationTipId = activeCursorPlacementId
+      const seen = new Set()
+      let cur = byId.get(activeCursorPlacementId)
+      while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id)
+        cur.isOnActivePath = true
+        cur.inActiveModelView =
+          activeViewPlacementSet.size > 0
+            ? activeViewPlacementSet.has(cur.id)
+            : !cur.omitted
+        cur = cur.parentId ? byId.get(cur.parentId) : null
+      }
+    } else if (activeViewPlacementSet.size > 0) {
+      for (const pid of activeViewPlacementSet) {
+        const item = byId.get(pid)
+        if (item) {
+          item.isOnActivePath = true
+          item.inActiveModelView = true
+          materializationTipId = pid
+        }
+      }
+    } else if (list.length > 0 && rootPlacements.length === 1 && forkPointCount === 0) {
+      // Single linear chain without explicit cursor
+      for (const item of list) {
+        item.isOnActivePath = true
+        item.inActiveModelView = !item.omitted
+      }
+      materializationTipId = leaves[0]?.id ?? list[list.length - 1].id
+    }
+
+    const branchHeads = []
+    if (branchHeadSet.size > 0) {
+      for (const tid of branchHeadSet) {
+        if (byId.has(tid)) branchHeads.push(tid)
+      }
+    }
+    if (branchHeads.length === 0) {
+      for (const leaf of leaves) branchHeads.push(leaf.id)
+    }
+
+    const materialization = computeBranchMaterialization(
+      byId,
+      materializationTipId,
+      activeViewPlacementSet.size > 0 ? activeViewPlacementSet : null,
+    )
+
+    // Aggregate accurate P5R5 statistics across all mounted placements
+    let manualGroupCount = 0
+    let autoGroupCount = 0
+    let compressionGroupCount = 0
+    let frozenItemCount = 0
+    let pinnedCount = 0
+    let effectiveTokensSum = 0
+    let totalTokensSum = 0
+
+    for (const item of list) {
+      manualGroupCount += item.subtreeStats.manualGroups
+      autoGroupCount += item.subtreeStats.autoGroups
+      compressionGroupCount += item.subtreeStats.compressionGroups
+      frozenItemCount += item.subtreeStats.frozenItems
+      pinnedCount += item.subtreeStats.pinnedNodes
+      totalTokensSum += item.totalTokens
+      if (item.inActiveModelView) {
+        effectiveTokensSum += item.effectiveTokens
+      }
+    }
+
+    // If no active path was marked (e.g. slice cursor), fallback effectiveTokensSum to non-omitted sum
+    if (effectiveTokensSum === 0 && list.length > 0) {
+      effectiveTokensSum = list.reduce((acc, p) => acc + p.effectiveTokens, 0)
+    }
+
+    const distinctTurns = new Set()
+    for (const item of list) {
+      if (Number.isFinite(item.turn) && item.turn > 0) distinctTurns.add(item.turn)
+    }
+
+    const summary = {
+      placementCount: list.length,
+      nodeCount: nodesById.size || list.length,
+      turnCount: distinctTurns.size,
+      branchCount: Math.max(branchHeadSet.size, leaves.length, list.length > 0 ? 1 : 0),
+      forkPointCount,
+      groupCount: manualGroupCount + autoGroupCount,
+      manualGroupCount,
+      autoGroupCount,
+      compressionGroupCount,
+      frozenItemCount,
+      legacyFoldCount,
+      foldedCount: compressionGroupCount + legacyFoldCount,
+      pinnedCount,
+      omittedCount: list.filter((p) => p.omitted).length,
+      effectiveTokens: effectiveTokensSum,
+      totalTokens: totalTokensSum,
+      activeCursorPlacementId,
+      activeCursorKind: activeCursor.kind,
+      activeViewCount: activeViewCount || list.filter((p) => p.inActiveModelView).length,
+      source: 'context-sqlite',
+    }
+
+    const parsed = {
+      sessionId,
+      hasContextTree: list.length > 0,
+      hasTimeline: list.length > 0,
+      source: 'context-sqlite',
+      title: workspaceTitle,
+      revision,
+      projectRoot,
+      activeCursor,
+      activeCursorPlacementId,
+      branchHeads,
+      materialization,
+      placements: list,
+      summary,
+    }
+
+    if (sig) {
+      contextTreeCache.set(cacheKey, { sig, parsed })
+    }
+    return parsed
+  } catch (err) {
+    return {
+      sessionId,
+      hasContextTree: false,
+      error: err instanceof Error ? err.message : String(err),
+      activeCursor: { kind: 'empty', placementId: null, sliceId: null },
+      activeCursorPlacementId: null,
+      branchHeads: [],
+      materialization: computeBranchMaterialization([], null),
+      revision: 0,
+      projectRoot: null,
+      placements: [],
+      summary: { ...EMPTY_CONTEXT_SUMMARY },
+    }
+  } finally {
+    try {
+      db?.close()
+    } catch {}
+  }
+}
+
+function readContextSummary(sid, sessionFilePath = null) {
+  const sqlitePath = resolveContextSqlitePath(sid)
+  if (sqlitePath) {
+    const sig = sqliteFileSignature(sqlitePath)
+    if (sig) {
+      const cached = contextSummaryCache.get(sqlitePath)
+      if (cached && cached.sig === sig && cached.parsed.hasContextTree) {
+        return cached.parsed
+      }
+      const parsedTree = parseContextSqliteFile(sqlitePath, sid)
+      if (parsedTree.hasContextTree) {
+        const result = {
+          hasContextTree: true,
+          hasTimeline: true,
+          timelineSource: 'context-sqlite',
+          contextSummary: parsedTree.summary,
+        }
+        contextSummaryCache.set(sqlitePath, { sig, parsed: result })
+        return result
+      }
+    } else {
+      contextSummaryCache.delete(sqlitePath)
+    }
+  }
+
+  // Fallback for agy-acp / non-ContextOS sessions: parse turns directly from session .jsonl.zstd
+  const logFile = sessionFilePath || resolveSessionLogFile(sid)
+  if (logFile) {
+    const logTree = parseSessionLogAsTree(logFile, sid)
+    if (logTree.hasContextTree) {
+      return {
+        hasContextTree: true,
+        hasTimeline: true,
+        timelineSource: 'session-log',
+        contextSummary: logTree.summary,
+      }
+    }
+  }
+
+  return {
+    hasContextTree: false,
+    hasTimeline: false,
+    timelineSource: 'empty',
+    contextSummary: { ...EMPTY_CONTEXT_SUMMARY },
+  }
+}
+
+function readZstdJsonLines(file) {
+  const raw = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8')
+  const lines = raw.split('\n')
+  const events = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line) continue
+    try {
+      events.push(JSON.parse(line))
+    } catch {}
+  }
+  return events
+}
+
+function parseSessionFile(file, fallbackId) {
+  let st
+  try {
+    st = fs.statSync(file)
+  } catch {
+    sessionFileCache.delete(file)
+    return null
+  }
+
+  const cached = sessionFileCache.get(file)
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.parsed
+  }
+
+  let events
+  try {
+    events = readZstdJsonLines(file)
+  } catch {
+    return null
+  }
+
+  const head = events.find((e) => e.type === 'session') || {}
+  const hd = head.data || head
+
+  let explicitTitle = ''
+  let fallbackTitle = ''
+  let descriptor = {}
+  let modelFromRequest = null
+  let messageCount = 0
+  let lastEventTime = 0
+
+  for (const e of events) {
+    const t = Number(e.time || e.timestamp || e.createdAt || 0)
+    if (t > lastEventTime) lastEventTime = t
+
+    const d = e.data || e
+    const type = e.type || ''
+
+    if (type === 'session/title' || type === 'title') {
+      const candidate = String(d.title || d.text || '').trim()
+      if (candidate) {
+        if (d.source?.kind === 'fallback') fallbackTitle = candidate
+        else explicitTitle = candidate
+      }
+    } else if (type === 'subagent/descriptor' || type === 'descriptor') {
+      descriptor = { ...descriptor, ...d }
+    } else if (type === 'request/header') {
+      const m = d?.header?.config?.model || d?.config?.model || d?.model
+      if (typeof m === 'string' && m.trim()) modelFromRequest = m.trim()
+    } else if (type === 'user/message' || type === 'assistant/message' || type === 'turn/start') {
+      messageCount++
+    }
+  }
+
+  const sid = hd.id || fallbackId
+  const label = typeof descriptor.label === 'string' && descriptor.label.trim() ? descriptor.label.trim() : null
+  const title = explicitTitle || label || fallbackTitle || sid.slice(0, 18)
+  const model =
+    (typeof descriptor.agentModel === 'string' && descriptor.agentModel.trim()) ||
+    (typeof descriptor.model === 'string' && descriptor.model.trim()) ||
+    modelFromRequest ||
+    (typeof hd.model === 'string' && hd.model.trim()) ||
+    null
+
+  const isSubagent = hd.origin === 'subagent' || Boolean(hd.parentSession || hd.parentSessionId)
+  const role =
+    (typeof descriptor.role === 'string' && descriptor.role.trim()) ||
+    (typeof hd.role === 'string' && hd.role.trim()) ||
+    (isSubagent
+      ? descriptor.provider || hd.agentPreset || 'subagent'
+      : hd.agentPreset || 'main')
+
+  const createdAt = Number(hd.createdAt) || Math.round(st.birthtimeMs || st.mtimeMs)
+  const updatedAt = Math.max(createdAt, lastEventTime, Math.round(st.mtimeMs))
+
+  const parsed = {
+    id: sid,
+    title,
+    label,
+    role,
+    model,
+    agentModel: model,
+    cwd: hd.cwd || '',
+    parentSession: hd.parentSession || hd.parentSessionId || null,
+    isSeeded: hd.isSeeded === true,
+    origin: hd.origin || null,
+    delegationDepth: Number(hd.delegationDepth) || 0,
+    agentPreset: hd.agentPreset || null,
+    mode: descriptor.mode || null,
+    provider: descriptor.provider || null,
+    messageCount,
+    createdAt,
+    updatedAt,
+    mtimeMs: st.mtimeMs,
+    bytes: st.size,
+    sessionFilePath: file,
+  }
+
+  sessionFilePathIndex.set(sid, file)
+  sessionFileCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parsed })
+  return parsed
+}
+
+function collectWorkspaceSessions(workspace) {
+  const rootDir = path.join(getHome(), 'sessions', encodeWorkspace(workspace))
+  const results = []
+  for (const entryDir of listSubdirs(rootDir)) {
+    const directFile = findSessionFile(entryDir)
+    if (directFile) {
+      const parsed = parseSessionFile(directFile, path.basename(entryDir))
+      if (parsed) results.push(parsed)
+    } else {
+      for (const nestedDir of listSubdirs(entryDir)) {
+        const nestedFile = findSessionFile(nestedDir)
+        if (nestedFile) {
+          const parsed = parseSessionFile(nestedFile, path.basename(nestedDir))
+          if (parsed) results.push(parsed)
+        }
+      }
+    }
+  }
+  return results
+}
+
+function breakParentCycles(sessions, byId) {
+  const safeParent = new Map()
+  for (const s of sessions) {
+    let p = s.parentSession && byId.has(s.parentSession) && s.parentSession !== s.id ? s.parentSession : null
+    if (p) {
+      const seen = new Set([s.id])
+      let cur = p
+      while (cur) {
+        if (seen.has(cur)) {
+          p = null
+          break
+        }
+        seen.add(cur)
+        const next = byId.get(cur)?.parentSession
+        cur = next && byId.has(next) ? next : null
+      }
+    }
+    safeParent.set(s.id, p || 'WORKSPACE_ROOT')
+  }
+  return safeParent
+}
+
+/**
+ * Group sessions into cohesive Session Clusters (each main session + all its
+ * spawned subagents & forked descendants), sorted by latest activity desc.
+ */
+function buildSessionClusters(sessionNodes, activeSessionId) {
+  const byId = new Map(sessionNodes.map((s) => [s.id, s]))
+  const childrenMap = new Map()
+  const mains = []
+
+  for (const s of sessionNodes) {
+    if (s.isMain || s.parentId === 'WORKSPACE_ROOT') {
+      mains.push(s)
+    } else {
+      if (!childrenMap.has(s.parentId)) childrenMap.set(s.parentId, [])
+      childrenMap.get(s.parentId).push(s)
+    }
+  }
+
+  const clusterBySessionId = {}
+  const clusters = []
+
+  for (const root of mains) {
+    const members = []
+    const queue = [root]
+    const seen = new Set()
+    while (queue.length > 0) {
+      const cur = queue.shift()
+      if (!cur || seen.has(cur.id)) continue
+      seen.add(cur.id)
+      members.push(cur)
+      for (const ch of childrenMap.get(cur.id) || []) {
+        queue.push(ch)
+      }
+    }
+
+    let updatedAt = root.updatedAt || 0
+    let createdAt = root.createdAt || 0
+    let forkCount = 0
+    let spawnCount = 0
+    let treeCount = 0
+    let placementCount = 0
+    let branchCount = 0
+    let forkPointCount = 0
+    let groupCount = 0
+    let compressionGroupCount = 0
+    let frozenItemCount = 0
+    let pinnedCount = 0
+    let effectiveTokens = 0
+    let totalTokens = 0
+    let containsActiveSession = false
+
+    for (const m of members) {
+      clusterBySessionId[m.id] = root.id
+      m.clusterId = root.id
+      if (m.id === activeSessionId) containsActiveSession = true
+      if ((m.updatedAt || 0) > updatedAt) updatedAt = m.updatedAt || 0
+      if (m.createdAt && (!createdAt || m.createdAt < createdAt)) createdAt = m.createdAt
+      if (m.id !== root.id) {
+        if (m.edgeType === 'lineage') forkCount += 1
+        else spawnCount += 1
+      }
+      if (m.hasContextTree) {
+        treeCount += 1
+        const cs = m.contextSummary || EMPTY_CONTEXT_SUMMARY
+        placementCount += cs.placementCount || 0
+        branchCount += Math.max(0, (cs.branchCount || 1) - 1)
+        forkPointCount += cs.forkPointCount || 0
+        groupCount += cs.groupCount || 0
+        compressionGroupCount += cs.compressionGroupCount || 0
+        frozenItemCount += cs.frozenItemCount || 0
+        pinnedCount += cs.pinnedCount || 0
+        effectiveTokens += cs.effectiveTokens || 0
+        totalTokens += cs.totalTokens || 0
+      }
+    }
+
+    clusters.push({
+      id: root.id,
+      rootSessionId: root.id,
+      title: root.title,
+      model: root.model || null,
+      role: root.role || 'main',
+      sessionIds: members.map((m) => m.id),
+      sessionCount: members.length,
+      subSessionCount: Math.max(0, members.length - 1),
+      forkCount,
+      spawnCount,
+      hasContextTree: treeCount > 0,
+      treeCount,
+      placementCount,
+      branchCount: treeCount > 0 ? Math.max(1, branchCount + 1) : 0,
+      forkPointCount,
+      groupCount,
+      compressionGroupCount,
+      frozenItemCount,
+      pinnedCount,
+      effectiveTokens,
+      totalTokens,
+      containsActiveSession,
+      createdAt,
+      updatedAt,
+    })
+  }
+
+  clusters.sort((a, b) => {
+    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+    return b.sessionCount - a.sessionCount
+  })
+
+  let defaultClusterId = null
+  if (activeSessionId && clusterBySessionId[activeSessionId]) {
+    defaultClusterId = clusterBySessionId[activeSessionId]
+  } else if (clusters.length > 0) {
+    // Prefer the most recently active cluster that has a ContextOS tree, else most recent overall
+    const topWithTree = clusters.find((c) => c.hasContextTree)
+    defaultClusterId = (topWithTree || clusters[0]).id
+  }
+
+  return { clusters, clusterBySessionId, defaultClusterId }
+}
+
+export function scanWorkspace(workspaceArg, opts = {}) {
+  const { activeSessionId = null, refresh = false, ctx = null, rootCtx = null } = opts
+  const workspace = resolveWorkspace({
+    workspace: workspaceArg,
+    activeSessionId,
+    ctx,
+    rootCtx,
+  })
+
+  const hit = graphCache.get(workspace)
+  if (!refresh && hit && hit.expires > Date.now()) {
+    if (activeSessionId === hit.value.activeSessionId) {
+      return hit.value
+    }
+    const { clusters, clusterBySessionId, defaultClusterId } = buildSessionClusters(
+      hit.value.nodes.filter((n) => n.kind === 'session'),
+      activeSessionId,
+    )
+    return {
+      ...hit.value,
+      activeSessionId,
+      clusters,
+      clusterBySessionId,
+      defaultClusterId,
+    }
+  }
+
+  const rawSessions = collectWorkspaceSessions(workspace)
+  const byId = new Map(rawSessions.map((s) => [s.id, s]))
+  const parentMap = breakParentCycles(rawSessions, byId)
+
+  const edges = []
+  const sessionNodes = rawSessions.map((s) => {
+    sessionWorkspaceIndex.set(s.id, workspace)
+    const parentId = parentMap.get(s.id) || 'WORKSPACE_ROOT'
+    const isMain = parentId === 'WORKSPACE_ROOT'
+    const edgeType = isMain
+      ? 'root'
+      : s.isSeeded || s.origin === 'fork' || s.origin === 'branch' || s.provider === 'fork'
+        ? 'lineage'
+        : 'spawn'
+
+    edges.push({
+      source: parentId,
+      target: s.id,
+      edgeType,
+      edgeKind: edgeType,
+    })
+
+    const ctxInfo = readContextSummary(s.id, s.sessionFilePath)
+    const cs = ctxInfo.contextSummary
+    return {
+      ...s,
+      kind: 'session',
+      isMain,
+      parentId,
+      edgeType,
+      hasContextTree: ctxInfo.hasContextTree,
+      hasTimeline: ctxInfo.hasTimeline,
+      timelineSource: ctxInfo.timelineSource,
+      turnCount: cs.turnCount || 0,
+      contextSummary: cs,
+      // Compatibility flat fields
+      placementCount: cs.placementCount,
+      branchCount: cs.branchCount,
+      forkPointCount: cs.forkPointCount,
+      groupCount: cs.groupCount,
+      compressionGroupCount: cs.compressionGroupCount,
+      frozenItemCount: cs.frozenItemCount,
+      foldedCount: cs.foldedCount,
+      pinnedCount: cs.pinnedCount,
+      effectiveTokens: cs.effectiveTokens,
+      totalTokens: cs.totalTokens,
+      activeCursorPlacementId: cs.activeCursorPlacementId,
+    }
+  })
+
+  sessionNodes.sort((a, b) => {
+    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1
+    const createdDiff = (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0)
+    if (createdDiff !== 0) return createdDiff
+    return String(a.id).localeCompare(String(b.id))
+  })
+
+  const { clusters, clusterBySessionId, defaultClusterId } = buildSessionClusters(
+    sessionNodes,
+    activeSessionId,
+  )
+
+  const rootNode = {
+    id: 'WORKSPACE_ROOT',
+    title: path.basename(workspace) || workspace,
+    kind: 'workspace',
+    cwd: workspace,
+    isMain: false,
+    parentId: null,
+    edgeType: 'root',
+    createdAt: 0,
+    updatedAt: sessionNodes.reduce((m, s) => Math.max(m, s.updatedAt || 0), 0),
+    hasContextTree: false,
+    contextSummary: { ...EMPTY_CONTEXT_SUMMARY },
+  }
+
+  const mains = sessionNodes.filter((s) => s.isMain).length
+  const children = sessionNodes.length - mains
+  const trees = sessionNodes.filter((s) => s.hasContextTree).length
+  const totalGroups = sessionNodes.reduce((acc, s) => acc + (s.groupCount || 0), 0)
+  const totalCompressions = sessionNodes.reduce((acc, s) => acc + (s.compressionGroupCount || 0), 0)
+  const totalFrozen = sessionNodes.reduce((acc, s) => acc + (s.frozenItemCount || 0), 0)
+  const totalForkPoints = sessionNodes.reduce((acc, s) => acc + (s.forkPointCount || 0), 0)
+
+  const out = {
+    ok: true,
+    workspace,
+    root: rootNode,
+    nodes: [rootNode, ...sessionNodes],
+    edges,
+    clusters,
+    clusterBySessionId,
+    defaultClusterId,
+    stats: {
+      total: sessionNodes.length,
+      clusters: clusters.length,
+      mains,
+      children,
+      trees,
+      groups: totalGroups,
+      compressionGroups: totalCompressions,
+      frozenItems: totalFrozen,
+      forkPoints: totalForkPoints,
+      solidEdges: edges.filter((e) => e.edgeType !== 'spawn').length,
+      dashedEdges: edges.filter((e) => e.edgeType === 'spawn').length,
+    },
+    activeSessionId,
+  }
+
+  graphCache.set(workspace, { value: out, expires: Date.now() + GRAPH_CACHE_TTL_MS })
+  return out
+}
+
+export function sessionTree(sessionId, { refresh = false, homeDir = getHome() } = {}) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  const sqlitePath = resolveContextSqlitePath(sid, homeDir)
+  if (sqlitePath) {
+    const parsed = parseContextSqliteFile(sqlitePath, sid, { refresh, includeToolTimings: true })
+    if (parsed.hasContextTree && parsed.placements.length > 0) {
+      return {
+        ok: true,
+        ...parsed,
+      }
+    }
+  }
+
+  // Fallback for agy-acp or sessions without context.sqlite
+  const logFile = resolveSessionLogFile(sid, homeDir)
+  if (logFile) {
+    const logParsed = parseSessionLogAsTree(logFile, sid, { refresh })
+    return {
+      ok: true,
+      ...logParsed,
+    }
+  }
+
+  return {
+    ok: true,
+    sessionId: sid,
+    hasContextTree: false,
+    hasTimeline: false,
+    source: 'empty',
+    activeCursor: { kind: 'empty', placementId: null, sliceId: null },
+    activeCursorPlacementId: null,
+    branchHeads: [],
+    materialization: computeBranchMaterialization([], null),
+    revision: 0,
+    projectRoot: null,
+    placements: [],
+    summary: { ...EMPTY_CONTEXT_SUMMARY },
+  }
+}
+
+export function clearGraphCaches() {
+  graphCache.clear()
+  sessionFileCache.clear()
+  sessionLogTreeCache.clear()
+  sessionFilePathIndex.clear()
+  contextSummaryCache.clear()
+  contextTreeCache.clear()
+  acpSidecarCache.clear()
+  sessionCallTimingCache.clear()
+  sessionWorkspaceIndex.clear()
+  workspacesCache = null
+}

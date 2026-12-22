@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ContextToolbar } from './ContextToolbar.tsx'
 import type { ComponentType } from 'react'
 import { AccordionBranchRail } from './AccordionBranchRail.tsx'
-import { applyContextOp, fetchWorkspaceState } from './api.ts'
+import { applyContextOp, fetchWorkspaceState, type ChatPage } from './api.ts'
 import { ContextFlow } from './ContextFlow.tsx'
 import { CompactNotice } from './CompactNotice.tsx'
 import { InjectionNotices } from './InjectionNotices.tsx'
@@ -47,6 +47,11 @@ const BOTTOM_FOLLOW_THRESHOLD = 24
 const PROGRAMMATIC_SCROLL_GRACE_MS = 80
 const USER_UP_INTENT_GRACE_MS = 400
 const SCROLL_UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home'])
+const SCROLL_DOWN_KEYS = new Set(['ArrowDown', 'PageDown', 'End'])
+
+function chatPagingMargin(scroller: HTMLElement): number {
+  return Math.min(320, scroller.clientHeight / 2)
+}
 
 function isAtTailPage(state: WorkspaceViewState): boolean {
   return !state.chatWindow || state.chatWindow.end === state.chatWindow.total
@@ -88,11 +93,27 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
 
 function canInnerAncestorScrollUp(target: EventTarget | null, scroller: HTMLElement): boolean {
   let cur = target instanceof HTMLElement ? target : null
+  if (!cur || !scroller.contains(cur)) return false
   while (cur && cur !== scroller) {
     const oy = window.getComputedStyle(cur).overflowY
     if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay')
       && cur.scrollHeight > cur.clientHeight + 1
       && cur.scrollTop > 0) {
+      return true
+    }
+    cur = cur.parentElement
+  }
+  return false
+}
+
+function canInnerAncestorScrollDown(target: EventTarget | null, scroller: HTMLElement): boolean {
+  let cur = target instanceof HTMLElement ? target : null
+  if (!cur || !scroller.contains(cur)) return false
+  while (cur && cur !== scroller) {
+    const oy = window.getComputedStyle(cur).overflowY
+    if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay')
+      && cur.scrollHeight > cur.clientHeight + 1
+      && cur.scrollTop + cur.clientHeight < cur.scrollHeight - 1) {
       return true
     }
     cur = cur.parentElement
@@ -182,6 +203,10 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
   const programmaticTopRef = useRef<{ top: number; until: number } | null>(null)
   const userUpIntentUntilRef = useRef(0)
   const ownInputTrackerRef = useRef<{ sessionId: string; branch: string; key: string | null; total: number } | null>(null)
+  const pagingRef = useRef(false)
+  const pagingTokenRef = useRef(0)
+  const autoFillPendingRef = useRef(false)
+  const stalledAutoFillKeysRef = useRef(new Set<string>())
   const pendingScrollRestoreRef = useRef<PendingScrollRestore | null>(null)
   const switchTokenRef = useRef(0)
   const switchTimersRef = useRef<number[]>([])
@@ -220,12 +245,19 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
   useEffect(() => () => {
     clearSwitchTimers()
     clearColumnFlip()
+    pagingTokenRef.current += 1
+    pagingRef.current = false
+    autoFillPendingRef.current = false
   }, [clearSwitchTimers, clearColumnFlip])
 
   useEffect(() => {
     switchTokenRef.current += 1
     clearSwitchTimers()
     clearColumnFlip()
+    pagingTokenRef.current += 1
+    pagingRef.current = false
+    autoFillPendingRef.current = false
+    stalledAutoFillKeysRef.current.clear()
     pendingScrollRestoreRef.current = null
     settlePositionRef.current = null
     lastJumpReleaseRef.current = null
@@ -375,6 +407,115 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
   const state = contextState.state?.sessionId === input.sessionId ? contextState.state : null
   const stateRef = useRef<WorkspaceViewState | null>(state)
   stateRef.current = state
+  const contextModeActiveRef = useRef(contextModeActive)
+  contextModeActiveRef.current = contextModeActive
+  const sessionIdRef = useRef(input.sessionId)
+  sessionIdRef.current = input.sessionId
+  const jumpingRef = useRef(contextState.jumping)
+  jumpingRef.current = contextState.jumping
+  const pendingScrollPlacementIdRef = useRef(contextState.pendingScrollPlacementId)
+  pendingScrollPlacementIdRef.current = contextState.pendingScrollPlacementId
+  const loadingRef = useRef(contextState.loading)
+  loadingRef.current = contextState.loading
+  const branchSwitchPhaseRef = useRef(branchSwitch?.phase ?? null)
+  branchSwitchPhaseRef.current = branchSwitch?.phase ?? null
+
+  const maybeAutoFillRef = useRef<() => void>(() => {})
+
+  const requestPageLoad = useCallback((
+    current: WorkspaceViewState,
+    request: ChatPage,
+    source: 'auto' | 'user',
+  ): boolean => {
+    const page = current.chatWindow
+    if (!page || pagingRef.current) return false
+    const direction = request.beforePlacementId ? 'before' : request.afterPlacementId ? 'after' : 'anchor'
+    const windowKey = `${current.sessionId}:${current.revision}:${page.start}:${page.end}:${page.total}:${direction}`
+    if (source === 'auto' && stalledAutoFillKeysRef.current.has(windowKey)) return false
+
+    const token = ++pagingTokenRef.current
+    pagingRef.current = true
+    autoFillPendingRef.current = false
+    const startBefore = page.start
+    const endBefore = page.end
+    const revisionBefore = current.revision
+    const sessionBefore = current.sessionId
+
+    void Promise.resolve(contextState.loadPage(request)).then((committed) => {
+      if (pagingTokenRef.current !== token) return
+      pagingRef.current = false
+      const advanced = Boolean(
+        committed
+        && committed.sessionId === sessionBefore
+        && committed.revision === revisionBefore
+        && committed.chatWindow
+        && (committed.chatWindow.start < startBefore || committed.chatWindow.end > endBefore),
+      )
+      if (advanced) {
+        stalledAutoFillKeysRef.current.clear()
+        if (autoFillPendingRef.current) {
+          autoFillPendingRef.current = false
+          maybeAutoFillRef.current()
+        }
+        return
+      }
+      const after = stateRef.current
+      if (
+        after
+        && after.sessionId === sessionBefore
+        && after.revision === revisionBefore
+        && after.chatWindow
+        && after.chatWindow.start === startBefore
+        && after.chatWindow.end === endBefore
+      ) {
+        stalledAutoFillKeysRef.current.add(windowKey)
+        autoFillPendingRef.current = false
+        return
+      }
+      if (autoFillPendingRef.current) {
+        autoFillPendingRef.current = false
+        maybeAutoFillRef.current()
+      }
+    }, () => {
+      if (pagingTokenRef.current !== token) return
+      pagingRef.current = false
+      stalledAutoFillKeysRef.current.add(windowKey)
+      autoFillPendingRef.current = false
+    })
+    return true
+  }, [contextState.loadPage])
+
+  const maybeAutoFillWindow = useCallback(() => {
+    if (!contextModeActiveRef.current || loadingRef.current) return
+    const current = stateRef.current
+    if (!current || current.sessionId !== sessionIdRef.current) return
+    if (
+      pendingScrollRestoreRef.current
+      || settlePositionRef.current
+      || jumpingRef.current
+      || pendingScrollPlacementIdRef.current
+      || branchSwitchPhaseRef.current === 'closing'
+    ) return
+    const page = current.chatWindow
+    if (!page || (page.start === 0 && page.end >= page.total)) return
+    const scroller = resolveScrollContainer()
+    if (!scroller || scroller.clientHeight <= 0) return
+    const margin = chatPagingMargin(scroller)
+    if (scroller.scrollHeight > scroller.clientHeight + margin) return
+    if (pagingRef.current) {
+      autoFillPendingRef.current = true
+      return
+    }
+    const first = current.chain[0]
+    const last = current.chain.at(-1)
+    if (page.start > 0 && first) {
+      if (requestPageLoad(current, { beforePlacementId: first.placementId ?? first.nodeId }, 'auto')) return
+    }
+    if (page.start === 0 && page.end < page.total && last) {
+      requestPageLoad(current, { afterPlacementId: last.placementId ?? last.nodeId }, 'auto')
+    }
+  }, [resolveScrollContainer, requestPageLoad])
+  maybeAutoFillRef.current = maybeAutoFillWindow
 
   // Unified zero-flash monotonic branch switch coordinator:
   // 1. Dispatches cursor.set at 0ms (zero artificial delay, zero full-flow busy re-render).
@@ -678,7 +819,6 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     const col = resolveColumn()
     let writing: number | undefined
     let visibilityRaf: number | null = null
-    let paging = false
     let touchStartY: number | null = null
     let pointerDownOnScroller = false
     const flush = () => {
@@ -695,9 +835,39 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
         followingBottomRef.current = false
       }
     }
+    const tryEdgePage = (direction: 'up' | 'down') => {
+      const current = stateRef.current
+      if (
+        !current
+        || current.sessionId !== input.sessionId
+        || pendingScrollRestoreRef.current
+        || settlePositionRef.current
+        || contextState.jumping
+        || contextState.pendingScrollPlacementId
+      ) return
+      const page = current.chatWindow
+      if (!page || pagingRef.current || scroller.clientHeight <= 0) return
+      const margin = chatPagingMargin(scroller)
+      if (direction === 'up') {
+        const first = current.chain[0]
+        if (first && page.start > 0 && scroller.scrollTop <= margin) {
+          requestPageLoad(current, { beforePlacementId: first.placementId ?? first.nodeId }, 'user')
+        }
+      } else {
+        const last = current.chain.at(-1)
+        const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+        const distToBottom = max - scroller.scrollTop
+        if (last && page.end < page.total && distToBottom <= margin) {
+          requestPageLoad(current, { afterPlacementId: last.placementId ?? last.nodeId }, 'user')
+        }
+      }
+    }
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY < 0 && !canInnerAncestorScrollUp(event.target, scroller)) {
         markUserScrollUp()
+        tryEdgePage('up')
+      } else if (event.deltaY > 0 && !canInnerAncestorScrollDown(event.target, scroller)) {
+        tryEdgePage('down')
       }
     }
     const onTouchStart = (event: TouchEvent) => {
@@ -705,9 +875,13 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     }
     const onTouchMove = (event: TouchEvent) => {
       const y = event.touches[0]?.clientY
-      if (touchStartY !== null && y !== undefined && y - touchStartY > 4
-        && !canInnerAncestorScrollUp(event.target, scroller)) {
-        markUserScrollUp()
+      if (touchStartY !== null && y !== undefined) {
+        if (y - touchStartY > 4 && !canInnerAncestorScrollUp(event.target, scroller)) {
+          markUserScrollUp()
+          tryEdgePage('up')
+        } else if (touchStartY - y > 4 && !canInnerAncestorScrollDown(event.target, scroller)) {
+          tryEdgePage('down')
+        }
       }
       if (y !== undefined) touchStartY = y
     }
@@ -727,7 +901,14 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     const onKeyDown = (event: KeyboardEvent) => {
       if (isEditableEventTarget(event.target)) return
       if (SCROLL_UP_KEYS.has(event.key) || (event.key === ' ' && event.shiftKey)) {
-        markUserScrollUp()
+        if (!canInnerAncestorScrollUp(event.target, scroller)) {
+          markUserScrollUp()
+          tryEdgePage('up')
+        }
+      } else if (SCROLL_DOWN_KEYS.has(event.key) || (event.key === ' ' && !event.shiftKey)) {
+        if (!canInnerAncestorScrollDown(event.target, scroller)) {
+          tryEdgePage('down')
+        }
       }
     }
     const onScroll = () => {
@@ -787,8 +968,8 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
         scheduleFlush()
       }
       const page = current.chatWindow
-      if (!page || paging || !scroller.clientHeight) return
-      const margin = Math.min(320, scroller.clientHeight / 2)
+      if (!page || pagingRef.current || !scroller.clientHeight) return
+      const margin = chatPagingMargin(scroller)
       const first = current.chain[0]
       const last = current.chain.at(-1)
       const request = !followingBottomRef.current && first && page.start > 0 && top <= margin
@@ -796,8 +977,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
         : last && page.end < page.total && distToBottom <= margin
           ? { afterPlacementId: last.placementId ?? last.nodeId } : null
       if (request) {
-        paging = true
-        void contextState.loadPage(request).finally(() => { paging = false })
+        requestPageLoad(current, request, 'user')
       }
     }
     const onResize = () => {
@@ -808,6 +988,7 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       } else {
         lastScrollHeightRef.current = scroller.scrollHeight
       }
+      maybeAutoFillWindow()
     }
     let resizeObserver: ResizeObserver | null = null
     if (typeof ResizeObserver === 'function') {
@@ -886,8 +1067,8 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
       if (visibilityRaf !== null) window.cancelAnimationFrame(visibilityRaf)
       flush()
     }
-  }, [contextModeActive, input.sessionId, contextState.jumping, contextState.loadPage, contextState.refresh,
-    position, reading, resolveColumn, resolveScrollContainer, pinToBottom, recordScrollGeometry])
+  }, [contextModeActive, input.sessionId, contextState.jumping, contextState.pendingScrollPlacementId, contextState.refresh,
+    position, reading, resolveColumn, resolveScrollContainer, pinToBottom, recordScrollGeometry, requestPageLoad, maybeAutoFillWindow])
 
   const highlightController = useMemo<ContextHighlightController>(() => ({
     state: highlightState,
@@ -1004,8 +1185,10 @@ export function ContextOsChatExtensionWrapper({ input, hostKit, children, Settin
     if (followingBottomRef.current && isAtTailPage(state) && Date.now() > userUpIntentUntilRef.current) {
       pinToBottom(scroller, state, true)
     }
+    maybeAutoFillWindow()
   }, [contextModeActive, state, input.sessionId, reconciledItems, contextVisibleScroll.lastIsUser, contextVisibleScroll.lastKey,
-    contextState.jumping, contextState.pendingScrollPlacementId, contextState.refresh, reading, resolveScrollContainer, pinToBottom])
+    branchSwitch?.phase, releaseFollowToken, contextState.jumping, contextState.pendingScrollPlacementId, contextState.loading,
+    contextState.refresh, reading, resolveScrollContainer, pinToBottom, maybeAutoFillWindow])
   const filteredRawView = useMemo(() => {
     if (!showContextFloatingBar || contextModeActive || !state) return null
     const cursor = state.activeCursor ?? state.graph?.activeCursor

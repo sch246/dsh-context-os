@@ -392,3 +392,160 @@ it('keeps following bottom across tail window sliding during streaming output an
   await waitFor(() => expect(calls.some(p => p.get('anchorPlacementId') === 's-stream-106')).toBe(true))
   expect(scroller().scrollTop).not.toBe(700)
 })
+
+it('auto-fills an underfilled tail chatWindow upward until scrollable while keeping bottom-follow pinned', async () => {
+  const sessionId = 'reading-autofill-tail'
+  const total = 20
+  const calls: URLSearchParams[] = []
+  vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(600)
+  vi.stubGlobal('fetch', async (url: string) => {
+    const params = new URL(url, 'http://example.test/').searchParams
+    calls.push(params)
+    const directory = Array.from({ length: total }, (_, i) => ({
+      placementId: `u${i}`, nodeId: `node${i}`, kind: 'note', title: `turn${i}`,
+      body: { text: `turn${i}` }, estimatedTokens: 2, updatedAt: 1, pinned: false, omitted: false, origin: { turn: i + 1 },
+    }))
+    const before = directory.findIndex(row => row.placementId === params.get('beforePlacementId'))
+    const size = 3
+    const end = before >= 0 ? before : total
+    const start = Math.max(0, end - size)
+    return Response.json({
+      sessionId, revision: 1, exists: true, traceCount: 0, undoRedo: {},
+      capabilities: { driver: 'native', editable: true },
+      activeCursor: { kind: 'placement', placementId: `u${total - 1}` },
+      chain: directory.slice(start, end),
+      chatWindow: { start, end, total, directory },
+    })
+  })
+
+  let releaseCount = 0
+  let lastToken: number | undefined
+  function TailHost() {
+    const scrollContainerRef = useRef<HTMLDivElement>(null)
+    const flowColumnRef = useRef<HTMLDivElement>(null)
+    const input = { sessionId, running: false, blank: false, chatSnapshot: snapshot, entries: [], order: [], turnNavigationItems: [] }
+    return <ContextOsChatExtensionWrapper hostKit={testHostKit} input={input as any}>{view => {
+      const token = view?.scrollOverride?.releaseFollowToken
+      if (token !== undefined && lastToken !== undefined && token !== lastToken) {
+        releaseCount += 1
+      }
+      if (token !== undefined) lastToken = token
+      return <>
+        <div data-conversation-scroll="" ref={scrollContainerRef}><div ref={flowColumnRef}>
+          {view?.renderFlow?.(flowProps as any, testHostKit)}
+        </div></div>
+        {view?.renderFloatingBar?.()}
+        {view?.renderNavigator?.({ scrollContainerRef, flowColumnRef, items: [], busyTurn: null, onNavigate: vi.fn() } as any)}
+      </>
+    }}</ContextOsChatExtensionWrapper>
+  }
+
+  render(<TailHost />)
+  // Initial 3 blocks = 300px <= clientHeight(600) + margin(300) = 900px.
+  // Should auto-backfill u17 -> u14 -> u11 -> u8 (12 blocks = 1200px > 900px) and stop cleanly.
+  await waitFor(() => expect(block('u8')).toBeTruthy())
+  expect(calls.map(p => p.get('beforePlacementId'))).toEqual([null, 'u17', 'u14', 'u11'])
+  expect(releaseCount).toBe(0)
+  expect(scroller().scrollTop).toBe(600)
+})
+
+it('auto-fills an underfilled chatWindow until start=0 and stops cleanly on non-advancing pages', async () => {
+  const sessionId = 'reading-autofill-bounded'
+  const total = 5
+  const calls: URLSearchParams[] = []
+  vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(800)
+  vi.stubGlobal('fetch', async (url: string) => {
+    const params = new URL(url, 'http://example.test/').searchParams
+    calls.push(params)
+    const directory = Array.from({ length: total }, (_, i) => ({
+      placementId: `b${i}`, nodeId: `node${i}`, kind: 'note', title: `turn${i}`,
+      body: { text: `turn${i}` }, estimatedTokens: 2, updatedAt: 1, pinned: false, omitted: false, origin: { turn: i + 1 },
+    }))
+    const before = directory.findIndex(row => row.placementId === params.get('beforePlacementId'))
+    const end = before >= 0 ? before : total
+    const start = Math.max(0, end - 2)
+    return Response.json({
+      sessionId, revision: 1, exists: true, traceCount: 0, undoRedo: {},
+      capabilities: { driver: 'native', editable: true },
+      activeCursor: { kind: 'placement', placementId: `b${total - 1}` },
+      chain: directory.slice(start, end),
+      chatWindow: { start, end, total, directory },
+    })
+  })
+
+  render(<Host sessionId={sessionId} />)
+  await waitFor(() => expect(block('b0')).toBeTruthy())
+  expect(calls.map(p => p.get('beforePlacementId'))).toEqual([null, 'b3', 'b1'])
+  expect(scroller().scrollTop).toBe(0)
+
+  // Now verify stall protection when a page response fails to advance start/end
+  cleanup()
+  const stallId = 'reading-autofill-stall'
+  const stallCalls: URLSearchParams[] = []
+  vi.stubGlobal('fetch', async (url: string) => {
+    const params = new URL(url, 'http://example.test/').searchParams
+    stallCalls.push(params)
+    const directory = Array.from({ length: 10 }, (_, i) => ({
+      placementId: `st${i}`, nodeId: `node${i}`, kind: 'note', title: `turn${i}`,
+      body: { text: `turn${i}` }, estimatedTokens: 2, updatedAt: 1, pinned: false, omitted: false, origin: { turn: i + 1 },
+    }))
+    return Response.json({
+      sessionId: stallId, revision: 1, exists: true, traceCount: 0, undoRedo: {},
+      capabilities: { driver: 'native', editable: true },
+      activeCursor: { kind: 'placement', placementId: 'st9' },
+      chain: directory.slice(8, 10),
+      chatWindow: { start: 8, end: 10, total: 10, directory },
+    })
+  })
+  render(<Host sessionId={stallId} />)
+  await waitFor(() => expect(stallCalls.length).toBe(2))
+  // Must not loop infinitely after the non-advancing page response
+  await new Promise(resolve => setTimeout(resolve, 40))
+  expect(stallCalls.length).toBe(2)
+})
+
+it('loads older/newer pages on wheel at scroll boundary even when no scroll event fires', async () => {
+  const sessionId = 'reading-wheel-edge'
+  const total = 40
+  const calls: URLSearchParams[] = []
+  vi.stubGlobal('fetch', async (url: string) => {
+    const params = new URL(url, 'http://example.test/').searchParams
+    calls.push(params)
+    const directory = Array.from({ length: total }, (_, i) => ({
+      placementId: `w${i}`, nodeId: `node${i}`, kind: 'note', title: `turn${i}`,
+      body: { text: `turn${i}` }, estimatedTokens: 2, updatedAt: 1, pinned: false, omitted: false, origin: { turn: i + 1 },
+    }))
+    const index = (name: string) => directory.findIndex(row => row.placementId === params.get(name))
+    const anchor = index('anchorPlacementId')
+    const before = index('beforePlacementId')
+    const after = index('afterPlacementId')
+    const size = 10
+    const end = before >= 0 ? before : Math.min(total, after >= 0 ? after + size + 1 : anchor >= 0 ? Math.max(size, anchor + size / 2) : total)
+    const start = after >= 0 ? after + 1 : Math.max(0, end - size)
+    return Response.json({
+      sessionId, revision: 1, exists: true, traceCount: 0, undoRedo: {},
+      capabilities: { driver: 'native', editable: true },
+      activeCursor: { kind: 'placement', placementId: `w${total - 1}` },
+      chain: directory.slice(start, end),
+      chatWindow: { start, end, total, directory },
+    })
+  })
+
+  // Open at mid window [15..25) (10 blocks = 1000px > 450px, so no auto-fill)
+  remember(sessionId, { anchorPlacementId: 'w20', anchorOffset: 0, scrollTop: 0, atBottom: false })
+  render(<Host sessionId={sessionId} />)
+  await waitFor(() => expect(block('w15')).toBeTruthy())
+  expect(calls.length).toBe(1)
+
+  // Place scrollTop at 0 WITHOUT dispatching a scroll event, then wheel up: must fetch beforePlacementId=w15.
+  scroller().scrollTop = 0
+  fireEvent.wheel(scroller(), { deltaY: -120 })
+  await waitFor(() => expect(block('w5')).toBeTruthy())
+  expect(calls[1]?.get('beforePlacementId')).toBe('w15')
+
+  // Place scrollTop at bottom WITHOUT dispatching a scroll event, then wheel down: must fetch afterPlacementId=w24.
+  scroller().scrollTop = scroller().scrollHeight - scroller().clientHeight
+  fireEvent.wheel(scroller(), { deltaY: 120 })
+  await waitFor(() => expect(block('w34')).toBeTruthy())
+  expect(calls[2]?.get('afterPlacementId')).toBe('w24')
+})
