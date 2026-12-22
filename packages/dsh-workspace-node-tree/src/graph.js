@@ -756,6 +756,89 @@ function readToolPairBody(wsDir, bodyFile) {
   }
 }
 
+const PARALLEL_TOOL_BATCH_GAP_MS = 500
+const MIN_LLM_GEN_DURATION_MS = 100
+
+/**
+ * Group chronological tool calls into LLM inference batches and allocate each batch's
+ * true model-generation time (`batchFirstCallStart - prevBatchResultEnd`) across the
+ * batch's tool-call inputs proportionally by token count.
+ *
+ * Prevents parallel tool calls emitted in the same LLM step (typically 5-50ms dispatch
+ * jitter apart) from misattributing the entire step duration to the first call and
+ * turning the 2nd..Nth calls into bogus 20ms / 18,000+ tok/s spikes.
+ */
+function allocateToolCallBatchDurations(tools, initialAnchorMs, maxGapMs) {
+  const out = new Array(tools.length).fill(null)
+  if (!Array.isArray(tools) || tools.length === 0) return out
+
+  const batches = []
+  let current = null
+  let runningPrevEndMs = Number(initialAnchorMs) > 0 ? Number(initialAnchorMs) : 0
+
+  const finalizeCurrent = () => {
+    if (!current) return
+    batches.push(current)
+    if (current.maxEndMs > runningPrevEndMs) runningPrevEndMs = current.maxEndMs
+    current = null
+  }
+
+  for (let idx = 0; idx < tools.length; idx++) {
+    const tc = tools[idx]
+    if (!tc) continue
+    const tcStart = Number(tc.timeMs) || 0
+    const tcEnd = Math.max(Number(tc.resultTimeMs) || 0, tcStart)
+    if (tc.isOrphanResult) {
+      finalizeCurrent()
+      if (tcEnd > runningPrevEndMs) runningPrevEndMs = tcEnd
+      continue
+    }
+
+    const stepNum = Number(tc.step) > 0 ? Number(tc.step) : 0
+    const explicitStepSame = current && stepNum > 0 && current.step > 0 && stepNum === current.step
+    const explicitStepDiff = current && stepNum > 0 && current.step > 0 && stepNum !== current.step
+    const timeOverlapsOrNear =
+      current &&
+      !explicitStepDiff &&
+      tcStart > 0 &&
+      current.maxEndMs > 0 &&
+      (tcStart <= current.maxEndMs || (tcStart - current.maxEndMs) < PARALLEL_TOOL_BATCH_GAP_MS)
+
+    if (explicitStepSame || timeOverlapsOrNear) {
+      current.items.push({ idx, tokens: Math.max(1, Number(tc.callTokens) || 1) })
+      if (tcStart > 0 && (!current.firstCallStartMs || tcStart < current.firstCallStartMs)) {
+        current.firstCallStartMs = tcStart
+      }
+      if (tcEnd > current.maxEndMs) current.maxEndMs = tcEnd
+    } else {
+      finalizeCurrent()
+      current = {
+        step: stepNum,
+        prevEndMs: runningPrevEndMs,
+        firstCallStartMs: tcStart,
+        maxEndMs: tcEnd,
+        items: [{ idx, tokens: Math.max(1, Number(tc.callTokens) || 1) }],
+      }
+    }
+  }
+  finalizeCurrent()
+
+  for (const batch of batches) {
+    const rawGenMs =
+      batch.firstCallStartMs > 0 && batch.prevEndMs > 0
+        ? batch.firstCallStartMs - batch.prevEndMs
+        : 0
+    if (rawGenMs < MIN_LLM_GEN_DURATION_MS || rawGenMs > maxGapMs) continue
+    const totalTok = batch.items.reduce((sum, it) => sum + it.tokens, 0)
+    if (totalTok <= 0) continue
+    for (const it of batch.items) {
+      out[it.idx] = Math.max(1, Math.round(rawGenMs * (it.tokens / totalTok)))
+    }
+  }
+
+  return out
+}
+
 function loadSessionLogCallTimings(logFile, { refresh = false } = {}) {
   if (!logFile || !fs.existsSync(logFile)) return null
   let st
@@ -778,27 +861,78 @@ function loadSessionLogCallTimings(logFile, { refresh = false } = {}) {
 
   const MAX_GAP_MS = 15 * 60 * 1000
   const byCallId = new Map()
-  let prevAnchorMs = 0
+  const batches = []
+  let currentBatch = null
+  let lastBoundaryMs = 0
+  let pendingStepStartMs = 0
+
+  const flushBatch = () => {
+    if (!currentBatch) return
+    batches.push(currentBatch)
+    if (currentBatch.maxEndMs > lastBoundaryMs) lastBoundaryMs = currentBatch.maxEndMs
+    currentBatch = null
+  }
 
   for (const ev of events) {
     if (!ev || typeof ev !== 'object') continue
     const type = ev.type || ''
     const d = ev.data || ev
     const timeMs = Number(ev.time || ev.timestamp || ev.createdAt || 0)
-    if (type === 'user/message' || type === 'step/start') {
-      if (timeMs > 0) prevAnchorMs = timeMs
+    if (type === 'user/message') {
+      flushBatch()
+      if (timeMs > 0) {
+        lastBoundaryMs = timeMs
+        pendingStepStartMs = 0
+      }
+    } else if (type === 'step/start') {
+      flushBatch()
+      if (timeMs > 0) pendingStepStartMs = timeMs
+    } else if (type === 'step/end') {
+      if (currentBatch && timeMs > currentBatch.maxEndMs) currentBatch.maxEndMs = timeMs
+      flushBatch()
+      if (timeMs > lastBoundaryMs) lastBoundaryMs = timeMs
+      pendingStepStartMs = 0
     } else if (type === 'tool/call') {
       const callId = d.callId ? String(d.callId) : ''
       if (!callId) continue
-      const dt = timeMs > 0 && prevAnchorMs > 0 ? timeMs - prevAnchorMs : 0
-      const callDurMs = dt >= 50 && dt <= MAX_GAP_MS ? dt : null
-      byCallId.set(callId, {
+      const stepNum = Number(d.step) || 0
+      const nameStr = String(d.name || d.toolName || 'tool')
+      const argStr = typeof d.arguments === 'string' ? d.arguments : JSON.stringify(d.arguments || '')
+      const callTok = Math.max(1, estimateTokens(Buffer.byteLength(`${nameStr}(${argStr})`, 'utf8'), 0, 0))
+      const rec = {
+        callId,
         callTimeMs: timeMs,
-        callDurMs,
+        callDurMs: null,
+        callTokens: callTok,
         resultTimeMs: 0,
         execDurMs: null,
-      })
-      if (timeMs > prevAnchorMs) prevAnchorMs = timeMs
+      }
+      byCallId.set(callId, rec)
+
+      const sameStep = currentBatch && (
+        (stepNum > 0 && currentBatch.step > 0 && stepNum === currentBatch.step)
+        || (stepNum === 0 && currentBatch.step === 0 && timeMs > 0 && (timeMs <= currentBatch.maxEndMs || (timeMs - currentBatch.maxEndMs) < PARALLEL_TOOL_BATCH_GAP_MS))
+      )
+      if (sameStep) {
+        currentBatch.recs.push(rec)
+        if (timeMs > 0 && (!currentBatch.firstCallStartMs || timeMs < currentBatch.firstCallStartMs)) {
+          currentBatch.firstCallStartMs = timeMs
+        }
+        if (timeMs > currentBatch.maxEndMs) currentBatch.maxEndMs = timeMs
+      } else {
+        flushBatch()
+        // Use step/start when it genuinely precedes the call (>= MIN_LLM_GEN_DURATION_MS);
+        // otherwise fall back to lastBoundaryMs (handles late-flushed step/start in subagent logs).
+        const stepGap = pendingStepStartMs > 0 && timeMs > pendingStepStartMs ? timeMs - pendingStepStartMs : 0
+        const anchorMs = stepGap >= MIN_LLM_GEN_DURATION_MS ? pendingStepStartMs : lastBoundaryMs
+        currentBatch = {
+          step: stepNum,
+          anchorMs,
+          firstCallStartMs: timeMs,
+          maxEndMs: timeMs,
+          recs: [rec],
+        }
+      }
     } else if (type === 'tool/result') {
       const msg = d.message || d
       const callId = String(msg.toolCallId || msg.source?.callId || d.callId || '')
@@ -810,7 +944,22 @@ function loadSessionLogCallTimings(logFile, { refresh = false } = {}) {
           rec.execDurMs = execDt > 0 && execDt <= MAX_GAP_MS ? execDt : null
         }
       }
-      if (timeMs > prevAnchorMs) prevAnchorMs = timeMs
+      if (currentBatch && timeMs > currentBatch.maxEndMs) currentBatch.maxEndMs = timeMs
+      if (timeMs > lastBoundaryMs) lastBoundaryMs = timeMs
+    }
+  }
+  flushBatch()
+
+  for (const batch of batches) {
+    const rawGenMs =
+      batch.firstCallStartMs > 0 && batch.anchorMs > 0
+        ? batch.firstCallStartMs - batch.anchorMs
+        : 0
+    if (rawGenMs < MIN_LLM_GEN_DURATION_MS || rawGenMs > MAX_GAP_MS) continue
+    const totalTok = batch.recs.reduce((s, r) => s + Math.max(1, r.callTokens || 1), 0)
+    if (totalTok <= 0) continue
+    for (const r of batch.recs) {
+      r.callDurMs = Math.max(1, Math.round(rawGenMs * (Math.max(1, r.callTokens || 1) / totalTok)))
     }
   }
 
@@ -1293,7 +1442,15 @@ export function parseSessionLogAsTree(filePath, sessionId = '', { refresh = fals
         const firstAsstMs = seg.assistants.length > 0 ? (seg.assistants[0]?.timeMs || 0) : 0
         let groupTokens = 0
         const processChildren = []
-        let cursorTimeMs = userTimeMs || rec.startTime || 0
+        const batchInitialAnchorMs = userTimeMs || rec.startTime || 0
+        const toolBatchInput = seg.tools.map((tc) => ({
+          step: tc.step,
+          timeMs: tc.timeMs || firstToolMs || 0,
+          resultTimeMs: tc.resultTimeMs || 0,
+          callTokens: estimateTokens(tc.callBytes ?? tc.bytes ?? 0, 0, 0),
+          isOrphanResult: Boolean(tc.isOrphanResult),
+        }))
+        const allocatedCallDurs = allocateToolCallBatchDurations(toolBatchInput, batchInitialAnchorMs, MAX_STEP_GAP_MS)
 
         for (let idx = 0; idx < seg.tools.length; idx++) {
           const tc = seg.tools[idx]
@@ -1306,9 +1463,8 @@ export function parseSessionLogAsTree(filePath, sessionId = '', { refresh = fals
           else if (tcStart > lastToolsEndMs) lastToolsEndMs = tcStart
 
           if (!tc.isOrphanResult) {
-            const callTok = estimateTokens(tc.callBytes ?? tc.bytes ?? 0, 0, 0)
-            const callDt = tcStart > 0 && cursorTimeMs > 0 ? tcStart - cursorTimeMs : 0
-            const callDurMs = callDt >= 50 && callDt <= MAX_STEP_GAP_MS ? callDt : null
+            const callTok = toolBatchInput[idx].callTokens
+            const callDurMs = allocatedCallDurs[idx]
             groupTokens += callTok
             processChildren.push({
               key: `p:${pid}/tool_${idx}/call`,
@@ -1386,9 +1542,6 @@ export function parseSessionLogAsTree(filePath, sessionId = '', { refresh = fals
               durationMs: execDurMs,
             })
           }
-
-          const adv = Math.max(tc.resultTimeMs || 0, tcStart)
-          if (adv > cursorTimeMs) cursorTimeMs = adv
         }
 
         // Emit reasoning blocks inside the process auto-group before final assistant text

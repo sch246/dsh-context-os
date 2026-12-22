@@ -397,9 +397,13 @@ window.__ModuleLoader__.load({
             }
           }
 
-          if (childDur == null && cTs != null && prevEndAt != null) {
+          // Never fabricate tool-call / tool-result durations from adjacent createdAt deltas
+          // (parallel tool dispatches are 5-50ms apart and would create bogus 18,000+ tok/s spikes).
+          const allowTimestampFallback = ck !== 'tool-call' && ck !== 'tool-result'
+          if (childDur == null && allowTimestampFallback && cTs != null && prevEndAt != null) {
             const dt = cTs - prevEndAt
-            if (dt > 0 && dt <= MAX_STEP_GAP_MS) {
+            const minGap = isLlmGenerationKind(ck) ? 100 : 1
+            if (dt >= minGap && dt <= MAX_STEP_GAP_MS) {
               childDur = dt
               source = 'inferred-child'
             }

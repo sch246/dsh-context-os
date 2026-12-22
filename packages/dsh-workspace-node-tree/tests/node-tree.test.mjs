@@ -5184,3 +5184,88 @@ test('26. Turn-59 fixes: tooltip triangle/baseline clearance (TB+LR), zero click
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('27. Parallel tool-call batch timing allocation & zero 20ms dispatch-gap spike', () => {
+  clearGraphCaches()
+  const helpers = loadClientHelpers()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-batch-timing-'))
+  try {
+    const sid = 'session-batch-timing'
+    const anchor = 'u-anchor-batch'
+    const t0 = 1797960181258
+    const logPath = path.join(tmpDir, 'session.v4.jsonl.zstd')
+    const events = [
+      { type: 'session', version: 4, id: sid, createdAt: t0 - 1000, cwd: '/tmp/ws-batch' },
+      { type: 'turn/start', time: t0 - 50, data: { turn: 1 } },
+      { type: 'user/message', time: t0, data: { id: anchor, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'run parallel tools' }] } },
+      { type: 'assistant/message', time: t0 + 48000, data: { turn: 1, step: 1, message: { id: 'a-batch', role: 'assistant', content: [{ type: 'text', text: 'all done' }] } } },
+      { type: 'turn/end', time: t0 + 48010, data: { turn: 1 } },
+    ]
+    fs.writeFileSync(logPath, zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')))
+
+    const sidecarPath = path.join(tmpDir, 'sidecar.sqlite')
+    const sdb = new DatabaseSync(sidecarPath)
+    sdb.exec(`
+      CREATE TABLE activity_journal (
+        dsh_session_id TEXT, activity_id TEXT, owner_dsh_session_id TEXT,
+        prompt_anchor_message_id TEXT, activity_seq INTEGER, revision_seq INTEGER,
+        time INTEGER, kind TEXT, status TEXT, presentation TEXT,
+        raw_detail TEXT, raw_detail_ref TEXT, display_detail TEXT, content_index INTEGER
+      );
+    `)
+    const ins = sdb.prepare(
+      'INSERT INTO activity_journal VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0)',
+    )
+    // Batch 1: bash (+27355ms..+27534ms) + invoke_subagent (+27554ms, only 20ms after bash output!)
+    const bigPrompt = '请为右侧工作区节点树插件修复并行批量工具调用耗时分摊 '.repeat(60)
+    ins.run(sid, `${anchor}:tool:c_bash`, sid, anchor, 1, 1, t0 + 27355, 'tool', 'running', 'bash', JSON.stringify({ toolName: 'bash', rawInput: { CommandLine: 'git status -sb' } }))
+    ins.run(sid, `${anchor}:tool:c_bash`, sid, anchor, 1, 2, t0 + 27533, 'tool', 'completed', 'bash', JSON.stringify({ toolName: 'bash', rawInput: { CommandLine: 'git status -sb' } }))
+    ins.run(sid, `${anchor}:part:c_bash:0:content`, sid, anchor, 2, 3, t0 + 27534, 'other', 'completed', 'Tool output', JSON.stringify({ content: { text: 'clean' } }))
+    ins.run(sid, `${anchor}:tool:c_sub`, sid, anchor, 3, 4, t0 + 27554, 'tool', 'running', 'invoke_subagent', JSON.stringify({ toolName: 'invoke_subagent', rawInput: { Prompt: bigPrompt } }))
+    ins.run(sid, `${anchor}:tool:c_sub`, sid, anchor, 3, 5, t0 + 27736, 'tool', 'completed', 'invoke_subagent', JSON.stringify({ toolName: 'invoke_subagent', rawInput: { Prompt: bigPrompt } }))
+    // Batch 2: sequential read 15s after Batch 1 finished (+42736ms)
+    ins.run(sid, `${anchor}:tool:c_read`, sid, anchor, 4, 6, t0 + 42736, 'tool', 'running', 'read', JSON.stringify({ toolName: 'read', rawInput: { Path: '/tmp/foo.js' } }))
+    ins.run(sid, `${anchor}:tool:c_read`, sid, anchor, 4, 7, t0 + 42836, 'tool', 'completed', 'read', JSON.stringify({ toolName: 'read', rawInput: { Path: '/tmp/foo.js' } }))
+    sdb.close()
+
+    const parsed = parseSessionLogAsTree(logPath, sid, { refresh: true, acpSidecarPath: sidecarPath })
+    const ag = parsed.placements.find((p) => p.isAutoGroup)
+    assert.ok(ag, 'auto-group must be emitted')
+    const calls = ag.containerChildren.filter((c) => c.kind === 'tool-call')
+    assert.equal(calls.length, 3, 'all 3 tool-call inputs must be present')
+    const bashCall = calls.find((c) => c.callId === 'c_bash')
+    const subCall = calls.find((c) => c.callId === 'c_sub')
+    const readCall = calls.find((c) => c.callId === 'c_read')
+
+    // Batch 1 total gen duration = 27355ms, split proportionally by tokens between bash & invoke_subagent
+    const batch1DurSum = (bashCall.durationMs || 0) + (subCall.durationMs || 0)
+    assert.ok(Math.abs(batch1DurSum - 27355) <= 2, `Batch 1 durations must conserve 27355ms (got ${bashCall.durationMs} + ${subCall.durationMs} = ${batch1DurSum})`)
+    assert.ok(subCall.durationMs > 20000, `heavy invoke_subagent in Batch 1 must get >20s share, NOT 20ms (got ${subCall.durationMs}ms)`)
+    const bashRate = bashCall.effectiveTokens / (bashCall.durationMs / 1000)
+    const subRate = subCall.effectiveTokens / (subCall.durationMs / 1000)
+    assert.ok(Math.abs(bashRate - subRate) < 2, `parallel Batch 1 calls must share true batch rate (bash=${bashRate.toFixed(1)}, sub=${subRate.toFixed(1)})`)
+    assert.ok(subRate < 200, `invoke_subagent rate must be realistic (<200 tok/s), NOT 18820 tok/s (got ${subRate.toFixed(1)})`)
+
+    // Batch 2 starts 15000ms after Batch 1's maxEndMs (t0 + 27736 -> t0 + 42736)
+    assert.equal(readCall.durationMs, 15000, `sequential Batch 2 must measure from prev batch maxEndMs (got ${readCall.durationMs}ms)`)
+
+    // Client fallback guard: even if a tool-call explicitly has durationMs=null and createdAt 20ms after prev tool-result,
+    // client derivePlacementTimingMap must NEVER fabricate a 20ms / 18820 tok/s spike!
+    const timing = helpers.derivePlacementTimingMap([
+      { id: 'u1', parentId: null, kind: 'user', createdAt: t0, effectiveTokens: 10, totalTokens: 10 },
+      {
+        id: 'ag1', parentId: 'u1', kind: 'container', semanticKind: 'auto-group', containerKind: 'auto-group',
+        isGroup: true, isAutoGroup: true, createdAt: t0 + 27355, durationMs: 400, effectiveTokens: 1000, totalTokens: 1000,
+        containerChildren: [
+          { key: 'p:ag1/t0/res', placementId: 'ag1', kind: 'tool-result', effectiveTokens: 50, totalTokens: 50, createdAt: t0 + 27534, durationMs: 178 },
+          { key: 'p:ag1/t1/call', placementId: 'ag1', kind: 'tool-call', effectiveTokens: 941, totalTokens: 941, createdAt: t0 + 27554, durationMs: null },
+        ],
+      },
+    ])
+    const t1Entry = timing.byChildKey.get('p:ag1/t1/call')
+    assert.equal(t1Entry.durationMs, null, 'client must never fabricate 20ms fallback duration for tool-call')
+    assert.equal(t1Entry.rateTokPerSec, null, 'client must never fabricate 18820 tok/s spike when tool-call durationMs is null')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
