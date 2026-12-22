@@ -6,18 +6,29 @@ import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
 
-const GRAPH_CACHE_TTL_MS = 1200
-const WORKSPACES_CACHE_TTL_MS = 5000
-const graphCache = new Map()            // workspace -> { expires, value }
-const sessionFileCache = new Map()      // absFilePath -> { mtimeMs, size, parsed }
-const sessionLogTreeCache = new Map()   // absFilePath -> { mtimeMs, size, sidecarSig, parsed }
+const graphCache = new Map()
+const headerCache = new Map()
+const sessionFileCache = new Map()      // absFilePath -> { stamp, parsed }
+const sessionLogTreeCache = new Map()   // absFilePath -> { stamp, sidecarSig, parsed }
 const sessionFilePathIndex = new Map()  // sessionId -> absFilePath
 const contextSummaryCache = new Map()   // absSqlitePath -> { sig, parsed }
 const contextTreeCache = new Map()      // absSqlitePath -> { sig, parsed }
 const acpSidecarCache = new Map()       // absSidecarPath -> { sig, bySession: Map<sid, Array> }
-const sessionCallTimingCache = new Map() // absLogPath -> { mtimeMs, size, byCallId: Map<callId, object> }
-const sessionWorkspaceIndex = new Map() // sessionId -> workspacePath
-let workspacesCache = null              // { expires, value }
+const sessionCallTimingCache = new Map() // absLogPath -> { stamp, byCallId: Map<callId, object> }
+let workspacesCache = null
+
+function fileSignature(file, sqlite = false) {
+  if (!file) return null
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false })
+    return st ? stamp(st, sqlite) : null
+  } catch { return null }
+}
+
+function stamp(st, sqlite = false) {
+  // SQLite may chmod its WAL on read, changing ctime without a write.
+  return `${st.dev}:${st.ino}:${st.mtimeMs}:${sqlite ? 0 : st.ctimeMs}:${st.size}`
+}
 
 export const getHome = () => process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 
@@ -160,17 +171,8 @@ export function resolveContextSqlitePath(sessionId, homeDir = getHome()) {
 }
 
 function sqliteFileSignature(sqlitePath) {
-  try {
-    const st = fs.statSync(sqlitePath)
-    let walSig = ''
-    try {
-      const wst = fs.statSync(`${sqlitePath}-wal`)
-      walSig = `:${wst.mtimeMs}:${wst.size}`
-    } catch {}
-    return `${st.mtimeMs}:${st.size}${walSig}`
-  } catch {
-    return null
-  }
+  const main = fileSignature(sqlitePath, true)
+  return main && `${main}:${fileSignature(`${sqlitePath}-wal`, true)}`
 }
 
 function estimateTokens(bodyBytes, inlineLen, explicitTokens) {
@@ -422,14 +424,18 @@ export function resolveSessionLogFile(sessionId, homeDir = getHome()) {
   if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..')) return null
 
   const indexed = sessionFilePathIndex.get(sid)
-  if (indexed && fs.existsSync(indexed)) return indexed
+  if (indexed?.startsWith(path.join(homeDir, 'sessions') + path.sep)) {
+    const current = findSessionFile(path.dirname(indexed))
+    if (current) return current
+  }
 
   const candidates = [sid]
   if (sid.startsWith('session-')) candidates.push(sid.slice('session-'.length))
   else candidates.push(`session-${sid}`)
 
   const sessionsRoot = path.join(homeDir, 'sessions')
-  for (const wsDir of listSubdirs(sessionsRoot)) {
+  const workspaces = listSubdirs(sessionsRoot)
+  for (const wsDir of workspaces) {
     for (const name of candidates) {
       if (!name) continue
       const directFile = findSessionFile(path.join(wsDir, name))
@@ -438,6 +444,8 @@ export function resolveSessionLogFile(sessionId, homeDir = getHome()) {
         return directFile
       }
     }
+  }
+  for (const wsDir of workspaces) {
     for (const groupDir of listSubdirs(wsDir)) {
       for (const name of candidates) {
         if (!name) continue
@@ -564,7 +572,7 @@ function resolveAcpSidecarPath(filePath, explicitPath = null) {
   return null
 }
 
-function extractAcpPartText(rawObj, displayDetail = '') {
+function extractAcpPartText(rawObj, getDisplayDetail) {
   if (rawObj && typeof rawObj === 'object') {
     if (rawObj.content != null) {
       const t = extractToolResultText(rawObj.content)
@@ -581,6 +589,7 @@ function extractAcpPartText(rawObj, displayDetail = '') {
       if (t) return t
     }
   }
+  const displayDetail = getDisplayDetail()
   return typeof displayDetail === 'string' ? displayDetail : ''
 }
 
@@ -600,7 +609,7 @@ function loadAcpSidecarActivities(sidecarPath, sessionId, { refresh = false } = 
   const sig = sqliteFileSignature(sidecarPath)
   if (!sig) return []
 
-  let bucket = !refresh ? acpSidecarCache.get(sidecarPath) : null
+  let bucket = acpSidecarCache.get(sidecarPath)
   if (!bucket || bucket.sig !== sig) {
     bucket = { sig, bySession: new Map() }
     acpSidecarCache.set(sidecarPath, bucket)
@@ -621,14 +630,14 @@ function loadAcpSidecarActivities(sidecarPath, sessionId, { refresh = false } = 
       return []
     }
 
-    const rows = db
-      .prepare(
-        `select activity_id, prompt_anchor_message_id, activity_seq, revision_seq, time, kind, status, raw_detail, display_detail
-         from activity_journal
-         where dsh_session_id = ?
-         order by time asc, activity_seq asc, revision_seq asc`,
-      )
-      .all(sessionId)
+    // display_detail can contain multi-megabyte rendered diffs. Fetch it only
+    // when a part has no usable raw text; never sort those blobs in SQLite.
+    db.exec('BEGIN')
+    const detail = db.prepare('select display_detail from activity_journal where rowid = ?')
+    const rows = db.prepare(`select rowid as rid, activity_id, prompt_anchor_message_id,
+      activity_seq, revision_seq, time, kind, status, raw_detail
+      from activity_journal where dsh_session_id = ?`).all(sessionId)
+    rows.sort((a, b) => a.time - b.time || a.activity_seq - b.activity_seq || a.revision_seq - b.revision_seq)
 
     const grouped = new Map()
     const order = []
@@ -694,7 +703,7 @@ function loadAcpSidecarActivities(sidecarPath, sessionId, { refresh = false } = 
         }
       } else {
         if (kind === 'diff') entry.isDiff = true
-        const partText = extractAcpPartText(rawObj, r.display_detail)
+        const partText = extractAcpPartText(rawObj, () => detail.get(r.rid)?.display_detail)
         if (partText) entry.partTexts.push(partText)
         entry.hasResult = true
         if (t > entry.resultTimeMs) entry.resultTimeMs = t
@@ -741,12 +750,13 @@ function loadAcpSidecarActivities(sidecarPath, sessionId, { refresh = false } = 
   }
 }
 
-function readToolPairBody(wsDir, bodyFile) {
+function readToolPairBody(wsDir, bodyFile, bodies) {
   if (!wsDir || !bodyFile || typeof bodyFile !== 'string') return null
   const normalized = path.normalize(bodyFile)
   if (path.isAbsolute(normalized) || normalized.startsWith('..')) return null
   const absPath = path.join(wsDir, normalized)
-  if (!fs.existsSync(absPath)) return null
+  bodies.set(absPath, fileSignature(absPath))
+  if (!bodies.get(absPath)) return null
   try {
     const raw = fs.readFileSync(absPath, 'utf8')
     const parsed = JSON.parse(raw)
@@ -847,14 +857,14 @@ function loadSessionLogCallTimings(logFile, { refresh = false } = {}) {
   } catch {
     return null
   }
-  const cached = !refresh ? sessionCallTimingCache.get(logFile) : null
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+  const cached = sessionCallTimingCache.get(logFile)
+  if (cached && cached.stamp === stamp(st)) {
     return cached.byCallId
   }
 
   let events
   try {
-    events = readZstdJsonLines(logFile)
+    events = readZstdJsonLines(logFile, timingTypes)
   } catch {
     return null
   }
@@ -963,7 +973,7 @@ function loadSessionLogCallTimings(logFile, { refresh = false } = {}) {
     }
   }
 
-  sessionCallTimingCache.set(logFile, { mtimeMs: st.mtimeMs, size: st.size, byCallId })
+  sessionCallTimingCache.set(logFile, { stamp: stamp(st), byCallId })
   return byCallId
 }
 
@@ -994,7 +1004,11 @@ function isInjectedHostUserMessage(evData, text) {
 }
 
 function cleanSnippet(text, maxLen = 180) {
-  const oneLine = String(text || '').replace(/\s+/g, ' ').trim()
+  const raw = String(text || '')
+  // Only normalize the entire string when whitespace swallowed the prefix.
+  const prefix = raw.slice(0, maxLen * 2).replace(/\s+/g, ' ').trim()
+  const oneLine = prefix.length > maxLen || raw.length <= maxLen * 2
+    ? prefix : raw.replace(/\s+/g, ' ').trim()
   if (oneLine.length <= maxLen) return oneLine
   return oneLine.slice(0, Math.max(8, maxLen - 1)) + '…'
 }
@@ -1004,7 +1018,11 @@ function cleanSnippet(text, maxLen = 180) {
  * Parses real turns from session.v4.jsonl.zstd / session.jsonl.zstd into standard placements:
  *   user prompt -> [optional auto-group for tool calls] -> assistant reply
  */
-export function parseSessionLogAsTree(filePath, sessionId = '', { refresh = false, acpSidecarPath = null } = {}) {
+export function parseSessionLogAsTree(filePath, sessionId = '', options = {}) {
+  return parseLog(filePath, sessionId, options)
+}
+
+function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null } = {}, decoded = null) {
   if (!filePath || !fs.existsSync(filePath)) {
     return {
       sessionId,
@@ -1045,10 +1063,10 @@ export function parseSessionLogAsTree(filePath, sessionId = '', { refresh = fals
 
   const sidecarPath = resolveAcpSidecarPath(filePath, acpSidecarPath)
   const sidecarSig = sidecarPath ? sqliteFileSignature(sidecarPath) : null
-  const cacheKey = acpSidecarPath ? `${filePath}::${acpSidecarPath}` : filePath
+  const cacheKey = JSON.stringify([filePath, sessionId, acpSidecarPath])
 
-  const cached = !refresh ? sessionLogTreeCache.get(cacheKey) : null
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.sidecarSig === sidecarSig) {
+  const cached = sessionLogTreeCache.get(cacheKey)
+  if (cached && cached.stamp === stamp(st) && cached.sidecarSig === sidecarSig) {
     return sessionId && cached.parsed.sessionId !== sessionId
       ? { ...cached.parsed, sessionId }
       : cached.parsed
@@ -1056,7 +1074,7 @@ export function parseSessionLogAsTree(filePath, sessionId = '', { refresh = fals
 
   let events
   try {
-    events = readZstdJsonLines(filePath)
+    events = decoded?.stamp === stamp(st) ? decoded.events : readZstdJsonLines(filePath, timelineTypes)
   } catch (err) {
     return {
       sessionId,
@@ -1780,12 +1798,12 @@ export function parseSessionLogAsTree(filePath, sessionId = '', { refresh = fals
     summary,
   }
 
-  sessionLogTreeCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, sidecarSig, parsed })
+  sessionLogTreeCache.set(cacheKey, { stamp: stamp(st), sidecarSig, parsed })
   return parsed
 }
 
 function findSessionOnDisk(sid) {
-  if (!sid) return null
+  if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..')) return null
   const sessionsRoot = path.join(getHome(), 'sessions')
   for (const wsDir of listSubdirs(sessionsRoot)) {
     const direct = path.join(wsDir, sid)
@@ -1825,9 +1843,6 @@ function findSessionOnDisk(sid) {
  * Purely read-only and cached briefly for responsive dropdown switching.
  */
 export function listWorkspaces({ ctx = null, rootCtx = null, refresh = false } = {}) {
-  if (!refresh && workspacesCache && workspacesCache.expires > Date.now()) {
-    return workspacesCache.value
-  }
 
   const byPath = new Map()
   const upsert = (wsPath, patch = {}) => {
@@ -1868,26 +1883,22 @@ export function listWorkspaces({ ctx = null, rootCtx = null, refresh = false } =
   const sessionsRoot = path.join(getHome(), 'sessions')
   for (const wsDir of listSubdirs(sessionsRoot)) {
     const sessionFiles = []
-    let maxMtime = 0
-    for (const entryDir of listSubdirs(wsDir)) {
-      const f = findSessionFile(entryDir)
-      if (f) {
+    const sample = dir => {
+      for (const name of ['session.v4.jsonl.zstd', 'session.jsonl.zstd']) {
+        const file = dir + path.sep + name
         try {
-          const st = fs.statSync(f)
-          sessionFiles.push({ file: f, id: path.basename(entryDir), mtimeMs: st.mtimeMs })
-          if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
+          const st = fs.statSync(file, { throwIfNoEntry: false })
+          if (!st) continue
+          const item = { file, id: path.basename(dir), mtimeMs: st.mtimeMs }
+          sessionFiles.push(item)
+          return true
         } catch {}
-      } else {
-        for (const nestedDir of listSubdirs(entryDir)) {
-          const nf = findSessionFile(nestedDir)
-          if (nf) {
-            try {
-              const st = fs.statSync(nf)
-              sessionFiles.push({ file: nf, id: path.basename(nestedDir), mtimeMs: st.mtimeMs })
-              if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
-            } catch {}
-          }
-        }
+      }
+      return false
+    }
+    for (const entryDir of listSubdirs(wsDir)) {
+      if (!sample(entryDir)) {
+        for (const nestedDir of listSubdirs(entryDir)) sample(nestedDir)
       }
     }
     if (sessionFiles.length === 0) continue
@@ -1896,7 +1907,7 @@ export function listWorkspaces({ ctx = null, rootCtx = null, refresh = false } =
     let resolvedCwd = ''
     // Inspect up to 3 most-recent files to determine real cwd
     for (let i = 0; i < Math.min(3, sessionFiles.length); i++) {
-      const parsed = parseSessionFile(sessionFiles[i].file, sessionFiles[i].id)
+      const parsed = readSessionHeader(sessionFiles[i].file, sessionFiles[i].id)
       if (parsed?.cwd) {
         resolvedCwd = parsed.cwd
         break
@@ -1905,7 +1916,7 @@ export function listWorkspaces({ ctx = null, rootCtx = null, refresh = false } =
     if (!resolvedCwd) continue
     upsert(resolvedCwd, {
       sessionCount: sessionFiles.length,
-      updatedAt: Math.round(maxMtime),
+      updatedAt: Math.round(sessionFiles[0].mtimeMs),
     })
   }
 
@@ -1914,7 +1925,9 @@ export function listWorkspaces({ ctx = null, rootCtx = null, refresh = false } =
     return b.sessionCount - a.sessionCount
   })
 
-  workspacesCache = { value: list, expires: Date.now() + WORKSPACES_CACHE_TTL_MS }
+  const key = JSON.stringify(list)
+  if (key === workspacesCache?.key) return workspacesCache.value
+  workspacesCache = { key, value: list }
   return list
 }
 
@@ -1946,16 +1959,10 @@ export function resolveWorkspace({ workspace, activeSessionId, ctx, rootCtx } = 
       if (cwdFromSessions) return cwdFromSessions
     }
 
-    // 2. Previously scanned in-memory index
-    const indexed = sessionWorkspaceIndex.get(sid)
-    if (indexed) return indexed
-
-    // 3. On-disk lookup across $DSH_HOME/sessions & context-workspaces
-    const diskCwd = findSessionOnDisk(sid)
-    if (diskCwd) {
-      sessionWorkspaceIndex.set(sid, diskCwd)
-      return diskCwd
-    }
+    // Consult the log again: a session may have moved since the last scan.
+    const file = resolveSessionLogFile(sid)
+    const diskCwd = (file && readSessionHeader(file, sid)?.cwd) || findSessionOnDisk(sid)
+    if (diskCwd) return diskCwd
   }
 
   // 4. Fallback: pick the most recently active workspace with sessions instead of blind process.cwd()
@@ -1981,7 +1988,7 @@ export function resolveWorkspace({ workspace, activeSessionId, ctx, rootCtx } = 
    - Legacy folds / placement_folded_ids fallback (only if rows exist)
    ============================================================================ */
 
-export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = false, includeToolTimings = false, logFile = null } = {}) {
+export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = false, includeToolTimings = false, logFile = null, homeDir = getHome(), summaryOnly = false } = {}) {
   if (!sqlitePath || !fs.existsSync(sqlitePath)) {
     return {
       sessionId,
@@ -1999,10 +2006,12 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
     }
   }
 
-  const sig = sqliteFileSignature(sqlitePath)
-  const cacheKey = includeToolTimings || logFile ? `${sqlitePath}::timed:${logFile || ''}` : sqlitePath
-  const cached = !refresh && sig ? contextTreeCache.get(cacheKey) : null
-  if (cached && cached.sig === sig) {
+  const timingFile = logFile || (includeToolTimings && sessionId ? resolveSessionLogFile(sessionId, homeDir) : null)
+  const main = sqliteFileSignature(sqlitePath)
+  const sig = main && `${main}:${fileSignature(timingFile)}`
+  const cacheKey = JSON.stringify([sqlitePath, timingFile])
+  const cached = sig ? contextTreeCache.get(cacheKey) : null
+  if (cached && cached.sig === sig && [...cached.bodies].every(([file, value]) => fileSignature(file) === value)) {
     return sessionId && cached.parsed.sessionId !== sessionId
       ? { ...cached.parsed, sessionId }
       : cached.parsed
@@ -2012,6 +2021,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
   try {
     const { DatabaseSync } = require('node:sqlite')
     db = new DatabaseSync(sqlitePath, { readOnly: true })
+    db.exec('BEGIN')
     const tableSet = new Set(
       db.prepare("select name from sqlite_master where type = 'table'").all().map((r) => r.name),
     )
@@ -2223,6 +2233,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
     // Build recursive container subtree for a node, keeping slot identity distinct
     // (the same nodeId may appear in multiple slots, so pathKey uses slotId/position).
     const MAX_CONTAINER_DEPTH = 12
+    const bodies = new Map()
     const wsDir = path.dirname(sqlitePath)
     let hasToolPairNodes = false
     for (const m of nodesById.values()) {
@@ -2231,9 +2242,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
         break
       }
     }
-    const siblingLogFile = hasToolPairNodes && (logFile || (includeToolTimings && sessionId))
-      ? (logFile || resolveSessionLogFile(sessionId))
-      : null
+    const siblingLogFile = hasToolPairNodes ? timingFile : null
     const callTimingByCallId = siblingLogFile ? loadSessionLogCallTimings(siblingLogFile, { refresh }) : null
 
     function hydrateNodeStructure(nodeId, pathKey, inheritedFrozen, ancestrySet, depth, rootPlacementId = null) {
@@ -2345,8 +2354,8 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
 
           const childMeta = nodesById.get(edge.childId)
           const toolBody =
-            !childObj.containerKind && childObj.kind === 'tool-pair' && childMeta?.bodyFile
-              ? readToolPairBody(wsDir, childMeta.bodyFile)
+            !summaryOnly && !childObj.containerKind && childObj.kind === 'tool-pair' && childMeta?.bodyFile
+              ? readToolPairBody(wsDir, childMeta.bodyFile, bodies)
               : null
 
           if (toolBody && (toolBody.call || toolBody.result)) {
@@ -2698,7 +2707,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
       for (const leaf of leaves) branchHeads.push(leaf.id)
     }
 
-    const materialization = computeBranchMaterialization(
+    const materialization = summaryOnly ? null : computeBranchMaterialization(
       byId,
       materializationTipId,
       activeViewPlacementSet.size > 0 ? activeViewPlacementSet : null,
@@ -2774,8 +2783,8 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
       summary,
     }
 
-    if (sig) {
-      contextTreeCache.set(cacheKey, { sig, parsed })
+    if (sig && !summaryOnly) {
+      contextTreeCache.set(cacheKey, { sig, parsed, bodies })
     }
     return parsed
   } catch (err) {
@@ -2808,7 +2817,7 @@ function readContextSummary(sid, sessionFilePath = null) {
       if (cached && cached.sig === sig && cached.parsed.hasContextTree) {
         return cached.parsed
       }
-      const parsedTree = parseContextSqliteFile(sqlitePath, sid)
+      const parsedTree = parseContextSqliteFile(sqlitePath, sid, { summaryOnly: true })
       if (parsedTree.hasContextTree) {
         const result = {
           hasContextTree: true,
@@ -2846,21 +2855,62 @@ function readContextSummary(sid, sessionFilePath = null) {
   }
 }
 
-function readZstdJsonLines(file) {
-  const raw = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8')
-  const lines = raw.split('\n')
-  const events = []
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (!line) continue
+// Session headers normally occupy the first independent zstd frame. Legacy
+// single-frame files and accidental magic bytes fall back to the normal parser.
+function readSessionHeader(file, id) {
+  try {
+    const sig = fileSignature(file)
+    const cached = headerCache.get(file)
+    if (sig && cached?.sig === sig) return cached.header
+    const fd = fs.openSync(file, 'r')
     try {
-      events.push(JSON.parse(line))
+      const buf = Buffer.allocUnsafe(8192)
+      const bytes = fs.readSync(fd, buf)
+      const end = buf.subarray(0, bytes).indexOf(ZSTD_MAGIC, 4)
+      if (end > 0) {
+        const event = JSON.parse(zlib.zstdDecompressSync(buf.subarray(0, end)).toString())
+        if (event.type === 'session') {
+          const header = { cwd: (event.data || event).cwd }
+          headerCache.set(file, { sig, header })
+          return header
+        }
+      }
+    } finally { fs.closeSync(fd) }
+  } catch {}
+  return parseSessionFile(file, id)
+}
+
+const ZSTD_MAGIC = Buffer.from('28b52ffd', 'hex')
+const metadataTypes = new Set(['session', 'session/title', 'title', 'subagent/descriptor', 'descriptor', 'request/header'])
+const timelineTypes = new Set(['session', 'session/title', 'title', 'turn/start', 'turn/end', 'user/message', 'assistant/message', 'tool/call', 'tool/result'])
+const timingTypes = new Set(['step/start', 'step/end', 'user/message', 'tool/call', 'tool/result'])
+
+function readZstdJsonLines(file, types, includeTimeline = false) {
+  const raw = zlib.zstdDecompressSync(fs.readFileSync(file))
+  const events = []
+  let start = 0
+  while (start < raw.length) {
+    const newline = raw.indexOf(10, start)
+    const end = newline < 0 ? raw.length : newline
+    const offset = start
+    start = end + 1
+    if (offset === end) continue
+    try {
+      // Skip decoding large payloads when the canonical v4 envelope already
+      // contains everything needed. Other formats use the full JSON parser.
+      const head = raw.toString('latin1', offset, Math.min(offset + 100, end))
+      const prefix = /^\{"type":"([\w/-]+)","seq":\d+,"time":(\d+),"data":/.exec(head)
+      if (prefix && !types.has(prefix[1]) && !(includeTimeline && timelineTypes.has(prefix[1]))) {
+        if (types === metadataTypes) events.push({ type: prefix[1], time: Number(prefix[2]) })
+        continue
+      }
+      events.push(JSON.parse(raw.toString('utf8', offset, end)))
     } catch {}
   }
   return events
 }
 
-function parseSessionFile(file, fallbackId) {
+function parseSessionFile(file, fallbackId, forGraph = false) {
   let st
   try {
     st = fs.statSync(file)
@@ -2870,13 +2920,14 @@ function parseSessionFile(file, fallbackId) {
   }
 
   const cached = sessionFileCache.get(file)
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+  if (cached && cached.stamp === stamp(st)) {
     return cached.parsed
   }
 
+  const includeTimeline = forGraph && !resolveContextSqlitePath(fallbackId)
   let events
   try {
-    events = readZstdJsonLines(file)
+    events = readZstdJsonLines(file, metadataTypes, includeTimeline)
   } catch {
     return null
   }
@@ -2958,8 +3009,11 @@ function parseSessionFile(file, fallbackId) {
     sessionFilePath: file,
   }
 
+  if (includeTimeline && !resolveContextSqlitePath(sid)) {
+    parseLog(file, sid, {}, { stamp: stamp(st), events })
+  }
   sessionFilePathIndex.set(sid, file)
-  sessionFileCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parsed })
+  sessionFileCache.set(file, { stamp: stamp(st), parsed })
   return parsed
 }
 
@@ -2969,13 +3023,13 @@ function collectWorkspaceSessions(workspace) {
   for (const entryDir of listSubdirs(rootDir)) {
     const directFile = findSessionFile(entryDir)
     if (directFile) {
-      const parsed = parseSessionFile(directFile, path.basename(entryDir))
+      const parsed = parseSessionFile(directFile, path.basename(entryDir), true)
       if (parsed) results.push(parsed)
     } else {
       for (const nestedDir of listSubdirs(entryDir)) {
         const nestedFile = findSessionFile(nestedDir)
         if (nestedFile) {
-          const parsed = parseSessionFile(nestedFile, path.basename(nestedDir))
+          const parsed = parseSessionFile(nestedFile, path.basename(nestedDir), true)
           if (parsed) results.push(parsed)
         }
       }
@@ -3136,8 +3190,15 @@ export function scanWorkspace(workspaceArg, opts = {}) {
     rootCtx,
   })
 
+  const rawSessions = collectWorkspaceSessions(workspace)
+  const dependencies = rawSessions.map(s => {
+    const db = resolveContextSqlitePath(s.id)
+    return db && `${db}:${sqliteFileSignature(db)}`
+  })
+  const sidecar = sqliteFileSignature(path.join(getHome(), 'dsh-acp', 'sidecar.sqlite'))
   const hit = graphCache.get(workspace)
-  if (!refresh && hit && hit.expires > Date.now()) {
+  if (hit && hit.sidecar === sidecar && hit.rawSessions.length === rawSessions.length &&
+      rawSessions.every((s, i) => s === hit.rawSessions[i] && dependencies[i] === hit.dependencies[i])) {
     if (activeSessionId === hit.value.activeSessionId) {
       return hit.value
     }
@@ -3145,22 +3206,21 @@ export function scanWorkspace(workspaceArg, opts = {}) {
       hit.value.nodes.filter((n) => n.kind === 'session'),
       activeSessionId,
     )
-    return {
+    hit.value = {
       ...hit.value,
       activeSessionId,
       clusters,
       clusterBySessionId,
       defaultClusterId,
     }
+    return hit.value
   }
 
-  const rawSessions = collectWorkspaceSessions(workspace)
   const byId = new Map(rawSessions.map((s) => [s.id, s]))
   const parentMap = breakParentCycles(rawSessions, byId)
 
   const edges = []
   const sessionNodes = rawSessions.map((s) => {
-    sessionWorkspaceIndex.set(s.id, workspace)
     const parentId = parentMap.get(s.id) || 'WORKSPACE_ROOT'
     const isMain = parentId === 'WORKSPACE_ROOT'
     const edgeType = isMain
@@ -3263,7 +3323,7 @@ export function scanWorkspace(workspaceArg, opts = {}) {
     activeSessionId,
   }
 
-  graphCache.set(workspace, { value: out, expires: Date.now() + GRAPH_CACHE_TTL_MS })
+  graphCache.set(workspace, { value: out, rawSessions, dependencies, sidecar })
   return out
 }
 
@@ -3271,7 +3331,7 @@ export function sessionTree(sessionId, { refresh = false, homeDir = getHome() } 
   const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
   const sqlitePath = resolveContextSqlitePath(sid, homeDir)
   if (sqlitePath) {
-    const parsed = parseContextSqliteFile(sqlitePath, sid, { refresh, includeToolTimings: true })
+    const parsed = parseContextSqliteFile(sqlitePath, sid, { refresh, includeToolTimings: true, homeDir })
     if (parsed.hasContextTree && parsed.placements.length > 0) {
       return {
         ok: true,
@@ -3316,6 +3376,6 @@ export function clearGraphCaches() {
   contextTreeCache.clear()
   acpSidecarCache.clear()
   sessionCallTimingCache.clear()
-  sessionWorkspaceIndex.clear()
+  headerCache.clear()
   workspacesCache = null
 }

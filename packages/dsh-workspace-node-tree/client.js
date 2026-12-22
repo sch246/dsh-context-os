@@ -2016,6 +2016,13 @@ window.__ModuleLoader__.load({
             }
           }
 
+          // Native chat can expose only a turn/role while the rail uses store IDs.
+          // Resolve against the FULL segment, not just atoms already on screen.
+          if (anchorIdx < 0 && pinnedAnchorDescriptor?.turn != null) {
+            const { turn, kind } = pinnedAnchorDescriptor
+            anchorIdx = atoms.findIndex(a => a.kind === 'context' && Number(a.placement?.turn) === turn &&
+              (!kind || kind === 'node' || a.placement?.kind === kind))
+          }
           if (firstIdx < 0 && anchorIdx >= 0) {
             firstIdx = anchorIdx
             lastIdx = anchorIdx
@@ -3954,6 +3961,65 @@ window.__ModuleLoader__.load({
       return direction === 'tb' ? buildVerticalBezierPath(a, b, edge) : buildHorizontalBezierPath(a, b, edge)
     }
 
+    // Round outwards to tile boundaries so small camera moves reuse the same render lists.
+    // Keep the full layout for search, jumps, focus and hit testing.
+    function computeSceneViewport(cam, canvasSize, overscanPx = 80) {
+      const { width, height } = canvasSize || {}
+      const { x, y, zoom } = cam || {}
+      if (!(width > 0 && height > 0 && zoom > 0) || !Number.isFinite(x) || !Number.isFinite(y)) return null
+      const tile = 64 / (2 ** Math.round(Math.log2(zoom)))
+      const pad = Math.max(0, overscanPx)
+      return {
+        minX: Math.floor((-x - pad) / zoom / tile) * tile,
+        minY: Math.floor((-y - pad) / zoom / tile) * tile,
+        maxX: Math.ceil((width - x + pad) / zoom / tile) * tile,
+        maxY: Math.ceil((height - y + pad) / zoom / tile) * tile,
+      }
+    }
+
+    function sceneIntersects(view, left, top, right, bottom) {
+      return !view || (left <= view.maxX && right >= view.minX && top <= view.maxY && bottom >= view.minY)
+    }
+
+    function cullScene(layout, view) {
+      const atoms = []
+      const cards = []
+      for (const n of layout.nodes) {
+        if (!sceneIntersects(view, n.x - n.w / 2, n.y - n.h / 2, n.x + n.w / 2, n.y + n.h / 2)) continue
+        if (isTickLikeNode(n)) atoms.push(n)
+        else cards.push(n)
+      }
+      // Crossing edges and spines can have BOTH endpoints outside. Include independent bow
+      // anchors and the extra 10 world units used by bypass control points.
+      const edges = (layout.edges || []).filter((edge) => {
+        const a = layout.byId.get(edge.source)
+        const b = layout.byId.get(edge.target)
+        if (!a || !b) return false
+        const x = edge.bowExitPoint?.x ?? edge.bowAnchorX ?? a.x
+        const y = edge.bowExitPoint?.y ?? edge.bowAnchorY ?? a.y
+        return sceneIntersects(view,
+          Math.min(a.x - a.w / 2, b.x - b.w / 2, x) - 11,
+          Math.min(a.y - a.h / 2, b.y - b.h / 2, y) - 11,
+          Math.max(a.x + a.w / 2, b.x + b.w / 2, x) + 11,
+          Math.max(a.y + a.h / 2, b.y + b.h / 2, y) + 11,
+        )
+      })
+      const groupSpines = (layout.groupSpines || []).filter((s) => sceneIntersects(view,
+        Math.min(s.x1, s.x2), Math.min(s.y1, s.y2), Math.max(s.x1, s.x2), Math.max(s.y1, s.y2),
+      ))
+      const compressionBays = (layout.compressionBays || []).filter((b) => b.direction === 'lr'
+        ? sceneIntersects(view, b.x1, b.yTop, b.x2, b.yBottom)
+        : sceneIntersects(view, b.xLeft, b.y1, b.xRight, b.y2))
+      return { atoms, cards, edges, groupSpines, compressionBays }
+    }
+
+    function zoomCameraAt(cam, mx, my, factor) {
+      const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cam.zoom * factor))
+      if (zoom === cam.zoom) return cam
+      const scale = zoom / cam.zoom
+      return { zoom, x: mx - (mx - cam.x) * scale, y: my - (my - cam.y) * scale }
+    }
+
     function checkLayoutNoOverlap(nodes, padding = 0) {
       const overlaps = []
       for (let i = 0; i < nodes.length; i++) {
@@ -4243,9 +4309,9 @@ window.__ModuleLoader__.load({
       return 'node'
     }
 
-    function queryChatAnchorElements() {
+    function queryChatAnchorElements(root = globalThis.document) {
       if (typeof document === 'undefined') return []
-      const raw = document.querySelectorAll(
+      const raw = root.querySelectorAll(
         '[data-placement-id], [data-context-node], [data-chat-group-key], [data-chat-flow-kind], [data-chat-group-part], [data-message-role], [data-chat-turn]',
       )
       const list = []
@@ -4690,9 +4756,9 @@ window.__ModuleLoader__.load({
       return { startFrac, endFrac, visible: endFrac > startFrac }
     }
 
-    function extractChatElementDescriptor(el, viewBounds = null, pointerClientY = null) {
+    function extractChatElementDescriptor(el, viewBounds = null, pointerClientY = null, measuredRect = null) {
       if (!el || isInsideNodeTreePanel(el)) return null
-      const occurrenceKey = el.getAttribute?.('data-context-block') || ''
+      const occurrenceKey = el.getAttribute?.('data-context-block') || el.getAttribute?.('data-chat-anchor-key') || ''
       const pidHost = el.hasAttribute?.('data-placement-id')
         ? el
         : (typeof el.closest === 'function' ? el.closest('[data-placement-id]') : null)
@@ -4718,14 +4784,14 @@ window.__ModuleLoader__.load({
       const turnRaw = turnHost ? turnHost.getAttribute('data-chat-turn') : null
       const turn = turnRaw != null && Number.isFinite(Number(turnRaw)) ? Number(turnRaw) : null
       const kind = inferDomElementKind(el)
-      const rawText = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+      const rawText = String(el.textContent || el.innerText || '').slice(0, 512).replace(/\s+/g, ' ').trim()
       const textSnippet = rawText.slice(0, 48)
       const normalizedText = normalizeMatchText(rawText, 40)
       let startFrac = 0
       let endFrac = 1
       let pointerFrac = 0.5
       if (typeof el.getBoundingClientRect === 'function') {
-        const rect = el.getBoundingClientRect()
+        const rect = measuredRect || el.getBoundingClientRect()
         if (viewBounds) {
           const fr = computeElementViewportFractions(rect, viewBounds.viewTop, viewBounds.viewBottom)
           startFrac = fr.startFrac
@@ -4851,17 +4917,55 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    function queryViewportChatElements() {
+    function releaseChatRailOffsets(offsets, sid) {
+      const prefix = `rail::${sid}::`
+      const keys = Object.keys(offsets).filter(key => key.startsWith(prefix))
+      if (!keys.length) return offsets
+      const next = { ...offsets }
+      for (const key of keys) delete next[key]
+      return next
+    }
+
+    function shouldFollowChat(enabled, dragging, manual) {
+      return enabled && !dragging && !manual
+    }
+
+    // A scroll inside the current projection updates fractions and the reading
+    // cursor only. Keep the membership index for the lifetime of the layout.
+    const projectionMembership = new WeakMap()
+    function projectionRevision(previous, items, anchor, layout, sid) {
+      if (!layout) return previous
+      let index = projectionMembership.get(layout)
+      if (!index || index.sid !== sid) {
+        const projected = new Set()
+        const windowed = layout.projectionPlans?.some(p => p.sessionId === sid && p.isWindowed)
+        if (windowed) for (const n of layout.nodes) {
+          if (n.sessionId !== sid) continue
+          for (const id of [n.occurrenceKey, n.placementId, n.item?.occurrenceKey, n.item?.callId, n.placement?.nodeId, n.placement?.messageId]) {
+            if (id) projected.add(id)
+          }
+          for (const o of n.occurrences || []) projected.add(o.placementId)
+        }
+        index = { sid, windowed, projected }
+        projectionMembership.set(layout, index)
+      }
+      if (!index.windowed) return previous
+      const key = d => d.occurrenceKey || d.placementId || d.callId || d.messageId || d.nodeId || `${d.turn}:${d.kind}:${d.normalizedText}`
+      if (items.every(d => index.projected.has(key(d)) || (!d.occurrenceKey?.includes('/') && index.projected.has(d.placementId)))) return previous
+      return [anchor, ...items].filter(Boolean).map(key).join('|')
+    }
+
+    function queryViewportChatElements(root = globalThis.document) {
       if (typeof document === 'undefined') return []
       // Prefer ContextOS `[data-context-block]` so visible nested children & top-level blocks are all captured accurately
-      const blockEls = Array.from(document.querySelectorAll('[data-context-block]:not([data-window-placeholder])'))
+      const blockEls = Array.from(root.querySelectorAll('[data-context-block]:not([data-window-placeholder])'))
         .filter((el) => !isInsideNodeTreePanel(el))
       if (blockEls.length > 0) {
         return blockEls
       }
       // Native ui-chat fallback: include both top-level flow anchors and visible expanded call rows
-      const anchors = queryChatAnchorElements()
-      const callRows = Array.from(document.querySelectorAll('[data-chat-call-id]'))
+      const anchors = queryChatAnchorElements(root)
+      const callRows = Array.from(root.querySelectorAll('[data-chat-call-id]'))
         .filter((el) => !isInsideNodeTreePanel(el) && !isElementEffectivelyHidden(el))
       if (!callRows.length) return anchors
       const seen = new Set(anchors)
@@ -7112,41 +7216,112 @@ window.__ModuleLoader__.load({
       return ''
     }
 
-    async function fetchJsonWithTimeout(url, { signal, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
-      const ctrl = new AbortController()
-      const timer = setTimeout(() => ctrl.abort(new Error('请求超时，请点击重试或检查服务端')), timeoutMs)
-      const onOuterAbort = () => ctrl.abort(signal.reason)
-      if (signal) {
-        if (signal.aborted) {
-          clearTimeout(timer)
-          throw new DOMException('Aborted', 'AbortError')
-        }
-        signal.addEventListener('abort', onOuterAbort, { once: true })
-      }
-      try {
-        const res = await fetch(url, {
-          credentials: 'same-origin',
-          signal: ctrl.signal,
-        })
-        const text = await res.text()
-        let data = null
-        try {
-          data = text ? JSON.parse(text) : {}
-        } catch {
-          throw new Error(`服务端返回非 JSON（HTTP ${res.status}）`)
-        }
-        if (!res.ok || data?.ok === false) {
-          const msg = data?.error?.message || data?.error || `HTTP ${res.status}`
-          const err = new Error(String(msg))
-          err.status = res.status
-          throw err
-        }
-        return data
-      } finally {
-        clearTimeout(timer)
-        if (signal) signal.removeEventListener('abort', onOuterAbort)
-      }
+    function graphRequestUrl(workspace, sessionId) {
+      const params = new URLSearchParams()
+      if (workspace) params.set('workspace', workspace)
+      if (sessionId) params.set('activeSessionId', sessionId)
+      const qs = params.toString()
+      return '/api/dsh-node-tree.graph' + (qs ? `?${qs}` : '')
     }
+
+    function treeRequestUrl(sessionId) {
+      return '/api/dsh-node-tree.session-tree?sessionId=' + encodeURIComponent(sessionId)
+    }
+
+    // Keep validators and their parsed bodies together, in this module only. Never
+    // persist session contents in browser storage or reuse a graph across active IDs.
+    function createNodeTreeSync({ fetchImpl = (...args) => fetch(...args), maxEntries = 12, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
+      const cache = new Map()
+      const flights = new Map()
+      const limit = Math.max(1, Math.floor(maxEntries) || 1)
+
+      function cancel(url) {
+        for (const [key, flight] of flights) {
+          if (url !== undefined && url !== key) continue
+          flights.delete(key)
+          flight.ctrl?.abort()
+        }
+      }
+
+      function release(owner) {
+        for (const [key, flight] of flights) {
+          if (flight.owners.delete(owner) && !flight.owners.size) cancel(key)
+        }
+      }
+
+      async function request(url, flight) {
+        const { ctrl, refresh } = flight
+        const previous = cache.get(url)
+        const timer = setTimeout(() => {
+          flight.timeout = new Error('请求超时，请点击重试或检查服务端')
+          ctrl?.abort(flight.timeout)
+        }, timeoutMs)
+        const checkCurrent = () => {
+          if (flights.get(url) !== flight) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
+          if (flight.timeout) throw flight.timeout
+        }
+        try {
+          const target = refresh ? url + (url.includes('?') ? '&' : '?') + 'refresh=1' : url
+          const res = await fetchImpl(target, {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            signal: ctrl?.signal,
+            headers: previous?.etag ? { 'If-None-Match': previous.etag } : {},
+          })
+          checkCurrent()
+          const etag = res.headers?.get?.('ETag') || ''
+          let entry
+          if (res.status === 304) {
+            if (!previous) throw new Error('HTTP 304 缺少本地缓存')
+            entry = etag && etag !== previous.etag ? { data: previous.data, etag } : previous
+          } else {
+            const text = typeof res.text === 'function' ? await res.text() : JSON.stringify(await res.json())
+            checkCurrent()
+            // Older hosts send neither ETag nor 304. Compare exact bodies, not
+            // just revision: timing and live tool metadata can change separately.
+            let data
+            try {
+              data = res.ok && previous?.text === text ? previous.data : JSON.parse(text)
+            } catch {
+              throw new Error(`服务端返回非 JSON（HTTP ${res.status}）`)
+            }
+            if (!res.ok || data?.ok === false || !data) {
+              const msg = data?.error?.message || data?.error || `HTTP ${res.status}`
+              throw Object.assign(new Error(String(msg)), { status: res.status })
+            }
+            entry = { data, etag, text: etag ? undefined : text }
+          }
+          cache.delete(url)
+          cache.set(url, entry)
+          if (cache.size > limit) cache.delete(cache.keys().next().value)
+          return entry.data
+        } catch (err) {
+          checkCurrent()
+          throw err
+        } finally {
+          clearTimeout(timer)
+          if (flights.get(url) === flight) flights.delete(url)
+        }
+      }
+
+      function load(url, { refresh = false, owner, invalidate = false } = {}) {
+        const pending = flights.get(url)
+        if (pending && !invalidate && (!refresh || pending.refresh)) {
+          pending.owners.add(owner)
+          return pending.promise
+        }
+        if (pending) cancel(url)
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null
+        const flight = { ctrl, refresh, owners: new Set([owner]) }
+        flights.set(url, flight)
+        flight.promise = request(url, flight)
+        return flight.promise
+      }
+
+      return { load, peek: (url) => cache.get(url)?.data ?? null, cancel, release, clear() { cancel(); cache.clear() } }
+    }
+
+    const nodeTreeSync = createNodeTreeSync()
 
     /* ======================================================================
        SCOPED CSS — PAPER & GRAPHITE INK + DARK INK-SLATE
@@ -8238,6 +8413,7 @@ window.__ModuleLoader__.load({
       const useWorkspacesSafe = typeof props.useWorkspaces === 'function' ? props.useWorkspaces : NOOP_USE_WORKSPACES
 
       const info = useTabInfoSafe()
+      const tabVisible = info?.tab?.visible !== false
       const fallbackSessionId = props.sessionId || props.sourceSessionId || info?.tab?.sourceSessionId || ''
 
       const liveMainSessionId = useSessionsSafe((state) => {
@@ -8266,8 +8442,9 @@ window.__ModuleLoader__.load({
       )
 
       useEffect(() => {
-        if (typeof window === 'undefined') return
+        if (typeof window === 'undefined' || !tabVisible) return
         const syncExternal = () => {
+          if (typeof document !== 'undefined' && document.hidden) return
           const fromUrl = extractSessionIdFromLocation()
           const fromStore = extractSessionIdFromStoreObject(readCtxService(props.ctx, 'sessions'))
           const next = fromStore || fromUrl || ''
@@ -8275,16 +8452,25 @@ window.__ModuleLoader__.load({
             setExternalActiveSid((prev) => (prev === next ? prev : next))
           }
         }
-        syncExternal()
+        let timer = null
+        const updatePolling = () => {
+          if (timer !== null) clearInterval(timer)
+          timer = null
+          if (typeof document !== 'undefined' && document.hidden) return
+          syncExternal()
+          timer = setInterval(syncExternal, 450)
+        }
+        updatePolling()
         window.addEventListener('popstate', syncExternal)
         window.addEventListener('hashchange', syncExternal)
-        const timer = setInterval(syncExternal, 450)
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', updatePolling)
         return () => {
           window.removeEventListener('popstate', syncExternal)
           window.removeEventListener('hashchange', syncExternal)
-          clearInterval(timer)
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', updatePolling)
+          if (timer !== null) clearInterval(timer)
         }
-      }, [props.ctx])
+      }, [props.ctx, tabVisible])
 
       const activeSid = liveMainSessionId || externalActiveSid || fallbackSessionId || ''
       const activeSidRef = useRef(activeSid)
@@ -8316,7 +8502,12 @@ window.__ModuleLoader__.load({
 
       const effectiveWorkspace = sessionCwd || workspaceMatchBySession || ''
 
-      const [graph, setGraph] = useState(null)
+      const view = useMemo(() => {
+        const graphUrl = graphRequestUrl(effectiveWorkspace, activeSid)
+        return { graphUrl, initialGraph: nodeTreeSync.peek(graphUrl), pending: new Map(), visible: false }
+      }, [effectiveWorkspace, activeSid])
+      const [graphSnapshot, setGraph] = useState(null)
+      const graph = graphSnapshot?.view === view ? graphSnapshot.data : view.initialGraph
       const [loading, setLoading] = useState(false)
       const [error, setError] = useState('')
       const [selectedId, setSelectedId] = useState(null)
@@ -8326,7 +8517,10 @@ window.__ModuleLoader__.load({
       const [matchIdx, setMatchIdx] = useState(-1)
 
       // Panorama state: cached session trees + which sessions have their context rails open
-      const [treeCache, setTreeCache] = useState({})
+      const [treeCache, setTreeCache] = useState(() => {
+        const cached = activeSid && nodeTreeSync.peek(treeRequestUrl(activeSid))
+        return cached ? { [activeSid]: cached } : {}
+      })
       const [expandedSessionIds, setExpandedSessionIds] = useState(() => (activeSid ? { [activeSid]: true } : {}))
       const [expandingIds, setExpandingIds] = useState({})
       const [expandedContainers, setExpandedContainers] = useState({})
@@ -8454,14 +8648,14 @@ window.__ModuleLoader__.load({
       const virtualWindowsRef = useRef([])
       const windowOffsetsRef = useRef(windowOffsets)
       const prevRailOffsetsRef = useRef({})
-      const lastFollowedScrollSeqRef = useRef(0)
-      const followOnNextBandForSidRef = useRef(activeSid || '')
+      const manualCameraRef = useRef(false)
+      const currentProjectionRef = useRef(null)
       const followOnEnableRef = useRef(false)
       const svgGradInstanceRef = useRef(null)
       if (!svgGradInstanceRef.current) svgGradInstanceRef.current = nextSvgGradInstanceSeq++
       const wheelAccumRef = useRef({})
-      const graphReqIdRef = useRef(0)
-      const graphAbortRef = useRef(null)
+      const expandedIdsRef = useRef(expandedSessionIds)
+      expandedIdsRef.current = expandedSessionIds
       const didAutoFitKeyRef = useRef('')
       const prevActiveSidRef = useRef(activeSid)
       const liveRefreshTimerRef = useRef(null)
@@ -8515,70 +8709,67 @@ window.__ModuleLoader__.load({
               localStorage.setItem(AUTO_FOLLOW_STORAGE_KEY, next ? '1' : '0')
             }
           } catch {}
-          if (next) followOnEnableRef.current = true
+          if (next) {
+            manualCameraRef.current = false
+            followOnEnableRef.current = true
+          }
           return next
         })
       }, [])
 
-      const fetchSessionTreeData = useCallback(async (sessionId, { silent = false, refresh = false } = {}) => {
-        if (!sessionId) return null
-        if (!silent) {
-          setExpandingIds((prev) => ({ ...prev, [sessionId]: true }))
+      const rendered = useRef(null)
+      rendered.current = { graph, treeCache, error }
+
+      // One consumer per URL and view. A later request owns both the result and
+      // the busy indicator, even when the older fetch ignores AbortSignal.
+      const syncResource = useCallback(async (sessionId, { silent = false, refresh = false, invalidate = false } = {}) => {
+        if (!view.visible || (typeof document !== 'undefined' && document.hidden)) return null
+        const url = sessionId ? treeRequestUrl(sessionId) : view.graphUrl
+        const cached = nodeTreeSync.peek(url)
+        const previous = view.pending.get(url)
+        const promise = nodeTreeSync.load(url, { owner: view, refresh, invalidate })
+        if (previous?.promise === promise) return promise.catch(() => null)
+        const busy = previous?.busy || (!silent && !cached)
+        const task = { promise, busy }
+        view.pending.set(url, task)
+        if (busy && !previous?.busy) {
+          if (sessionId) setExpandingIds((prev) => ({ ...prev, [sessionId]: true }))
+          else setLoading(true)
         }
+        if (!silent && rendered.current.error) setError('')
         try {
-          const url =
-            '/api/dsh-node-tree.session-tree?sessionId=' +
-            encodeURIComponent(sessionId) +
-            (refresh ? '&refresh=1' : '')
-          const data = await fetchJsonWithTimeout(url)
-          setTreeCache((prev) => ({ ...prev, [sessionId]: data }))
+          const data = await promise
+          if (view.pending.get(url) !== task) return null
+          if (sessionId) {
+            if (data !== rendered.current.treeCache[sessionId]) {
+              setTreeCache((prev) => prev[sessionId] === data ? prev : { ...prev, [sessionId]: data })
+            }
+          } else if (data !== rendered.current.graph) {
+            setGraph({ view, data })
+          }
           return data
         } catch (err) {
-          if (!silent) {
-            setError(`读取会话上下文树失败：${err instanceof Error ? err.message : String(err)}`)
+          if (view.pending.get(url) === task && err?.name !== 'AbortError' && !silent && (!cached || refresh)) {
+            const reason = err instanceof Error ? err.message : String(err)
+            setError(sessionId ? `读取会话上下文树失败：${reason}` : reason)
           }
           return null
         } finally {
-          if (!silent) {
-            setExpandingIds((prev) => {
+          if (view.pending.get(url) === task) {
+            view.pending.delete(url)
+            if (busy && !sessionId) setLoading(false)
+            if (busy && sessionId) setExpandingIds((prev) => {
               const next = { ...prev }
               delete next[sessionId]
               return next
             })
           }
         }
-      }, [])
+      }, [view])
 
-      const loadGraph = useCallback(async (refresh = false, { silent = false } = {}) => {
-        if (graphAbortRef.current) {
-          try { graphAbortRef.current.abort() } catch {}
-        }
-        const ctrl = new AbortController()
-        graphAbortRef.current = ctrl
-        const reqId = ++graphReqIdRef.current
-
-        if (!silent) setLoading(true)
-        setError('')
-        try {
-          const params = new URLSearchParams()
-          if (effectiveWorkspace) params.set('workspace', effectiveWorkspace)
-          if (activeSid) params.set('activeSessionId', activeSid)
-          if (refresh) params.set('refresh', '1')
-          const qs = params.toString()
-          const data = await fetchJsonWithTimeout('/api/dsh-node-tree.graph' + (qs ? `?${qs}` : ''), {
-            signal: ctrl.signal,
-          })
-          if (reqId !== graphReqIdRef.current) return
-          setGraph(data)
-        } catch (err) {
-          if (err?.name === 'AbortError' || reqId !== graphReqIdRef.current) return
-          if (!silent) setError(err instanceof Error ? err.message : String(err))
-        } finally {
-          if (reqId === graphReqIdRef.current && !silent) {
-            setLoading(false)
-          }
-        }
-      }, [effectiveWorkspace, activeSid])
+      const fetchSessionTreeData = useCallback((sessionId, opts) =>
+        sessionId ? syncResource(sessionId, opts) : Promise.resolve(null), [syncResource])
+      const loadGraph = useCallback((refresh = false) => syncResource(null, { refresh }), [syncResource])
 
       // Strictly follow left-side active session switches (never hoist order, only center window & expand active rail)
       useEffect(() => {
@@ -8588,8 +8779,7 @@ window.__ModuleLoader__.load({
         setSelectedId(null)
         setDetailOpenId(null)
         setViewportState({ visibleItems: [], anchorItem: null, scrollSeq: 0 })
-        lastFollowedScrollSeqRef.current = 0
-        followOnNextBandForSidRef.current = activeSid || ''
+        manualCameraRef.current = false
         setChatHoverTarget(null)
         if (sidChanged) {
           setExpandedContainers({})
@@ -8606,16 +8796,48 @@ window.__ModuleLoader__.load({
         } else {
           setDomLivePlacements([])
         }
-        loadGraph(sidChanged)
-        if (activeSid) {
-          fetchSessionTreeData(activeSid, { refresh: true })
+        if (sidChanged) {
+          const cached = activeSid && nodeTreeSync.peek(treeRequestUrl(activeSid))
+          setTreeCache(cached ? { [activeSid]: cached } : {})
+          expandedIdsRef.current = activeSid ? { [activeSid]: true } : {}
+          if (!activeSid) setExpandedSessionIds({})
         }
-        return () => {
-          if (graphAbortRef.current) {
-            try { graphAbortRef.current.abort() } catch {}
+        setError('')
+      }, [activeSid, effectiveWorkspace])
+
+      // Keep-mounted tabs and background pages do not poll or revalidate. Resume
+      // once with conditional GETs, without resetting camera, selection or rails.
+      useEffect(() => {
+        const pause = () => {
+          view.visible = false
+          const hadBusy = [...view.pending.values()].some((task) => task.busy)
+          view.pending.clear()
+          nodeTreeSync.release(view)
+          if (hadBusy) {
+            setLoading(false)
+            setExpandingIds({})
           }
         }
-      }, [activeSid, effectiveWorkspace, loadGraph, fetchSessionTreeData])
+        const updateVisibility = () => {
+          if (!tabVisible || (typeof document !== 'undefined' && document.hidden)) {
+            pause()
+            return
+          }
+          if (view.visible) return
+          view.visible = true
+          loadGraph()
+          if (activeSid) fetchSessionTreeData(activeSid)
+          for (const sid of Object.keys(expandedIdsRef.current)) {
+            if (sid !== activeSid && expandedIdsRef.current[sid]) fetchSessionTreeData(sid, { silent: true })
+          }
+        }
+        updateVisibility()
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', updateVisibility)
+        return () => {
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', updateVisibility)
+          pause()
+        }
+      }, [view, tabVisible, activeSid, loadGraph, fetchSessionTreeData])
 
       // Build active expandedTrees map (only sessions explicitly expanded + live DOM tail merge for activeSid)
       const expandedTreesForLayout = useMemo(() => {
@@ -8773,6 +8995,17 @@ window.__ModuleLoader__.load({
         let hoverRaf = null
         let pendingHoverEvent = null
         let pendingChatScroll = false
+        let clickedY = null
+        let cachedRoot = null
+        let cachedAnchors = null
+        const takeCamera = (e) => {
+          if (e.target?.closest?.('.nt-root') && canvasRef.current?.parentElement?.contains(e.target)) {
+            manualCameraRef.current = true
+          }
+        }
+        document.addEventListener('mousedown', takeCamera, true)
+        document.addEventListener('pointerdown', takeCamera, true)
+        document.addEventListener('wheel', takeCamera, { passive: true, capture: true })
 
         const descriptorSig = (d) => {
           if (!d) return ''
@@ -8809,10 +9042,17 @@ window.__ModuleLoader__.load({
           if (lastDocPointerRef.current.active) {
             sampleChatHoverAtPoint(lastDocPointerRef.current.x, lastDocPointerRef.current.y)
           }
-          const els = queryViewportChatElements()
+          let bounds = getChatViewportBounds()
+          const root = bounds.scroller || document
+          if (root !== cachedRoot || !cachedAnchors) {
+            cachedRoot = root
+            cachedAnchors = queryViewportChatElements(root)
+          }
+          const els = cachedAnchors
+          if (!bounds.scroller && els.length) bounds = getChatViewportBounds(els)
+          const { viewTop, viewBottom } = bounds
+          const readingCenter = clickedY ?? bounds.readingCenter
           if (!els.length) return
-          const bounds = getChatViewportBounds(els)
-          const { viewTop, viewBottom, readingCenter } = bounds
 
           const rawVisibleRecords = []
           for (const el of els) {
@@ -8820,7 +9060,7 @@ window.__ModuleLoader__.load({
             if (r.height <= 0) continue
             const fr = computeElementViewportFractions(r, viewTop, viewBottom)
             if (!fr.visible) continue
-            const desc = extractChatElementDescriptor(el, bounds)
+            const desc = extractChatElementDescriptor(el, bounds, readingCenter, r)
             if (!desc) continue
             desc.startFrac = fr.startFrac
             desc.endFrac = fr.endFrac
@@ -8853,11 +9093,13 @@ window.__ModuleLoader__.load({
           }
 
           if (!visibleItems.length) return
+          const projection = currentProjectionRef.current
           const nextSig = `${descriptorSig(bestItem)}##${visibleItems.map(descriptorSig).join(';;')}`
           setViewportState((prev) => {
             const nextScrollSeq = isScrollDriven ? (prev.scrollSeq || 0) + 1 : (prev.scrollSeq || 0)
             if (prev._sig === nextSig && nextScrollSeq === (prev.scrollSeq || 0)) return prev
-            return { visibleItems, anchorItem: bestItem, _sig: nextSig, scrollSeq: nextScrollSeq }
+            const revision = projectionRevision(prev.revision, visibleItems, bestItem, projection, activeSid)
+            return { visibleItems, anchorItem: bestItem, _sig: nextSig, scrollSeq: nextScrollSeq, revision }
           })
         }
 
@@ -8905,6 +9147,7 @@ window.__ModuleLoader__.load({
             lastDocPointerRef.current = { x: e.clientX, y: e.clientY, active: true }
           }
           if (e && e.target && isInsideNodeTreePanel(e.target)) return
+          onChatScrollCapture(e)
           scheduleHoverSample(e)
         }
 
@@ -8915,11 +9158,12 @@ window.__ModuleLoader__.load({
 
         const onChatScrollCapture = (e) => {
           if (e && e.target && isInsideNodeTreePanel(e.target)) return
+          if (!e.target?.closest?.('[data-conversation-scroll]') || dragRef.current) return
+          clickedY = e.type === 'click' && e.detail ? e.clientY : null
+          manualCameraRef.current = false
+          if (Object.keys(windowOffsetsRef.current).length) setWindowOffsets(prev => releaseChatRailOffsets(prev, activeSid))
           pendingChatScroll = true
           scheduleViewportHighlight()
-          if (lastDocPointerRef.current.active) {
-            scheduleHoverSample()
-          }
         }
 
         const onWindowResize = () => {
@@ -8946,14 +9190,17 @@ window.__ModuleLoader__.load({
           }, delay)
         }
 
+        let expandSettleTimer = null
         const onChatClickCapture = (e) => {
           if (!e || !e.target || isInsideNodeTreePanel(e.target)) return
+          onChatScrollCapture(e)
           const btn = e.target.closest?.(
             'button[aria-expanded], [data-process-activity], [data-turn-process], [data-chat-group-key] button, [data-disclosure-header]',
           )
           if (btn) {
             scheduleExpandSync(90)
-            setTimeout(() => syncExpandedFromChatDom(), 380)
+            clearTimeout(expandSettleTimer)
+            expandSettleTimer = setTimeout(() => syncExpandedFromChatDom(), 380)
           }
         }
         document.addEventListener('click', onChatClickCapture, true)
@@ -8963,7 +9210,12 @@ window.__ModuleLoader__.load({
             let relevant = false
             let expandAttrChanged = false
             for (const m of mutations) {
-              if (m.target && isInsideNodeTreePanel(m.target)) continue
+              const host = m.target?.nodeType === 3 ? m.target.parentElement : m.target
+              if (isInsideNodeTreePanel(host)) continue
+              if (host?.closest?.('[data-conversation-scroll]')) {
+                if (m.type !== 'characterData') cachedAnchors = null
+                scheduleViewportHighlight()
+              }
               if (
                 m.type === 'attributes' &&
                 (m.attributeName === 'aria-expanded' ||
@@ -8995,19 +9247,22 @@ window.__ModuleLoader__.load({
               scheduleExpandSync(80)
             }
             if (!relevant) return
+            cachedAnchors = null
+            scheduleViewportHighlight()
             if (liveRefreshTimerRef.current) clearTimeout(liveRefreshTimerRef.current)
             liveRefreshTimerRef.current = setTimeout(() => {
               setDomLivePlacements(scanLiveChatDomPlacements(activeSid))
-              updateViewportHighlight()
+              scheduleViewportHighlight()
               syncExpandedFromChatDom()
-              fetchSessionTreeData(activeSid, { silent: true, refresh: true })
+              fetchSessionTreeData(activeSid, { silent: true })
             }, 600)
           })
           observer.observe(document.body, {
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ['aria-expanded', 'data-open', 'data-turn-process-hidden', 'data-group-expanded-mode', 'hidden'],
+            characterData: true,
+            attributeFilter: ['data-context-block', 'data-placement-id', 'data-window-placeholder', 'data-chat-turn', 'aria-expanded', 'data-open', 'data-turn-process-hidden', 'data-group-expanded-mode', 'hidden'],
           })
         }
 
@@ -9015,6 +9270,9 @@ window.__ModuleLoader__.load({
         scheduleExpandSync(260)
 
         return () => {
+          document.removeEventListener('mousedown', takeCamera, true)
+          document.removeEventListener('pointerdown', takeCamera, true)
+          document.removeEventListener('wheel', takeCamera, true)
           document.removeEventListener('scroll', onChatScrollCapture, true)
           document.removeEventListener('wheel', onWheelHoverCapture, true)
           document.removeEventListener('pointermove', onPointerMoveCapture, true)
@@ -9027,6 +9285,7 @@ window.__ModuleLoader__.load({
           if (scrollRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(scrollRaf)
           if (hoverRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(hoverRaf)
           if (observer) observer.disconnect()
+          clearTimeout(expandSettleTimer)
           if (expandSyncTimer) clearTimeout(expandSyncTimer)
           if (liveRefreshTimerRef.current) {
             clearTimeout(liveRefreshTimerRef.current)
@@ -9124,14 +9383,14 @@ window.__ModuleLoader__.load({
         expandedWindowGroups,
         expandedSessionChildren,
         collapsedSessionChildren,
-        viewportState,
+        viewportState.revision,
         dynamicRailWindowPx,
         tokenHeightCfg,
         itemGap,
       ])
 
       virtualWindowsRef.current = layout.virtualWindows
-      if (Array.isArray(layout.projectionPlans)) {
+      if (currentProjectionRef.current !== layout && Array.isArray(layout.projectionPlans)) {
         const nextPrev = { ...prevRailOffsetsRef.current }
         for (const plan of layout.projectionPlans) {
           if (plan && plan.groupKey && plan.isWindowed && !plan.isExpandedAll && Number.isFinite(plan.windowStart)) {
@@ -9140,6 +9399,7 @@ window.__ModuleLoader__.load({
         }
         prevRailOffsetsRef.current = nextPrev
       }
+      currentProjectionRef.current = layout
 
       // 3-tier precision spatial feedback:
       //   1. viewportVisibleFractions -> sub-element height-proportion [startFrac..endFrac] precision cursor band (rx=0, padFlow=0)
@@ -9268,25 +9528,10 @@ window.__ModuleLoader__.load({
 
       // Auto-follow left-pane chat scroll (and initial session-switch viewport band) without fighting right-pane pan/zoom
       useEffect(() => {
-        const scrollSeq = viewportState.scrollSeq || 0
-        if (!autoFollow) {
-          lastFollowedScrollSeqRef.current = scrollSeq
-          followOnEnableRef.current = false
-          return
-        }
-        if (dragRef.current) return
-        if (!viewportBands.length) return
-
-        const hasNewChatScroll = scrollSeq > lastFollowedScrollSeqRef.current
-        const needsSessionInitialFollow = Boolean(activeSid && followOnNextBandForSidRef.current === activeSid)
-        const needsEnableFollow = Boolean(followOnEnableRef.current)
-        if (!hasNewChatScroll && !needsSessionInitialFollow && !needsEnableFollow) return
-
-        lastFollowedScrollSeqRef.current = scrollSeq
-        if (needsSessionInitialFollow) followOnNextBandForSidRef.current = ''
-        if (needsEnableFollow) followOnEnableRef.current = false
-
-        focusViewportBands(false)
+        if (!shouldFollowChat(autoFollow, dragRef.current, manualCameraRef.current) || !viewportBands.length) return
+        const force = followOnEnableRef.current
+        followOnEnableRef.current = false
+        focusViewportBands(force)
       }, [autoFollow, viewportBands, viewportState.scrollSeq, activeSid, layoutDir, focusViewportBands])
 
       // Search matching across all sessions, placements, runs & container children
@@ -9357,13 +9602,19 @@ window.__ModuleLoader__.load({
             delete next[sessionId]
             return next
           })
+          setTreeCache((prev) => {
+            if (!prev[sessionId]) return prev
+            const next = { ...prev }
+            delete next[sessionId]
+            return next
+          })
           return
         }
         setExpandedSessionIds((prev) => ({ ...prev, [sessionId]: true }))
-        if (!treeCache[sessionId] && !expandingIds[sessionId]) {
-          await fetchSessionTreeData(sessionId)
-        }
-      }, [expandedSessionIds, treeCache, expandingIds, fetchSessionTreeData])
+        const cached = nodeTreeSync.peek(treeRequestUrl(sessionId))
+        if (cached) setTreeCache((prev) => ({ ...prev, [sessionId]: cached }))
+        await fetchSessionTreeData(sessionId)
+      }, [expandedSessionIds, fetchSessionTreeData])
 
       const toggleSessionChildren = useCallback((sessionId, currentlyOpen) => {
         if (!sessionId) return
@@ -9438,11 +9689,11 @@ window.__ModuleLoader__.load({
       const onCanvasMouseMove = useCallback((e) => {
         if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return
         lastCanvasPointerRef.current = { clientX: e.clientX, clientY: e.clientY, inside: true }
-        if (canvasHoverRafRef.current) return
+        if (dragRef.current || canvasHoverRafRef.current != null) return
         const run = () => {
           canvasHoverRafRef.current = null
           const pt = lastCanvasPointerRef.current
-          if (!pt.inside) return
+          if (!pt.inside || dragRef.current) return
           syncCanvasHoverAtClientPoint(pt.clientX, pt.clientY, false)
         }
         if (typeof requestAnimationFrame === 'function') {
@@ -9464,16 +9715,51 @@ window.__ModuleLoader__.load({
 
       // Keep right-canvas hover target & proportional triangle synced if zoom/pan/auto-follow moves canvas under a stationary cursor
       useEffect(() => {
-        if (!lastCanvasPointerRef.current.inside) return
-        const { clientX, clientY } = lastCanvasPointerRef.current
-        const raf = typeof requestAnimationFrame === 'function'
-          ? requestAnimationFrame(() => syncCanvasHoverAtClientPoint(clientX, clientY, true))
-          : null
-        if (!raf) syncCanvasHoverAtClientPoint(clientX, clientY, true)
-        return () => {
-          if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+        if (grabbing || !lastCanvasPointerRef.current.inside) return
+        const sample = () => {
+          const pt = lastCanvasPointerRef.current
+          if (pt.inside && !dragRef.current) syncCanvasHoverAtClientPoint(pt.clientX, pt.clientY, true)
         }
-      }, [cam, layout, syncCanvasHoverAtClientPoint])
+        const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(sample) : null
+        if (raf == null) sample()
+        return () => {
+          if (raf != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+        }
+      }, [cam, layout, grabbing, syncCanvasHoverAtClientPoint])
+
+      // Compose all wheel deltas (including changing anchors), but commit at most one camera
+      // and one rail update per frame. Keep pending values separate from React's last render.
+      const inputRef = useRef({ raf: null, cam: null, rail: null, rect: null })
+      const flushInput = useCallback(() => {
+        const pending = inputRef.current
+        if (pending.raf != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pending.raf)
+        const { cam: next, rail } = pending
+        inputRef.current = { raf: null, cam: null, rail: null, rect: null }
+        if (next) {
+          camRef.current = next
+          setCam(next)
+        }
+        if (rail) {
+          const { groupKey, offset } = rail
+          setWindowOffsets((prev) => prev[groupKey] === offset ? prev : { ...prev, [groupKey]: offset })
+        }
+      }, [])
+      const scheduleInput = useCallback(() => {
+        const pending = inputRef.current
+        if (pending.raf != null) return
+        if (typeof requestAnimationFrame !== 'function') return flushInput()
+        pending.raf = requestAnimationFrame(() => {
+          pending.raf = null
+          if (pending === inputRef.current) flushInput()
+        })
+      }, [flushInput])
+      useEffect(() => () => {
+        const { raf } = inputRef.current
+        if (raf != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+        inputRef.current = { raf: null, cam: null, rail: null, rect: null }
+        dragRef.current = null
+        setGrabbing(false)
+      }, [activeSid, layoutDir])
 
       // Intent-Tree interaction feel:
       // - Wheel ALWAYS zooms the canvas smoothly around the mouse pointer (never hijacked for rail scrolling!)
@@ -9488,26 +9774,27 @@ window.__ModuleLoader__.load({
           if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
             lastCanvasPointerRef.current = { clientX: e.clientX, clientY: e.clientY, inside: true }
           }
-          const rect = el.getBoundingClientRect()
+          const rawDelta = e.deltaY || e.deltaX
+          if (!rawDelta) return
+          const pending = inputRef.current
+          const rect = pending.rect ||= el.getBoundingClientRect()
           const mx = Number.isFinite(e.clientX) ? e.clientX - (rect?.left || 0) : 0
           const my = Number.isFinite(e.clientY) ? e.clientY - (rect?.top || 0) : 0
-          const rawDelta = e.deltaY !== 0 ? e.deltaY : (e.deltaX || 0)
-          if (rawDelta === 0) return
-          const clampedDelta = Math.max(-200, Math.min(200, rawDelta))
-          const factor = Math.exp(-clampedDelta * 0.0016)
-          setCam((prev) => {
-            const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.zoom * factor))
-            const scale = nextZoom / prev.zoom
-            return {
-              zoom: nextZoom,
-              x: mx - (mx - prev.x) * scale,
-              y: my - (my - prev.y) * scale,
-            }
-          })
+          const pixels = rawDelta * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1)
+          const factor = Math.exp(-Math.max(-200, Math.min(200, pixels)) * 0.0016)
+          const prev = pending.cam || camRef.current
+          const next = zoomCameraAt(prev, mx, my, factor)
+          const drag = dragRef.current
+          if (drag?.mode === 'pan') {
+            drag.panX += next.x - prev.x
+            drag.panY += next.y - prev.y
+          }
+          pending.cam = next
+          scheduleInput()
         }
         el.addEventListener('wheel', onWheel, { passive: false })
         return () => el.removeEventListener('wheel', onWheel)
-      }, [stopAnim])
+      }, [stopAnim, scheduleInput])
 
       const findWindowedTargetForPointer = useCallback((e) => {
         const wins = virtualWindowsRef.current || []
@@ -9563,6 +9850,10 @@ window.__ModuleLoader__.load({
           return
         }
 
+        // A fresh press starts a new gesture; only suppress the click synthesized by the last drag.
+        suppressClickRef.current = false
+        suppressClickUntilRef.current = 0
+        if (inputRef.current.cam) flushInput()
         // Check if pressing on a windowed rail / virtual window -> touch-like drag to scroll windowOffsets!
         const hitWin = findWindowedTargetForPointer(e)
         if (hitWin) {
@@ -9624,8 +9915,8 @@ window.__ModuleLoader__.load({
           suppressClickUntilRef.current = Date.now() + 400
           setGrabbing(true)
         }
+        if (!d.moved) return
         if (d.mode === 'rail') {
-          if (!d.moved) return
           const flowDelta = d.kind === 'rail'
             ? (d.direction === 'tb' ? dy : dx)
             : (d.direction === 'tb' ? dx : dy)
@@ -9639,19 +9930,19 @@ window.__ModuleLoader__.load({
           })
           if (nextOffset !== d.lastOffset) {
             d.lastOffset = nextOffset
-            setWindowOffsets((prev) => {
-              if (prev[d.groupKey] === nextOffset) return prev
-              return { ...prev, [d.groupKey]: nextOffset }
-            })
+            inputRef.current.rail = { groupKey: d.groupKey, offset: nextOffset }
+            scheduleInput()
           }
           return
         }
-        setCam((prev) => ({ ...prev, x: d.panX + dx, y: d.panY + dy }))
-      }, [])
+        inputRef.current.cam = { ...(inputRef.current.cam || camRef.current), x: d.panX + dx, y: d.panY + dy }
+        scheduleInput()
+      }, [scheduleInput])
 
       const handlePointerDragEnd = useCallback(() => {
         const d = dragRef.current
         if (!d) return
+        flushInput()
         dragRef.current = null
         setGrabbing(false)
         if (d.moved) {
@@ -9663,15 +9954,17 @@ window.__ModuleLoader__.load({
           setSelectedId(null)
           setDetailOpenId(null)
         }
-      }, [])
+      }, [flushInput])
 
       useEffect(() => {
         if (typeof window === 'undefined') return
         window.addEventListener('mousemove', handlePointerDragMove)
         window.addEventListener('mouseup', handlePointerDragEnd)
+        window.addEventListener('blur', handlePointerDragEnd)
         return () => {
           window.removeEventListener('mousemove', handlePointerDragMove)
           window.removeEventListener('mouseup', handlePointerDragEnd)
+          window.removeEventListener('blur', handlePointerDragEnd)
         }
       }, [handlePointerDragMove, handlePointerDragEnd])
 
@@ -9696,14 +9989,8 @@ window.__ModuleLoader__.load({
         const rect = el.getBoundingClientRect()
         const cx = rect.width / 2
         const cy = rect.height / 2
-        const prev = camRef.current
-        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.zoom * factor))
-        const scale = nextZoom / prev.zoom
-        animateCameraTo({
-          zoom: nextZoom,
-          x: cx - (cx - prev.x) * scale,
-          y: cy - (cy - prev.y) * scale,
-        }, 160)
+        if (inputRef.current.cam) flushInput()
+        animateCameraTo(zoomCameraAt(camRef.current, cx, cy, factor), 160)
       }
 
       const openSession = (sid) => {
@@ -10045,7 +10332,7 @@ window.__ModuleLoader__.load({
           if (resp.ok && data && data.ok !== false) {
             const targetRevision = data.state?.revision
             // Refresh right-side tree in background so we never block center chat jump & stabilization
-            void fetchSessionTreeData(sessionId, { silent: true, refresh: true }).finally(() => {
+            void fetchSessionTreeData(sessionId, { silent: true, refresh: true, invalidate: true }).finally(() => {
               setSelectedBranchTipBySession((prev) => {
                 if (!prev[sessionId]) return prev
                 const next = { ...prev }
@@ -11649,6 +11936,14 @@ window.__ModuleLoader__.load({
       /* ====================================================================
          RENDER PANORAMA TOOLBAR + SCENE + OVERLAYS
          ==================================================================== */
+      const sceneView = computeSceneViewport(cam, canvasSize)
+      const scene = useMemo(() => cullScene(layout, sceneView), [
+        layout, sceneView?.minX, sceneView?.minY, sceneView?.maxX, sceneView?.maxY,
+      ])
+      const atomLayer = useMemo(() => h('g', { className: 'nt-layer-atoms' }, scene.atoms.map(renderContextAtom)), [
+        scene, layout, layoutDir, itemGap, dark, hoveredId, chatHoveredNodeId, lineageSet, hasSearch, matchIdSet,
+        activeSid, viewportVisibleNodeIds, jumpToContainerChild, toggleContainerExpand, switchBranchAndJump, jumpToChatForPlacement,
+      ])
       const currentWsVal = graph?.workspace || effectiveWorkspace || ''
       const wsDisplayName = graph?.root?.title || (currentWsVal ? currentWsVal.split('/').filter(Boolean).pop() : '') || '当前工作区'
       const st = graph?.stats || {}
@@ -11787,8 +12082,8 @@ window.__ModuleLoader__.load({
             // SINGLE UNIFIED WORLD-COORDINATE CANVAS <svg>:
             // Viewport bands + compression bays + 1px hairline baselines/edges + ALL context atoms + gold group spines
             h('svg', { className: 'nt-canvas-svg', 'data-nt-unified-svg': '1' },
-              (layout.groupSpines || []).length > 0 && h('defs', null,
-                (layout.groupSpines || []).map((spine, idx) => {
+              scene.groupSpines.length > 0 && h('defs', null,
+                scene.groupSpines.map((spine, idx) => {
                   const gradId = `nt-gold-spine-grad-${svgGradInstanceRef.current}-${idx}-${spine.nestDepth}`
                   const isSpineHi = hoveredId === spine.nodeId
                   const stops = getGoldSpineGradientStops(spine.nestDepth, dark, isSpineHi)
@@ -11821,6 +12116,7 @@ window.__ModuleLoader__.load({
                   const y1 = band.y
                   const x2 = band.x + band.w
                   const y2 = band.y + band.h
+                  if (!sceneIntersects(sceneView, x1, y1, x2, y2)) return null
                   const tick = Math.min(2.5, (isTB ? band.h : band.w) / 2)
                   return h('g', { key: band.id, className: 'nt-vp-band', 'data-vp-start-frac': band.startFrac, 'data-vp-end-frac': band.endFrac },
                     h('rect', {
@@ -11830,7 +12126,8 @@ window.__ModuleLoader__.load({
                       height: band.h,
                       rx: 0,
                       fill: 'var(--nt-vp-band-bg)',
-                      stroke: 'none',
+                      stroke: 'var(--nt-vp-band-stroke)',
+                      vectorEffect: 'non-scaling-stroke',
                     }),
                     isTB
                       ? [
@@ -11871,7 +12168,7 @@ window.__ModuleLoader__.load({
 
               // Layer 2: Subtle recessed provenance side-bay trays (closed dashed enclosures under Σ)
               h('g', { className: 'nt-layer-bays', pointerEvents: 'none' },
-                layout.compressionBays.map((bay) =>
+                scene.compressionBays.map((bay) =>
                   bay.direction === 'lr'
                     ? h('rect', {
                         key: bay.id,
@@ -11902,7 +12199,7 @@ window.__ModuleLoader__.load({
 
               // Layer 3: Hairline 1px track baselines + bypass hops + provenance bows + session lineage spines
               h('g', { className: 'nt-layer-edges', pointerEvents: 'none' },
-                layout.edges.map((edge) => {
+                scene.edges.map((edge) => {
                   const a = layout.byId.get(edge.source)
                   const b = layout.byId.get(edge.target)
                   if (!a || !b) return null
@@ -11947,15 +12244,13 @@ window.__ModuleLoader__.load({
                 }),
               ),
 
-              // Layer 4: ALL context atoms in exact shared world coordinates (ZERO DOM wrappers!)
-              h('g', { className: 'nt-layer-atoms' },
-                layout.nodes.filter(isTickLikeNode).map(renderContextAtom),
-              ),
+              // Layer 4: Visible context atoms in exact shared world coordinates.
+              atomLayer,
 
               // Layer 5: Same-baseline (railY in LR / railX in TB) Overlaid Gradient Gold Spines
               // Painted outer -> inner as solid non-zero-bbox <rect fill="url(#...)"> (immune to Chromium 0-height <line> filter/gradient disappearance!)
-              (layout.groupSpines || []).length > 0 && h('g', { className: 'nt-layer-spines' },
-                (layout.groupSpines || []).map((spine, idx) => {
+              scene.groupSpines.length > 0 && h('g', { className: 'nt-layer-spines' },
+                scene.groupSpines.map((spine, idx) => {
                   const gradId = `nt-gold-spine-grad-${svgGradInstanceRef.current}-${idx}-${spine.nestDepth}`
                   const isSpineHovered = hoveredId === spine.nodeId
                   const isSpineHi = isSpineHovered
@@ -12054,11 +12349,11 @@ window.__ModuleLoader__.load({
                 const isTB = layoutDir === 'tb'
                 const canvasHoverBox = hoveredId ? resolveFocusBoxForId(hoveredId) : null
                 const chatHoverBox = !canvasHoverBox && chatHoveredNodeId ? resolveFocusBoxForId(chatHoveredNodeId) : null
-                const activeHoverBox = canvasHoverBox || chatHoverBox
-                const hoverSource = canvasHoverBox ? 'canvas' : (chatHoverBox ? 'chat' : null)
+                const activeHoverBox = canvasHoverBox || chatHoverBox || (readingAnchorNodeId && resolveFocusBoxForId(readingAnchorNodeId))
+                const hoverSource = canvasHoverBox ? 'canvas' : (chatHoverBox ? 'chat' : 'reading')
                 if (!activeHoverBox) return null
 
-                let ptrFrac = 0.5
+                let ptrFrac = viewportState.anchorItem?.pointerFrac ?? 0.5
                 if (hoverSource === 'canvas' && canvasHoverWorld) {
                   const start = isTB ? activeHoverBox.top : activeHoverBox.left
                   const span = isTB ? activeHoverBox.h : activeHoverBox.w
@@ -12096,7 +12391,7 @@ window.__ModuleLoader__.load({
               })(),
             ),
             // HTML DOM layer: ONLY workspace / session capsules & anchor controls (zero context ticks!)
-            layout.nodes.filter((n) => !isTickLikeNode(n)).map(renderHtmlNodeCard),
+            scene.cards.map(renderHtmlNodeCard),
             // Floating collapse pills for expanded rails
             (layout.expandedRailBadges || []).map((badge) => {
               const anchor = layout.byId.get(badge.anchorNodeId)
@@ -12105,6 +12400,7 @@ window.__ModuleLoader__.load({
               const posStyle = isTB
                 ? { left: (anchor.railX ?? anchor.x) + Math.max(24, (anchor.w || 18) + 12), top: anchor.y }
                 : { left: anchor.x, top: (anchor.railY ?? anchor.y) + 14 }
+              if (!sceneIntersects(sceneView, posStyle.left - 24, posStyle.top - 20, posStyle.left + 112, posStyle.top + 10)) return null
               return h('button', {
                 key: `collapse::${badge.groupKey}`,
                 type: 'button',
@@ -12338,6 +12634,7 @@ window.__ModuleLoader__.load({
         checkLayoutNoOverlap,
         computeLineageSet,
         deriveClustersFromGraph,
+        releaseChatRailOffsets, shouldFollowChat, projectionRevision, queryViewportChatElements,
         inferDomElementKind,
         isAuxiliaryDomElement,
         scanLiveChatDomPlacements,
@@ -12375,12 +12672,18 @@ window.__ModuleLoader__.load({
         findMountedChatTargetForPlacement,
         findPlaceholderChatTargetForPlacement,
         captureChatFlowDomSignature,
+        createNodeTreeSync,
+        graphRequestUrl,
+        treeRequestUrl,
         readNativeHistoryLoadState,
         createJumpCoordinator,
         waitForChatTargetMounted,
         scrollAndStabilizeChatElement,
         pruneSupersededViewportElements,
         computeRailDragOffset,
+        computeSceneViewport,
+        cullScene,
+        zoomCameraAt,
         GOLD_SPINE_STROKE_WIDTH,
         getGoldSpineGradientStops,
         computeTooltipPosition,
@@ -12485,6 +12788,7 @@ window.__ModuleLoader__.load({
               if (typeof d === 'function') d()
             } catch {}
           }
+          nodeTreeSync.clear()
           if (styleEl && styleEl.parentNode) {
             styleEl.parentNode.removeChild(styleEl)
           }
