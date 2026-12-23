@@ -1188,6 +1188,13 @@ window.__ModuleLoader__.load({
       return String(a?.id ?? '').localeCompare(String(b?.id ?? ''))
     }
 
+    function compareUpdatedDesc(a, b) {
+      const ta = Number(a?.updatedAt ?? a?.createdAt ?? a?.mtimeMs ?? 0) || 0
+      const tb = Number(b?.updatedAt ?? b?.createdAt ?? b?.mtimeMs ?? 0) || 0
+      if (ta !== tb) return tb - ta
+      return compareCreatedDesc(a, b)
+    }
+
     function normalizedRunBucket(p) {
       if (!p) return null
       if (p.omitted || p.isCursor || isCompressionPlacement(p) || isGroupPlacement(p)) return null
@@ -1335,9 +1342,9 @@ window.__ModuleLoader__.load({
         sessionChildren.get(pId).push(n)
       }
 
-      // STRICT reverse-chronological ordering (newest createdAt first) at EVERY session level — NEVER hoist active session to top!
-      for (const kids of sessionChildren.values()) {
-        kids.sort(compareCreatedDesc)
+      // Main sessions follow latest activity (updatedAt desc, matching DSH sidebar); subagents keep createdAt desc (spawn order)
+      for (const [pId, kids] of sessionChildren.entries()) {
+        kids.sort(pId === rootData.id ? compareUpdatedDesc : compareCreatedDesc)
       }
 
       // Compute ancestor chain of activeSessionId (used ONLY to default-open ancestor lineage & center virtual windows)
@@ -12570,6 +12577,27 @@ window.__ModuleLoader__.load({
   z-index: 7;
 }
 
+.nt-void-reset-hint {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 6;
+  pointer-events: none;
+  user-select: none;
+  padding: 7px 15px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--nt-text-sub);
+  background: var(--nt-card-bg);
+  border: 1px dashed var(--nt-card-border);
+  box-shadow: var(--nt-shadow);
+  opacity: 0.88;
+  white-space: nowrap;
+}
+
 .nt-controls .nt-btn {
   height: 24px;
   padding: 0 7px;
@@ -13360,6 +13388,34 @@ window.__ModuleLoader__.load({
 
       const browserRunningKey = useSessionsSafe((state) => extractRunningSessionIdsFromStore(state).join('\u0001')) || ''
 
+      // Track live session updatedAt timestamps from DSH store so replying to a session immediately lifts it to newest in NodeTree
+      const liveSessionUpdatedKey = useSessionsSafe((state) => {
+        const byId = state?.byId
+        if (!byId || typeof byId !== 'object') return ''
+        const parts = []
+        for (const row of Object.values(byId)) {
+          if (!row || !row.id) continue
+          const rawTs = row.updatedAt ?? row.lastActivityAt ?? 0
+          const ts = typeof rawTs === 'string' ? Date.parse(rawTs) : Number(rawTs)
+          if (Number.isFinite(ts) && ts > 0) parts.push(`${row.id}=${Math.round(ts)}`)
+        }
+        parts.sort()
+        return parts.join('|')
+      }) || ''
+
+      const liveUpdatedAtById = useMemo(() => {
+        const map = new Map()
+        if (!liveSessionUpdatedKey) return map
+        for (const part of liveSessionUpdatedKey.split('|')) {
+          const eq = part.lastIndexOf('=')
+          if (eq <= 0) continue
+          const sid = part.slice(0, eq)
+          const ts = Number(part.slice(eq + 1))
+          if (sid && Number.isFinite(ts) && ts > 0) map.set(sid, ts)
+        }
+        return map
+      }, [liveSessionUpdatedKey])
+
       const emptyWorkspacesRef = useRef([])
       const storeWorkspaces = useWorkspacesSafe((state) => (Array.isArray(state?.items) ? state.items : emptyWorkspacesRef.current)) || emptyWorkspacesRef.current
 
@@ -13622,7 +13678,9 @@ window.__ModuleLoader__.load({
             if (!parentChildrenMap.has(pKey)) parentChildrenMap.set(pKey, [])
             parentChildrenMap.get(pKey).push(n)
           }
-          for (const list of parentChildrenMap.values()) list.sort(compareCreatedDesc)
+          for (const [pKey, list] of parentChildrenMap.entries()) {
+            list.sort(pKey === 'WORKSPACE_ROOT' ? compareUpdatedDesc : compareCreatedDesc)
+          }
           const chainToEnsure = [sid, ...ancestors]
           setWindowOffsets((prev) => {
             let next = null
@@ -14516,6 +14574,22 @@ window.__ModuleLoader__.load({
         [canvasSize.width, canvasSize.height, layoutDir],
       )
 
+      // Overlay live DSH session updatedAt timestamps onto graph.nodes so replying immediately updates ordering before next poll
+      const effectiveGraph = useMemo(() => {
+        if (!graph || !Array.isArray(graph.nodes) || liveUpdatedAtById.size === 0) return graph
+        let changed = false
+        const nextNodes = graph.nodes.map((n) => {
+          if (!n || n.kind !== 'session') return n
+          const liveTs = liveUpdatedAtById.get(n.id)
+          if (!liveTs) return n
+          const curTs = Number(n.updatedAt || n.createdAt || 0) || 0
+          if (liveTs <= curTs) return n
+          changed = true
+          return { ...n, updatedAt: liveTs, updatedAtMs: liveTs }
+        })
+        return changed ? { ...graph, nodes: nextNodes } : graph
+      }, [graph, liveUpdatedAtById])
+
       // Compute unified panoramic layout
       const layout = useMemo(() => {
         const pinnedSet = new Set()
@@ -14532,7 +14606,7 @@ window.__ModuleLoader__.load({
         }
         addPinnedDesc(viewportState.anchorItem)
         for (const it of viewportState.visibleItems) addPinnedDesc(it)
-        return computeTidyTreeLayout(graph, expandedTreesForLayout, expandedContainers, {
+        return computeTidyTreeLayout(effectiveGraph, expandedTreesForLayout, expandedContainers, {
           direction: layoutDir,
           activeSessionId: activeSid,
           explicitExpandedSessionIds: expandedSessionIds,
@@ -14557,7 +14631,7 @@ window.__ModuleLoader__.load({
           collapsedIntentGroups,
         })
       }, [
-        graph,
+        effectiveGraph,
         expandedTreesForLayout,
         expandedContainers,
         layoutDir,
@@ -15286,7 +15360,19 @@ window.__ModuleLoader__.load({
             if (found) return found
           }
         }
-        // 2. Scene-coordinate hit test (prioritize linear context rails over outer session windows)
+        // 2. Session-list virtual windows: ONLY trigger when pressing directly on an actual session capsule!
+        // Dragging on empty background between/around session capsules must pan the canvas instead of scrolling sessions.
+        const hitSessionEl = e.target?.closest?.('.nt-node-wrap[data-session-id], .nt-node-wrap[data-node-id], [data-session-id]')
+        if (hitSessionEl) {
+          const hitId = hitSessionEl.getAttribute('data-session-id') || hitSessionEl.getAttribute('data-node-id')
+          const hitNode = hitId ? layoutRef.current?.byId?.get(hitId) : null
+          if (hitNode && hitNode.kind === 'session') {
+            const pKey = hitNode.parentId || hitNode.parentSession || 'WORKSPACE_ROOT'
+            const matchedSessWin = wins.find((w) => w.kind !== 'rail' && isEligible(w) && w.groupKey === pKey)
+            if (matchedSessWin) return matchedSessWin
+          }
+        }
+        // 3. Scene-coordinate hit test ONLY for linear context rails (never outer blank session bounding boxes!)
         const el = canvasRef.current
         if (!el) return null
         const rect = el.getBoundingClientRect()
@@ -15298,11 +15384,6 @@ window.__ModuleLoader__.load({
         for (let i = wins.length - 1; i >= 0; i--) {
           const w = wins[i]
           if (w.kind !== 'rail' || !isEligible(w)) continue
-          if (sx >= w.minX && sx <= w.maxX && sy >= w.minY && sy <= w.maxY) return w
-        }
-        for (let i = wins.length - 1; i >= 0; i--) {
-          const w = wins[i]
-          if (w.kind === 'rail' || !isEligible(w)) continue
           if (sx >= w.minX && sx <= w.maxX && sy >= w.minY && sy <= w.maxY) return w
         }
         return null
@@ -15612,6 +15693,19 @@ window.__ModuleLoader__.load({
           e.stopPropagation()
           e.preventDefault()
         }
+      }
+
+      const onCanvasDoubleClick = (e) => {
+        if (suppressClickRef.current || Date.now() < suppressClickUntilRef.current) return
+        if (
+          e.target?.closest?.(
+            '.nt-node-wrap, .nt-atom, .nt-group-spine, .nt-intent-chapter-hit, .nt-intent-handoff-hit, .nt-controls, .nt-detail, .nt-legend, .nt-selection-dock, .nt-lineage-anchor-btn, .nt-reverse-spawn-chip, .nt-comm-badge, .nt-rail-collapse-pill, .nt-rail-anchor, .nt-win-anchor, .nt-vp-portal-pill, .nt-edge-portal-pill, button, input, textarea, a',
+          )
+        ) {
+          return
+        }
+        if (layout.nodes.length === 0) return
+        fitSmartOrAll(false, 'smart')
       }
 
       const zoomBy = (factor) => {
@@ -19843,7 +19937,15 @@ window.__ModuleLoader__.load({
           onContextMenuCapture: onCanvasContextMenu,
           onClickCapture: onCanvasClickCapture,
           onDoubleClickCapture: onCanvasDoubleClickCapture,
+          onDoubleClick: onCanvasDoubleClick,
         },
+          !loading && !error && layout.nodes.length > 0 && sceneView && layout.bounds &&
+            !sceneIntersects(sceneView, layout.bounds.minX, layout.bounds.minY, layout.bounds.maxX, layout.bounds.maxY) &&
+            h('div', {
+              className: 'nt-void-reset-hint',
+              'data-testid': 'nt-void-reset-hint',
+              'aria-live': 'polite',
+            }, '双击背景重置视图'),
           loading && layout.nodes.length === 0 && h('div', { className: 'nt-empty' },
             h('div', null, '加载中…'),
           ),

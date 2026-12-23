@@ -3726,6 +3726,10 @@ export function scanWorkspace(workspaceArg, opts = {}) {
 
   sessionNodes.sort((a, b) => {
     if (a.isMain !== b.isMain) return a.isMain ? -1 : 1
+    if (a.isMain) {
+      const updatedDiff = (Number(b.updatedAt || b.createdAt) || 0) - (Number(a.updatedAt || a.createdAt) || 0)
+      if (updatedDiff !== 0) return updatedDiff
+    }
     const createdDiff = (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0)
     if (createdDiff !== 0) return createdDiff
     return String(a.id).localeCompare(String(b.id))

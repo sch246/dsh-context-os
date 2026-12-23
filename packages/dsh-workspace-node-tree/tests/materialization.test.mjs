@@ -526,7 +526,7 @@ test('Counter-example 3: real context-workspaces SQLite reconciliation against a
   assert.equal(staleBranchMatchedViaPureFn, staleOrOtherBranchAvc)
 })
 
-test('scanWorkspace keeps main session order strictly stable by createdAt desc (+ id tie-breaker) across activeSessionId switches and updatedAt changes', () => {
+test('scanWorkspace orders main sessions by latest activity (updatedAt desc) while keeping subagents by createdAt desc and staying stable across activeSessionId switches', () => {
   clearGraphCaches()
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mat-scan-order-'))
   const prevHome = process.env.DSH_HOME
@@ -552,6 +552,8 @@ test('scanWorkspace keeps main session order strictly stable by createdAt desc (
     const raw = events.map((e) => JSON.stringify(e)).join('\n') + '\n'
     const file = path.join(dirPath, 'session.v4.jsonl.zstd')
     fs.writeFileSync(file, zlib.zstdCompressSync(Buffer.from(raw, 'utf8')))
+    const mtimeSec = (extraTurn ? updatedAt + 50000 : updatedAt) / 1000
+    fs.utimesSync(file, mtimeSec, mtimeSec)
     return file
   }
 
@@ -560,22 +562,22 @@ test('scanWorkspace keeps main session order strictly stable by createdAt desc (
     const wsDir = path.join(tmpHome, 'sessions', encodeWorkspace(workspace))
 
     // Main sessions:
-    // - m_oldest: createdAt=1000, updatedAt=9000 (most recently updated!)
-    // - m_tie_b:  createdAt=2000, updatedAt=2100
-    // - m_tie_a:  createdAt=2000, updatedAt=2500 (same createdAt as m_tie_b; id 'm_tie_a' < 'm_tie_b')
-    // - m_newest: createdAt=3000, updatedAt=3100
+    // - m_oldest: createdAt=1000, updatedAt=9000 (most recently updated => #1!)
+    // - m_newest: createdAt=3000, updatedAt=3100 (#2)
+    // - m_tie_a:  createdAt=2000, updatedAt=2500 (#3)
+    // - m_tie_b:  createdAt=2000, updatedAt=2100 (#4)
     const oldestFile = writeSession(path.join(wsDir, 'm_oldest'), { id: 'm_oldest', createdAt: 1000, updatedAt: 9000 })
     writeSession(path.join(wsDir, 'm_tie_b'), { id: 'm_tie_b', createdAt: 2000, updatedAt: 2100 })
     writeSession(path.join(wsDir, 'm_tie_a'), { id: 'm_tie_a', createdAt: 2000, updatedAt: 2500 })
     writeSession(path.join(wsDir, 'm_newest'), { id: 'm_newest', createdAt: 3000, updatedAt: 3100 })
-    // Sub-sessions under m_oldest
+    // Sub-sessions under m_oldest keep spawn/createdAt desc order
     writeSession(path.join(wsDir, 'sub_2'), { id: 'sub_2', createdAt: 4000, updatedAt: 4100, parentSession: 'm_oldest' })
     writeSession(path.join(wsDir, 'sub_1'), { id: 'sub_1', createdAt: 3500, updatedAt: 8000, parentSession: 'm_oldest' })
 
-    const expectedMainOrder = ['m_newest', 'm_tie_a', 'm_tie_b', 'm_oldest']
+    const expectedMainOrder = ['m_oldest', 'm_newest', 'm_tie_a', 'm_tie_b']
     const expectedSubOrder = ['sub_2', 'sub_1']
 
-    // Switching activeSessionId must NEVER reorder main or sub sessions
+    // Switching activeSessionId alone must NEVER reorder main or sub sessions
     for (const activeId of [null, 'm_newest', 'm_tie_b', 'm_oldest', 'sub_2']) {
       const g = scanWorkspace(workspace, { activeSessionId: activeId })
       const mains = g.nodes.filter((n) => n.kind === 'session' && n.isMain).map((n) => n.id)
@@ -584,17 +586,17 @@ test('scanWorkspace keeps main session order strictly stable by createdAt desc (
       assert.deepEqual(subs, expectedSubOrder, `sub order jumped when activeSessionId=${activeId}`)
     }
 
-    // Mutating m_oldest (new message => much newer updatedAt + refresh=true) must STILL keep exact createdAt desc order
-    writeSession(path.join(wsDir, 'm_oldest'), {
-      id: 'm_oldest',
-      createdAt: 1000,
+    // Replying to m_tie_b (new message => newest updatedAt) lifts it to the top of main sessions
+    writeSession(path.join(wsDir, 'm_tie_b'), {
+      id: 'm_tie_b',
+      createdAt: 2000,
       updatedAt: 999999,
       extraTurn: true,
     })
     assert.ok(fs.existsSync(oldestFile))
-    const refreshed = scanWorkspace(workspace, { activeSessionId: 'm_oldest', refresh: true })
+    const refreshed = scanWorkspace(workspace, { activeSessionId: 'm_tie_b', refresh: true })
     const mainsAfterEdit = refreshed.nodes.filter((n) => n.kind === 'session' && n.isMain).map((n) => n.id)
-    assert.deepEqual(mainsAfterEdit, expectedMainOrder, 'new message / updatedAt change must NOT jump older session to top')
+    assert.deepEqual(mainsAfterEdit, ['m_tie_b', 'm_oldest', 'm_newest', 'm_tie_a'], 'new reply must lift replied main session to top')
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
