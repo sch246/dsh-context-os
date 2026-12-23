@@ -1012,6 +1012,185 @@ function cleanSnippet(text, maxLen = 180) {
   return oneLine.slice(0, Math.max(8, maxLen - 1)) + '…'
 }
 
+const SPAWN_TOOL_NAMES = new Set(['subagent', 'subagent_fork', 'invoke_subagent', 'spawn_subagent'])
+
+function normalizeToolShortName(rawName) {
+  const s = String(rawName || '').trim().toLowerCase()
+  if (!s) return ''
+  const colonIdx = s.lastIndexOf(':')
+  const dotIdx = s.lastIndexOf('.')
+  const sep = Math.max(colonIdx, dotIdx)
+  return sep >= 0 ? s.slice(sep + 1) : s
+}
+
+function extractSessionIdFromTextOrJson(raw) {
+  if (!raw) return null
+  if (typeof raw === 'object') {
+    const cand =
+      raw.childSessionId ||
+      raw.sessionId ||
+      raw.session_id ||
+      raw.conversationId ||
+      raw.conversation_id ||
+      raw.agent?.sessionId ||
+      raw.agent?.id ||
+      raw.data?.sessionId ||
+      raw.data?.conversationId ||
+      (typeof raw.id === 'string' && /^(?:session[-_]|[0-9a-f]{8}-)/i.test(raw.id) ? raw.id : null)
+    return typeof cand === 'string' && cand.trim() ? cand.trim() : null
+  }
+  const str = String(raw).trim()
+  if (!str) return null
+  if (str.startsWith('{') || str.startsWith('[')) {
+    const parsed = safeJsonParse(str)
+    if (parsed && typeof parsed === 'object') {
+      const fromObj = extractSessionIdFromTextOrJson(parsed)
+      if (fromObj) return fromObj
+    }
+  }
+  const keyMatch = /(?:childSessionId|sessionId|session_id|conversationId|conversation_id)["']?\s*[:=]\s*["']?([a-zA-Z0-9_-]{6,})/.exec(str)
+  if (keyMatch) return keyMatch[1]
+  const sidMatch = /\b(session-[a-zA-Z0-9_-]{6,})\b/.exec(str)
+  if (sidMatch) return sidMatch[1]
+  return null
+}
+
+function extractLineageFromToolCall({ name, argsRaw, resultText, placementId, turn, timeMs }) {
+  const shortName = normalizeToolShortName(name)
+  if (!shortName) return { spawn: null, comm: null }
+
+  const argsObj =
+    argsRaw && typeof argsRaw === 'object'
+      ? argsRaw
+      : typeof argsRaw === 'string'
+        ? safeJsonParse(argsRaw)
+        : null
+
+  if (SPAWN_TOOL_NAMES.has(shortName)) {
+    const isFork =
+      shortName === 'subagent_fork' ||
+      argsObj?.fork === true ||
+      argsObj?.inheritContext === true ||
+      argsObj?.seeded === true ||
+      argsObj?.isSeeded === true
+    const childNameRaw =
+      argsObj?.name ||
+      argsObj?.agentName ||
+      argsObj?.role ||
+      argsObj?.Role ||
+      argsObj?.label ||
+      null
+    const descRaw =
+      argsObj?.description ||
+      argsObj?.task ||
+      argsObj?.Prompt ||
+      argsObj?.prompt ||
+      null
+    const childSessionId = extractSessionIdFromTextOrJson(resultText)
+    return {
+      spawn: {
+        placementId: placementId || null,
+        turn: Number(turn) || 0,
+        timeMs: Number(timeMs) || 0,
+        toolName: String(name || shortName),
+        isFork,
+        childSessionId: childSessionId || null,
+        childName: childNameRaw ? cleanSnippet(String(childNameRaw), 80) : null,
+        description: descRaw ? cleanSnippet(String(descRaw), 120) : null,
+      },
+      comm: null,
+    }
+  }
+
+  if (shortName === 'send_message') {
+    const targetRaw =
+      argsObj?.agent ||
+      argsObj?.recipient ||
+      argsObj?.Recipient ||
+      argsObj?.to ||
+      argsObj?.target ||
+      argsObj?.targetAgent ||
+      null
+    const targetStr = targetRaw != null ? String(targetRaw).trim() : ''
+    let targetSessionId =
+      (typeof argsObj?.targetSessionId === 'string' && argsObj.targetSessionId.trim()) ||
+      (typeof argsObj?.sessionId === 'string' && argsObj.sessionId.trim()) ||
+      (/^(?:session[-_]|[0-9a-f]{8}-[0-9a-f]{4}-)/i.test(targetStr) ? targetStr : null) ||
+      null
+    if (!targetSessionId && resultText) {
+      targetSessionId = extractSessionIdFromTextOrJson(resultText)
+    }
+    const msgRaw =
+      argsObj?.message ??
+      argsObj?.Message ??
+      argsObj?.content ??
+      argsObj?.text ??
+      ''
+    return {
+      spawn: null,
+      comm: {
+        placementId: placementId || null,
+        turn: Number(turn) || 0,
+        timeMs: Number(timeMs) || 0,
+        direction: 'out',
+        toolName: 'send_message',
+        targetAgent: targetStr ? cleanSnippet(targetStr, 80) : null,
+        targetSessionId: targetSessionId || null,
+        preview: cleanSnippet(typeof msgRaw === 'string' ? msgRaw : extractToolResultText(msgRaw), 120),
+      },
+    }
+  }
+
+  return { spawn: null, comm: null }
+}
+
+function markInheritedChildren(children) {
+  if (!Array.isArray(children) || children.length === 0) return
+  for (const ch of children) {
+    if (!ch || typeof ch !== 'object') continue
+    ch.inherited = true
+    if (Array.isArray(ch.children) && ch.children.length > 0) {
+      markInheritedChildren(ch.children)
+    }
+  }
+}
+
+function applyForkInheritedMetadata(placements, { isSeeded, createdAtMs, parentSessionId }) {
+  if (!isSeeded) return null
+  const createdMs = Number(createdAtMs) || 0
+  let inheritedCount = 0
+  let lastInheritedId = null
+  let firstPostForkId = null
+  let crossedForkBoundary = false
+
+  for (const p of placements) {
+    if (!p) continue
+    const t = Number(p.createdAt) || 0
+    if (!crossedForkBoundary && createdMs > 0 && t > 0 && t < createdMs) {
+      p.inherited = true
+      if (Array.isArray(p.containerChildren) && p.containerChildren.length > 0) {
+        markInheritedChildren(p.containerChildren)
+      }
+      inheritedCount += 1
+      lastInheritedId = p.id
+    } else {
+      if (!crossedForkBoundary && t > 0 && createdMs > 0 && t >= createdMs) {
+        crossedForkBoundary = true
+        if (!firstPostForkId) firstPostForkId = p.id
+      }
+    }
+  }
+
+  return {
+    isSeeded: true,
+    createdAtMs: createdMs || null,
+    parentSessionId: parentSessionId || null,
+    inheritedCount,
+    forkPlacementId: lastInheritedId || firstPostForkId || (placements[0]?.id ?? null),
+    firstPostForkPlacementId: firstPostForkId,
+  }
+}
+
 /**
  * Fallback parser for agy-acp / non-ContextOS sessions that do not have a context.sqlite.
  * Parses real turns from session.v4.jsonl.zstd / session.jsonl.zstd into standard placements:
@@ -1034,6 +1213,9 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
       materialization: computeBranchMaterialization([], null),
       revision: 0,
       projectRoot: null,
+      forkMeta: null,
+      spawnEvents: [],
+      commEvents: [],
       placements: [],
       summary: { ...EMPTY_CONTEXT_SUMMARY },
     }
@@ -1055,6 +1237,9 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
       materialization: computeBranchMaterialization([], null),
       revision: 0,
       projectRoot: null,
+      forkMeta: null,
+      spawnEvents: [],
+      commEvents: [],
       placements: [],
       summary: { ...EMPTY_CONTEXT_SUMMARY },
     }
@@ -1096,11 +1281,15 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
   const hd = head.data || head
   const resolvedSid = sessionId || hd.id || path.basename(path.dirname(filePath))
   const projectRoot = hd.cwd || null
+  const isSeeded = hd.isSeeded === true
+  const createdAtMs = Number(hd.createdAt || 0) || null
+  const parentSessionId = hd.parentSession || hd.parentSessionId || null
 
   let sessionTitle = ''
   let currentTurn = 0
   const turnOrder = []
   const turns = new Map()
+  const incomingCommRaw = []
 
   const ensureTurn = (turnNum, timeMs = 0) => {
     const t = Number(turnNum) > 0 ? Number(turnNum) : Math.max(1, currentTurn || 1)
@@ -1207,6 +1396,8 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
         hasResult: false,
         preview: cleanSnippet(`${name}(${argStr.slice(0, 120)})`, 140),
         resultPreview: '',
+        rawArgsStr: argStr,
+        rawResultText: '',
         timeMs,
         resultTimeMs: 0,
       }
@@ -1229,6 +1420,7 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
         matched.hasResult = true
         if (timeMs > (matched.resultTimeMs || 0)) matched.resultTimeMs = timeMs
         if (resText && !matched.resultPreview) matched.resultPreview = cleanSnippet(resText, 120)
+        if (resText && !matched.rawResultText) matched.rawResultText = resText
       } else {
         const resObj = {
           callId: callId || `tr_${t}_${rec.tools.length}`,
@@ -1247,6 +1439,30 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
         rec.tools.push(resObj)
         getCurrentSegment(rec).tools.push(resObj)
       }
+      continue
+    }
+
+    if (type === 'agent/inbox' || type === 'subagent/message' || type === 'agent/message') {
+      const t = Number(d.turn) || currentTurn || 1
+      const msgContent = d.message ?? d.content ?? d.text ?? ''
+      const text = typeof msgContent === 'string' ? msgContent : extractMessageText(msgContent)
+      const senderAgent = d.from || d.sender || d.senderName || d.agentName || d.sourceAgent || d.agent || null
+      const senderSid =
+        d.fromSessionId ||
+        d.senderSessionId ||
+        d.sourceSessionId ||
+        d.senderId ||
+        (typeof d.sessionId === 'string' && d.sessionId !== resolvedSid ? d.sessionId : null) ||
+        null
+      incomingCommRaw.push({
+        turn: t,
+        timeMs,
+        direction: 'in',
+        toolName: type,
+        targetAgent: senderAgent ? cleanSnippet(String(senderAgent), 80) : null,
+        targetSessionId: senderSid ? String(senderSid) : null,
+        preview: cleanSnippet(text || '', 120),
+      })
       continue
     }
 
@@ -1344,6 +1560,8 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
   }
 
   const placements = []
+  const spawnEvents = []
+  const commEvents = []
   let prevPlacementId = null
   let autoGroupCount = 0
   let effectiveTokensSum = 0
@@ -1480,6 +1698,17 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
           else if (tcStart > lastToolsEndMs) lastToolsEndMs = tcStart
 
           if (!tc.isOrphanResult) {
+            const lineage = extractLineageFromToolCall({
+              name: tc.name,
+              argsRaw: tc.rawArgsStr,
+              resultText: tc.rawResultText || tc.resultPreview,
+              placementId: pid,
+              turn: t,
+              timeMs: tcStart,
+            })
+            if (lineage.spawn) spawnEvents.push(lineage.spawn)
+            if (lineage.comm) commEvents.push(lineage.comm)
+
             const callTok = toolBatchInput[idx].callTokens
             const callDurMs = allocatedCallDurs[idx]
             groupTokens += callTok
@@ -1747,6 +1976,40 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
     }
   }
 
+  // Attach incoming inter-agent comm events to nearest placement by time/turn
+  for (const inc of incomingCommRaw) {
+    let matchedPid = null
+    if (placements.length > 0) {
+      if (inc.timeMs > 0) {
+        for (const p of placements) {
+          if (p.createdAt > 0 && p.createdAt <= inc.timeMs) matchedPid = p.id
+          else if (p.createdAt > inc.timeMs) break
+        }
+      }
+      if (!matchedPid && inc.turn > 0) {
+        const byTurn = placements.find((p) => p.turn === inc.turn)
+        if (byTurn) matchedPid = byTurn.id
+      }
+      if (!matchedPid) matchedPid = placements[0].id
+    }
+    commEvents.push({
+      placementId: matchedPid,
+      turn: inc.turn,
+      timeMs: inc.timeMs,
+      direction: 'in',
+      toolName: inc.toolName,
+      targetAgent: inc.targetAgent,
+      targetSessionId: inc.targetSessionId,
+      preview: inc.preview,
+    })
+  }
+
+  const forkMeta = applyForkInheritedMetadata(placements, {
+    isSeeded,
+    createdAtMs,
+    parentSessionId,
+  })
+
   let activeCursorPlacementId = null
   if (placements.length > 0) {
     const last = placements[placements.length - 1]
@@ -1793,6 +2056,9 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
     activeCursorPlacementId,
     branchHeads,
     materialization,
+    forkMeta,
+    spawnEvents,
+    commEvents,
     placements,
     summary,
   }
@@ -2234,6 +2500,8 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
     const MAX_CONTAINER_DEPTH = 12
     const bodies = new Map()
     const wsDir = path.dirname(sqlitePath)
+    const sqliteSpawnEvents = []
+    const sqliteCommEvents = []
     let hasToolPairNodes = false
     for (const m of nodesById.values()) {
       if (m.kind === 'tool-pair') {
@@ -2380,6 +2648,17 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
               ? cleanSnippet(`${callName}(${callArgsStr.slice(0, 120)})`, 140)
               : cleanSnippet(callName, 140)
             const resultPreview = resultStr ? cleanSnippet(resultStr, 120) : ''
+
+            const lineage = extractLineageFromToolCall({
+              name: callName,
+              argsRaw: callObj?.arguments ?? callArgsStr,
+              resultText: resultStr,
+              placementId: rootPlacementId,
+              turn: childObj.turn || 0,
+              timeMs: timing?.callTimeMs || childObj.createdAt || 0,
+            })
+            if (lineage.spawn) sqliteSpawnEvents.push(lineage.spawn)
+            if (lineage.comm) sqliteCommEvents.push(lineage.comm)
 
             const callChild = {
               ...childObj,
@@ -2766,6 +3045,18 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
       source: 'context-sqlite',
     }
 
+    let sqliteForkMeta = null
+    if (!summaryOnly && timingFile) {
+      const header = readSessionHeader(timingFile, sessionId)
+      if (header?.isSeeded) {
+        sqliteForkMeta = applyForkInheritedMetadata(list, {
+          isSeeded: true,
+          createdAtMs: header.createdAtMs || header.createdAt || null,
+          parentSessionId: header.parentSession || null,
+        })
+      }
+    }
+
     const parsed = {
       sessionId,
       hasContextTree: list.length > 0,
@@ -2778,6 +3069,9 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
       activeCursorPlacementId,
       branchHeads,
       materialization,
+      forkMeta: sqliteForkMeta,
+      spawnEvents: sqliteSpawnEvents,
+      commEvents: sqliteCommEvents,
       placements: list,
       summary,
     }
@@ -2901,7 +3195,7 @@ function readProjection(file, head) {
 
 const ZSTD_MAGIC = Buffer.from('28b52ffd', 'hex')
 const metadataTypes = new Set(['session', 'session/title', 'title', 'subagent/descriptor', 'descriptor', 'request/header'])
-const timelineTypes = new Set(['session', 'session/title', 'title', 'turn/start', 'turn/end', 'user/message', 'assistant/message', 'tool/call', 'tool/result'])
+const timelineTypes = new Set(['session', 'session/title', 'title', 'turn/start', 'turn/end', 'user/message', 'assistant/message', 'tool/call', 'tool/result', 'agent/inbox', 'subagent/message', 'agent/message'])
 const timingTypes = new Set(['step/start', 'step/end', 'user/message', 'tool/call', 'tool/result'])
 
 function readZstdJsonLines(file, types, includeTimeline = false) {
@@ -3027,19 +3321,29 @@ function parseSessionFile(file, fallbackId, lightweight, prefixLimit = 4096) {
       ? descriptor.provider || hd.agentPreset || 'subagent'
       : hd.agentPreset || 'main')
 
-  const createdAt = Number(hd.createdAt) || Math.round(st.birthtimeMs || st.mtimeMs)
+  const createdAtMs = Number(hd.createdAt || 0) || null
+  const createdAt = createdAtMs || Math.round(st.birthtimeMs || st.mtimeMs)
   const updatedAt = Math.max(createdAt, lastEventTime, Math.round(st.mtimeMs))
+  const spawnKind = isSubagent ? (hd.isSeeded === true ? 'fork' : 'spawn') : null
+  const agentName =
+    (typeof descriptor.name === 'string' && descriptor.name.trim()) ||
+    (typeof descriptor.agentName === 'string' && descriptor.agentName.trim()) ||
+    label ||
+    null
 
   const parsed = {
     id: sid,
     title,
     label,
+    agentName,
     role,
     model,
     agentModel: model,
     cwd: hd.cwd || '',
     parentSession: hd.parentSession || hd.parentSessionId || null,
     isSeeded: hd.isSeeded === true,
+    spawnKind,
+    createdAtMs,
     origin: hd.origin || null,
     delegationDepth: Number(hd.delegationDepth) || 0,
     agentPreset: hd.agentPreset || null,
@@ -3411,6 +3715,9 @@ export function sessionTree(sessionId, { refresh = false, homeDir = getHome() } 
     materialization: computeBranchMaterialization([], null),
     revision: 0,
     projectRoot: null,
+    forkMeta: null,
+    spawnEvents: [],
+    commEvents: [],
     placements: [],
     summary: { ...EMPTY_CONTEXT_SUMMARY },
   }

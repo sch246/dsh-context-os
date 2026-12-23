@@ -2,6 +2,202 @@ import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { listWorkspaces, scanWorkspace, sessionTree } from './graph.js'
 
+function readService(ctx, name) {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    try {
+      const v = ctx.get(name)
+      if (v !== undefined) return v
+    } catch {}
+  }
+  try {
+    return ctx[name]
+  } catch {
+    return undefined
+  }
+}
+
+function listAgentsFromService(agents) {
+  if (!agents) return []
+  if (Array.isArray(agents)) return agents
+  if (typeof agents.list === 'function') {
+    try {
+      const res = agents.list()
+      if (res && typeof res[Symbol.iterator] === 'function') return [...res]
+    } catch {}
+  }
+  if (agents instanceof Map || agents instanceof Set) return [...agents.values()]
+  if (typeof agents.values === 'function') {
+    try {
+      return [...agents.values()]
+    } catch {}
+  }
+  if (typeof agents[Symbol.iterator] === 'function') {
+    try {
+      return [...agents]
+    } catch {}
+  }
+  return []
+}
+
+function extractAgentSessionId(agentOrPayload) {
+  if (!agentOrPayload || typeof agentOrPayload !== 'object') return null
+  const agent = agentOrPayload.agent && typeof agentOrPayload.agent === 'object' ? agentOrPayload.agent : agentOrPayload
+  const sid =
+    agent?.session?.id ??
+    agent?.session?.header?.id ??
+    agent?.sessionId ??
+    agentOrPayload.sessionId ??
+    null
+  return typeof sid === 'string' && sid.trim() ? sid.trim() : null
+}
+
+function isAgentRunningStatus(agentOrPayload, statusArg) {
+  const explicit =
+    typeof statusArg === 'string'
+      ? statusArg
+      : typeof agentOrPayload?.status === 'string'
+        ? agentOrPayload.status
+        : typeof agentOrPayload?.state === 'string'
+          ? agentOrPayload.state
+          : typeof agentOrPayload?.phase === 'string'
+            ? agentOrPayload.phase
+            : null
+  if (explicit != null) return explicit === 'running'
+  const agent = agentOrPayload?.agent && typeof agentOrPayload.agent === 'object' ? agentOrPayload.agent : agentOrPayload
+  if (!agent || typeof agent !== 'object') return false
+  if (typeof agent.status === 'string') return agent.status === 'running'
+  if (typeof agent.state === 'string') return agent.state === 'running'
+  if (typeof agent.phase === 'string') return agent.phase === 'running'
+  return agent.running === true
+}
+
+export function createRunningSessionObserver({ ctx = null, rootCtx = null } = {}) {
+  const runningSessionIds = new Set()
+  const eventDisposers = []
+  let sawAgentsAtSync = false
+
+  const getAgentsService = () => readService(ctx, 'agents') || readService(rootCtx, 'agents') || null
+
+  const syncFromAgents = () => {
+    const agents = getAgentsService()
+    if (!agents) return false
+    sawAgentsAtSync = true
+    runningSessionIds.clear()
+    for (const agent of listAgentsFromService(agents)) {
+      const sid = extractAgentSessionId(agent)
+      if (sid && isAgentRunningStatus(agent)) {
+        runningSessionIds.add(sid)
+      }
+    }
+    return true
+  }
+
+  const handleUpsert = (payload, statusArg) => {
+    const sid = extractAgentSessionId(payload)
+    if (!sid) {
+      syncFromAgents()
+      return
+    }
+    if (isAgentRunningStatus(payload, statusArg)) {
+      runningSessionIds.add(sid)
+    } else {
+      runningSessionIds.delete(sid)
+      const agents = getAgentsService()
+      if (agents) {
+        for (const agent of listAgentsFromService(agents)) {
+          if (extractAgentSessionId(agent) === sid && isAgentRunningStatus(agent)) {
+            runningSessionIds.add(sid)
+            break
+          }
+        }
+      }
+    }
+  }
+
+  const handleDisposed = (payload) => {
+    const sid = extractAgentSessionId(payload)
+    if (!sid) {
+      syncFromAgents()
+      return
+    }
+    runningSessionIds.delete(sid)
+    const agents = getAgentsService()
+    if (agents) {
+      for (const agent of listAgentsFromService(agents)) {
+        if (extractAgentSessionId(agent) === sid && isAgentRunningStatus(agent)) {
+          runningSessionIds.add(sid)
+          break
+        }
+      }
+    }
+  }
+
+  syncFromAgents()
+
+  const targets = []
+  for (const c of [ctx, rootCtx]) {
+    if (c && typeof c.on === 'function' && !targets.includes(c)) {
+      targets.push(c)
+    }
+  }
+  // Subscribe to primary event emitter (rootCtx if distinct, else ctx) to avoid duplicate triggers on shared Cordis bus
+  const emitter = targets.length > 0 ? targets[targets.length - 1] : null
+  if (emitter) {
+    for (const [evt, fn] of [
+      ['agent/created', handleUpsert],
+      ['agent/status', handleUpsert],
+      ['agent/disposed', handleDisposed],
+    ]) {
+      try {
+        const d = emitter.on(evt, fn)
+        if (typeof d === 'function') eventDisposers.push(d)
+      } catch {}
+    }
+  }
+
+  return {
+    runningSessionIds,
+    sync: syncFromAgents,
+    getRunningSessionIds() {
+      if (!sawAgentsAtSync && getAgentsService()) {
+        syncFromAgents()
+      }
+      return [...runningSessionIds].sort()
+    },
+    dispose() {
+      for (const d of eventDisposers.reverse()) {
+        try {
+          if (typeof d === 'function') d()
+        } catch {}
+      }
+      eventDisposers.length = 0
+      runningSessionIds.clear()
+    },
+  }
+}
+
+export function decorateGraphWithRunningState(baseGraph, runningIds, memo = null) {
+  if (!baseGraph || !baseGraph.ok) return baseGraph
+  const list = Array.isArray(runningIds) ? runningIds : []
+  const key = list.join('\u0001')
+  if (memo) {
+    const hit = memo.get(baseGraph)
+    if (hit && hit.key === key) return hit.value
+  }
+  const runningSet = new Set(list)
+  const nodes = Array.isArray(baseGraph.nodes)
+    ? baseGraph.nodes.map((n) => (n && n.kind === 'session' ? { ...n, isRunning: runningSet.has(n.id) } : n))
+    : baseGraph.nodes
+  const value = {
+    ...baseGraph,
+    runningSessionIds: list,
+    nodes,
+  }
+  if (memo) memo.set(baseGraph, { key, value })
+  return value
+}
+
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -87,8 +283,11 @@ function send(entry, req, payload) {
   return new Response(body, { headers })
 }
 
-export function registerNodeTreeRoutes(connection, { ctx = null, rootCtx = null } = {}) {
+export function registerNodeTreeRoutes(connection, { ctx = null, rootCtx = null, observer = null } = {}) {
   const disposers = []
+  const runningObserver = observer || createRunningSessionObserver({ ctx, rootCtx })
+  const ownsObserver = !observer
+  const graphRunningMemo = new WeakMap()
 
   const mount = (route, handler) => {
     const cache = { validators: new WeakMap(), bodies: [] }
@@ -124,18 +323,22 @@ export function registerNodeTreeRoutes(connection, { ctx = null, rootCtx = null 
     }
   })
 
-  mount('/api/dsh-node-tree.graph', (url) => {
+  const handleGraph = (url) => {
     const workspace = url.searchParams.get('workspace') || ''
     const activeSessionId = url.searchParams.get('activeSessionId') || null
     const refreshParam = url.searchParams.get('refresh')
     const refresh = refreshParam === '1' || refreshParam === 'true'
-    return scanWorkspace(workspace || null, {
+    const baseGraph = scanWorkspace(workspace || null, {
       activeSessionId,
       refresh,
       ctx,
       rootCtx,
     })
-  })
+    return decorateGraphWithRunningState(baseGraph, runningObserver.getRunningSessionIds(), graphRunningMemo)
+  }
+
+  mount('/api/dsh-node-tree.graph', handleGraph)
+  mount('/api/dsh-workspace-node-tree/graph', handleGraph)
 
   mount('/api/dsh-node-tree.session-tree', (url) => {
     const sessionId = url.searchParams.get('sessionId') || ''
@@ -155,6 +358,11 @@ export function registerNodeTreeRoutes(connection, { ctx = null, rootCtx = null 
   })
 
   return () => {
+    if (ownsObserver) {
+      try {
+        runningObserver.dispose()
+      } catch {}
+    }
     for (const d of disposers.reverse()) {
       try {
         if (typeof d === 'function') d()

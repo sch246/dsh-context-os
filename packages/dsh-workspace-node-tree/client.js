@@ -648,12 +648,19 @@ window.__ModuleLoader__.load({
       if (!u) return { w: 4, h: 18 }
       if (u.kind === 'workspace') return s.workspace
       if (u.kind === 'session') {
+        const tagCount = Array.isArray(u.intentTags) ? u.intentTags.length : 0
         if (direction === 'tb') {
-          return u.isMain
+          const baseTB = u.isMain
             ? (s.sessionMainTB || { w: 26, h: 122 })
             : (s.sessionSubTB || { w: 24, h: 114 })
+          if (tagCount === 0) return baseTB
+          const extraH = tagCount === 1 ? 26 : (tagCount === 2 ? 48 : 64)
+          return { w: baseTB.w, h: baseTB.h + extraH }
         }
-        return u.isMain ? s.sessionMain : s.sessionSub
+        const baseLR = u.isMain ? s.sessionMain : s.sessionSub
+        if (tagCount === 0) return baseLR
+        const extraW = tagCount === 1 ? 56 : (tagCount === 2 ? 104 : 128)
+        return { w: baseLR.w + extraW, h: baseLR.h }
       }
       if (u.kind === 'window-anchor') {
         return direction === 'tb' ? (s.windowAnchorTB || s.windowAnchor) : s.windowAnchor
@@ -1230,6 +1237,9 @@ window.__ModuleLoader__.load({
       const disableRunStack = Boolean(options.disableRunStack || tokenHeight.enabled)
       const windowOffsets = options.windowOffsets || {}
       const expandedWindowGroups = options.expandedWindowGroups || {}
+      const intentLinksBySession = options.intentLinksBySession && typeof options.intentLinksBySession === 'object'
+        ? options.intentLinksBySession
+        : null
       const expandedSessionChildren = options.expandedSessionChildren || null // optional explicit map
       const collapsedSessionChildren = options.collapsedSessionChildren || {}
       const virtualWindowSize = Math.max(
@@ -1539,6 +1549,7 @@ window.__ModuleLoader__.load({
           isGroup: isGrp,
           isExpanded,
           isFrozen,
+          isInherited: Boolean(ch.inherited || ownerPlacement?.inherited),
           isMaterialized: isMat,
           nestDepth,
           _durationMs: childTiming ? childTiming.durationMs : null,
@@ -1558,7 +1569,7 @@ window.__ModuleLoader__.load({
         return unit
       }
 
-      function buildSessionContextRoots(sessionNode, placements) {
+      function buildSessionContextRoots(sessionNode, placements, forkMeta = null) {
         if (!Array.isArray(placements) || placements.length === 0) return []
         const selectedTip = selectedBranchTipBySession[sessionNode.id] || null
         const mat = computeBranchMaterialization(placements, selectedTip)
@@ -1567,6 +1578,24 @@ window.__ModuleLoader__.load({
         activeSessionTiming = sessionTiming
         const sessionMaxDurationMs = sessionTiming.maxDurationMs
         let sessionMaxRate = sessionTiming.maxRate
+
+        // Identify fork boundary placement id between inherited prefix and post-fork ticks
+        let forkBoundaryPid = null
+        let sawInherited = false
+        for (const p of placements) {
+          if (!p) continue
+          const pid = resolvePlacementId(p)
+          if (p.inherited) {
+            sawInherited = true
+            forkBoundaryPid = pid
+          } else if (sawInherited) {
+            forkBoundaryPid = pid
+            break
+          }
+        }
+        if (!forkBoundaryPid && forkMeta?.forkPlacementId) {
+          forkBoundaryPid = String(forkMeta.forkPlacementId)
+        }
 
         // Compute session-level token reference scale so orthogonal heights reflect real intra-session ratios
         let sessionMaxTokens = 100
@@ -1748,6 +1777,8 @@ window.__ModuleLoader__.load({
             isGroup: isGrp,
             isOmitted,
             isExpanded,
+            isInherited: Boolean(p.inherited),
+            isForkBoundary: Boolean(forkBoundaryPid && pid === forkBoundaryPid && sawInherited),
             isMaterialized: isMat,
             isOnBranchPath: isOnBranch,
             nestDepth: 0,
@@ -2418,6 +2449,16 @@ window.__ModuleLoader__.load({
             memberIds,
           }
 
+          const placementIndexById = new Map()
+          for (let i = 0; i < fullAtoms.length; i++) {
+            const a = fullAtoms[i]
+            if (!a) continue
+            const pid = a.placementId || a.ownerPlacementId || (a.placement && resolvePlacementId(a.placement)) || null
+            if (pid && !placementIndexById.has(String(pid))) {
+              placementIndexById.set(String(pid), i)
+            }
+          }
+
           projectionPlans.push({
             groupKey: segKey,
             sessionId: sessionNode.id,
@@ -2432,6 +2473,11 @@ window.__ModuleLoader__.load({
             visiblePx,
             isWindowed: true,
             isExpandedAll: false,
+            beforeAnchorId: hiddenBefore > 0 ? `rwin_before::${segKey}` : null,
+            afterAnchorId: hiddenAfter > 0 ? `rwin_after::${segKey}` : null,
+            firstVisibleAtomId: visible[0]?.id || null,
+            lastVisibleAtomId: visible[visible.length - 1]?.id || null,
+            placementIndexById,
             prefixSums: { fullStart, fullEnd, spans },
           })
 
@@ -3157,7 +3203,11 @@ window.__ModuleLoader__.load({
         const expanded = !isRoot ? expandedTrees[raw.id] : null
         const ctxRoots =
           expanded && Array.isArray(expanded.placements) && expanded.placements.length > 0
-            ? buildSessionContextRoots(raw, expanded.placements)
+            ? buildSessionContextRoots(raw, expanded.placements, expanded.forkMeta || null)
+            : []
+        const intentTags =
+          !isRoot && intentLinksBySession && Array.isArray(intentLinksBySession[raw.id])
+            ? intentLinksBySession[raw.id]
             : []
 
         return {
@@ -3165,6 +3215,7 @@ window.__ModuleLoader__.load({
           kind: isRoot ? 'workspace' : 'session',
           isRoot,
           isMain,
+          intentTags,
           edgeType: isRoot
             ? 'root'
             : raw.edgeType || (isMain ? 'root' : raw.isSeeded ? 'lineage' : 'spawn'),
@@ -7324,6 +7375,629 @@ window.__ModuleLoader__.load({
     const nodeTreeSync = createNodeTreeSync()
 
     /* ======================================================================
+       LIVE RUNNING SESSION, INTENT TAGS & PACKAGE-B LINEAGE OVERLAY HELPERS
+       ====================================================================== */
+    function extractRunningSessionIdsFromStore(state) {
+      const byId = state?.byId
+      if (!byId || typeof byId !== 'object') return []
+      const ids = []
+      for (const [key, row] of Object.entries(byId)) {
+        if (!row || typeof row !== 'object') continue
+        const sid = row.id || key
+        if (!sid) continue
+        if (
+          row.running === true ||
+          row.status === 'running' ||
+          row.phase === 'running' ||
+          row.activeTurn != null ||
+          row.busy === true
+        ) {
+          ids.push(String(sid))
+        }
+      }
+      ids.sort()
+      return ids
+    }
+
+    function isSessionRunning(sessionNode, runningSessionIdSet = null) {
+      if (!sessionNode) return false
+      if (sessionNode.isRunning === true) return true
+      if (runningSessionIdSet && sessionNode.id && runningSessionIdSet.has(sessionNode.id)) return true
+      return false
+    }
+
+    function normalizeIntentTag(item) {
+      if (!item || typeof item !== 'object') return null
+      const nodeId = item.nodeId ?? item.id ?? item.intentId ?? null
+      if (nodeId == null || !String(nodeId).trim()) return null
+      const title = String(item.title ?? item.label ?? item.name ?? nodeId).trim()
+      const status = String(item.status ?? item.state ?? 'open').trim().toLowerCase()
+      return { nodeId: String(nodeId), title: title || String(nodeId), status }
+    }
+
+    function normalizeIntentLinksMap(raw) {
+      const out = {}
+      if (!raw || typeof raw !== 'object') return out
+      const append = (sid, tag) => {
+        if (!sid || !tag) return
+        const key = String(sid)
+        if (!out[key]) out[key] = []
+        if (!out[key].some((x) => x.nodeId === tag.nodeId)) {
+          out[key].push(tag)
+        }
+      }
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (!item || typeof item !== 'object') continue
+          const sid = item.sessionId ?? item.sid ?? null
+          const tag = normalizeIntentTag(item)
+          if (sid && tag) append(sid, tag)
+        }
+        return out
+      }
+      const container =
+        (raw.bySessionId && typeof raw.bySessionId === 'object' && !Array.isArray(raw.bySessionId) && raw.bySessionId) ||
+        (raw.bySession && typeof raw.bySession === 'object' && !Array.isArray(raw.bySession) && raw.bySession) ||
+        (raw.links && typeof raw.links === 'object' && !Array.isArray(raw.links) && raw.links) ||
+        (raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions) && raw.sessions) ||
+        raw
+      for (const [sid, list] of Object.entries(container)) {
+        if (!sid || sid === 'ok' || sid === 'workspace' || sid === 'revision' || sid === 'error' || sid === 'updatedAt' || sid === 'runningSessionIds' || sid === 'byNodeId') continue
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            const tag = normalizeIntentTag(item)
+            if (tag) append(sid, tag)
+          }
+        } else if (list && typeof list === 'object') {
+          const nested = Array.isArray(list.intents) ? list.intents : (Array.isArray(list.nodes) ? list.nodes : null)
+          if (nested) {
+            for (const item of nested) {
+              const tag = normalizeIntentTag(item)
+              if (tag) append(sid, tag)
+            }
+          } else {
+            const tag = normalizeIntentTag(list)
+            if (tag) append(sid, tag)
+          }
+        }
+      }
+      return out
+    }
+
+    function intentStatusColor(status, dark = false) {
+      const s = String(status || '').toLowerCase()
+      if (s === 'running' || s === 'in_progress' || s === 'active') return dark ? '#38bdf8' : '#2563eb'
+      if (s === 'accepted' || s === 'done' || s === 'completed' || s === 'resolved') return dark ? '#4ade80' : '#16a34a'
+      if (s === 'blocked' || s === 'paused' || s === 'waiting' || s === 'needs_input' || s === 'needs_decision') return dark ? '#fbbf24' : '#d97706'
+      if (s === 'correction') return dark ? '#f87171' : '#dc2626'
+      if (s === 'dropped' || s === 'cancelled' || s === 'archived' || s === 'rejected') return dark ? '#64748b' : '#94a3b8'
+      return dark ? '#a5b4fc' : '#6366f1'
+    }
+
+    function createIntentLinksFetcher({ fetchImpl = (...args) => fetch(...args), disabledTtlMs = 10 * 60 * 1000 } = {}) {
+      const cache = new Map() // workspace -> { etag, data }
+      const flights = new Map() // workspace -> Promise
+      let disabledUntil = 0
+      let failCount = 0
+
+      async function load(workspace) {
+        const ws = String(workspace || '').trim()
+        if (!ws) return null
+        if (Date.now() < disabledUntil) return cache.get(ws)?.data ?? null
+        if (flights.has(ws)) return flights.get(ws)
+
+        const prev = cache.get(ws)
+        const url = `/api/dsh-intent-tree.session-links?workspace=${encodeURIComponent(ws)}`
+        const task = (async () => {
+          try {
+            const res = await fetchImpl(url, {
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: prev?.etag ? { 'If-None-Match': prev.etag } : {},
+            })
+            if (res.status === 404 || res.status === 405 || res.status === 501) {
+              disabledUntil = Date.now() + disabledTtlMs
+              return prev?.data ?? null
+            }
+            if (res.status === 304) {
+              failCount = 0
+              return prev?.data ?? {}
+            }
+            if (!res.ok) {
+              failCount += 1
+              disabledUntil = Date.now() + Math.min(disabledTtlMs, 15000 * Math.pow(2, Math.min(failCount, 5)))
+              return prev?.data ?? null
+            }
+            failCount = 0
+            const etag = res.headers?.get?.('ETag') || ''
+            const body = await res.json()
+            const normalized = normalizeIntentLinksMap(body)
+            cache.set(ws, { etag, data: normalized })
+            return normalized
+          } catch {
+            failCount += 1
+            disabledUntil = Date.now() + Math.min(disabledTtlMs, 15000 * Math.pow(2, Math.min(failCount, 5)))
+            return prev?.data ?? null
+          } finally {
+            if (flights.get(ws) === task) flights.delete(ws)
+          }
+        })()
+        flights.set(ws, task)
+        return task
+      }
+
+      return {
+        load,
+        peek: (ws) => cache.get(String(ws || '').trim())?.data ?? null,
+        isDisabled: () => Date.now() < disabledUntil,
+        reset() {
+          cache.clear()
+          flights.clear()
+          disabledUntil = 0
+          failCount = 0
+        },
+      }
+    }
+
+    const intentLinksSync = createIntentLinksFetcher()
+
+    function computeRevealOffsetForAtomIndex(plan, targetAtomIndex) {
+      if (!plan || !Number.isFinite(Number(targetAtomIndex))) return 0
+      const idx = Math.max(0, Math.round(Number(targetAtomIndex)))
+      const maxOffset = Math.max(0, Number(plan.maxOffset) || 0)
+      const lead = Math.min(3, Math.floor((Number(plan.visibleCount) || 8) * 0.25))
+      return Math.max(0, Math.min(maxOffset, idx - lead))
+    }
+
+    function normalizeAgentMatchKey(str) {
+      return String(str || '').trim().toLowerCase().replace(/\s+/g, ' ')
+    }
+
+    function sessionMatchesAgentHint(sessionNode, nameHint, descHint = null) {
+      if (!sessionNode) return false
+      const candidates = [sessionNode.agentName, sessionNode.label, sessionNode.title, sessionNode.role]
+        .map(normalizeAgentMatchKey)
+        .filter(Boolean)
+      if (!candidates.length) return false
+      const nHint = normalizeAgentMatchKey(nameHint)
+      if (nHint && nHint.length >= 2) {
+        for (const c of candidates) {
+          if (c === nHint || c.includes(nHint) || nHint.includes(c)) return true
+        }
+      }
+      const dHint = normalizeAgentMatchKey(descHint)
+      if (dHint && dHint.length >= 4) {
+        const snippet = dHint.slice(0, 28)
+        for (const c of candidates) {
+          if (c.includes(snippet) || snippet.includes(c)) return true
+        }
+      }
+      return false
+    }
+
+    function resolvePlacementPointOnLayout(sessionId, placementId, layout, direction = 'lr') {
+      if (!sessionId || !placementId || !layout) return null
+      const ctxId = `ctx::${sessionId}::${placementId}`
+      const flat = layout.byId?.get(ctxId)
+      if (flat) {
+        return {
+          found: 'visible',
+          nodeId: flat.id,
+          x: flat.x,
+          y: direction === 'tb' ? flat.y : (flat.railY ?? flat.y),
+          node: flat,
+        }
+      }
+      const spine = (layout.groupSpines || []).find((s) => s && s.nodeId === ctxId)
+      if (spine) {
+        return {
+          found: 'visible',
+          nodeId: ctxId,
+          x: spine.midX,
+          y: spine.midY,
+          node: null,
+        }
+      }
+      // Check windowed projectionPlans for hidden placement (Case A Edge Portal)
+      const plans = Array.isArray(layout.projectionPlans) ? layout.projectionPlans : []
+      for (const plan of plans) {
+        if (!plan || plan.sessionId !== sessionId || !plan.isWindowed || plan.isExpandedAll) continue
+        const atomIdx = plan.placementIndexById?.get(String(placementId))
+        if (atomIdx == null) continue
+        if (atomIdx < plan.windowStart) {
+          const anchor =
+            (plan.beforeAnchorId && layout.byId?.get(plan.beforeAnchorId)) ||
+            (plan.firstVisibleAtomId && layout.byId?.get(plan.firstVisibleAtomId)) ||
+            null
+          if (anchor) {
+            return {
+              found: 'hidden',
+              side: 'before',
+              atomIndex: atomIdx,
+              plan,
+              anchorNode: anchor,
+              x: anchor.x,
+              y: direction === 'tb' ? anchor.y : (anchor.railY ?? anchor.y),
+            }
+          }
+        } else if (atomIdx >= plan.windowEnd) {
+          const anchor =
+            (plan.afterAnchorId && layout.byId?.get(plan.afterAnchorId)) ||
+            (plan.lastVisibleAtomId && layout.byId?.get(plan.lastVisibleAtomId)) ||
+            null
+          if (anchor) {
+            return {
+              found: 'hidden',
+              side: 'after',
+              atomIndex: atomIdx,
+              plan,
+              anchorNode: anchor,
+              x: anchor.x,
+              y: direction === 'tb' ? anchor.y : (anchor.railY ?? anchor.y),
+            }
+          }
+        }
+      }
+      return null
+    }
+
+    function computeHoverLineageOverlay({
+      hoveredSessionId,
+      layout,
+      graph,
+      treeCache = {},
+      sceneView = null,
+      direction = 'lr',
+      canvasSize = null,
+      cam = null,
+    }) {
+      if (!hoveredSessionId || !layout?.byId) return null
+      const hoveredNode = layout.byId.get(hoveredSessionId)
+      if (!hoveredNode || hoveredNode.kind !== 'session') return null
+
+      const isTB = direction === 'tb'
+      const childCreatedMs = Number(hoveredNode.createdAtMs || hoveredNode.createdAt || 0) || 0
+      const hoveredTree = treeCache?.[hoveredSessionId] || null
+
+      const isFork =
+        hoveredNode.spawnKind === 'fork' ||
+        hoveredNode.isSeeded === true ||
+        hoveredNode.edgeType === 'lineage' ||
+        Boolean(hoveredTree?.forkMeta?.isSeeded)
+      const isSpawn = !isFork && (hoveredNode.spawnKind === 'spawn' || hoveredNode.edgeType === 'spawn')
+
+      const parentId =
+        hoveredNode.parentId && hoveredNode.parentId !== 'WORKSPACE_ROOT'
+          ? hoveredNode.parentId
+          : (hoveredNode.parentSession || hoveredTree?.forkMeta?.parentSessionId || null)
+      const parentNode = parentId ? layout.byId.get(parentId) : null
+      const parentTree = parentId ? treeCache?.[parentId] : null
+
+      let lineageConnector = null
+      let railPortal = null
+      const viewportPortals = []
+      const seenViewportPortalIds = new Set()
+
+      const maybeAddViewportPortal = (peerNode, relation, label) => {
+        if (!peerNode || !sceneView || seenViewportPortalIds.has(`${relation}:${peerNode.id}`)) return
+        const offTop = peerNode.y + peerNode.h / 2 < sceneView.minY + 12
+        const offBottom = peerNode.y - peerNode.h / 2 > sceneView.maxY - 12
+        const offLeft = peerNode.x + peerNode.w / 2 < sceneView.minX + 12
+        const offRight = peerNode.x - peerNode.w / 2 > sceneView.maxX - 12
+        if (!offTop && !offBottom && !offLeft && !offRight) return
+        seenViewportPortalIds.add(`${relation}:${peerNode.id}`)
+        const edge = offTop ? 'top' : (offBottom ? 'bottom' : (offLeft ? 'left' : 'right'))
+        const arrow = edge === 'top' ? '↑' : (edge === 'bottom' ? '↓' : (edge === 'left' ? '←' : '→'))
+        const screenX = cam && canvasSize?.width
+          ? Math.max(68, Math.min(canvasSize.width - 68, peerNode.x * cam.zoom + cam.x))
+          : null
+        viewportPortals.push({
+          id: `vp-portal::${relation}::${peerNode.id}`,
+          targetSessionId: peerNode.id,
+          relation,
+          edge,
+          arrow,
+          label: `${arrow} ${label}`,
+          screenX,
+          node: peerNode,
+        })
+      }
+
+      if ((isSpawn || isFork) && parentNode) {
+        let matchedPlacementId = null
+        let matchedTurn = null
+        const spawnEvents = Array.isArray(parentTree?.spawnEvents) ? parentTree.spawnEvents : []
+        const parentPlacements = Array.isArray(parentTree?.placements) ? parentTree.placements : []
+
+        if (isFork) {
+          const evExact = spawnEvents.find((ev) => ev && ev.isFork && ev.childSessionId === hoveredNode.id) ||
+            spawnEvents.find((ev) => ev && ev.childSessionId === hoveredNode.id)
+          const evByName = !evExact && spawnEvents.find((ev) => ev && ev.isFork && sessionMatchesAgentHint(hoveredNode, ev.childName, ev.description))
+          const chosenEv = evExact || evByName
+          if (chosenEv?.placementId) {
+            matchedPlacementId = chosenEv.placementId
+            matchedTurn = chosenEv.turn || null
+          } else if (parentPlacements.length > 0 && childCreatedMs > 0) {
+            let best = null
+            for (const p of parentPlacements) {
+              const t = Number(p.createdAt) || 0
+              if (t > 0 && t <= childCreatedMs + 5000) best = p
+            }
+            if (best) {
+              matchedPlacementId = resolvePlacementId(best)
+              matchedTurn = best.turn || null
+            }
+          }
+        } else {
+          // Spawn priority: 1) childSessionId -> 2) childName/description -> 3) nearest spawnEvent/placement <= createdAtMs + 5000
+          const evExact = spawnEvents.find((ev) => ev && ev.childSessionId === hoveredNode.id)
+          const evByName = !evExact && spawnEvents.find((ev) => ev && sessionMatchesAgentHint(hoveredNode, ev.childName, ev.description))
+          let chosenEv = evExact || evByName || null
+          if (!chosenEv && spawnEvents.length > 0 && childCreatedMs > 0) {
+            for (const ev of spawnEvents) {
+              if (ev.timeMs > 0 && ev.timeMs <= childCreatedMs + 5000) {
+                if (!chosenEv || ev.timeMs >= chosenEv.timeMs) chosenEv = ev
+              }
+            }
+          }
+          if (chosenEv?.placementId) {
+            matchedPlacementId = chosenEv.placementId
+            matchedTurn = chosenEv.turn || null
+          } else if (parentPlacements.length > 0 && childCreatedMs > 0) {
+            let best = null
+            for (const p of parentPlacements) {
+              const t = Number(p.createdAt) || 0
+              if (t > 0 && t <= childCreatedMs + 5000) best = p
+            }
+            if (best) {
+              matchedPlacementId = resolvePlacementId(best)
+              matchedTurn = best.turn || null
+            }
+          }
+        }
+
+        const resolvedParentPt = matchedPlacementId
+          ? resolvePlacementPointOnLayout(parentId, matchedPlacementId, layout, direction)
+          : null
+
+        let fromX = isTB ? parentNode.x : parentNode.x + parentNode.w / 2
+        let fromY = isTB ? parentNode.y + parentNode.h / 2 : parentNode.y
+        let anchorType = 'capsule'
+
+        if (resolvedParentPt?.found === 'visible') {
+          fromX = resolvedParentPt.x
+          fromY = resolvedParentPt.y
+          anchorType = 'placement'
+        } else if (resolvedParentPt?.found === 'hidden') {
+          fromX = resolvedParentPt.x
+          fromY = resolvedParentPt.y
+          anchorType = 'rail-portal'
+          const side = resolvedParentPt.side
+          const turnHint = matchedTurn ? `T${matchedTurn}` : `#${resolvedParentPt.atomIndex + 1}`
+          const portalText = isFork
+            ? (side === 'before' ? `← 分叉自前文 (${turnHint})` : `分叉自后文 (${turnHint}) →`)
+            : (side === 'before' ? `← 派生于前文 (${turnHint})` : `派生于后文 (${turnHint}) →`)
+          railPortal = {
+            id: `rail-portal::${parentId}::${matchedPlacementId}`,
+            kind: isFork ? 'fork' : 'spawn',
+            side,
+            parentSessionId: parentId,
+            childSessionId: hoveredNode.id,
+            targetPlacementId: matchedPlacementId,
+            groupKey: resolvedParentPt.plan.groupKey,
+            targetAtomIndex: resolvedParentPt.atomIndex,
+            revealOffset: computeRevealOffsetForAtomIndex(resolvedParentPt.plan, resolvedParentPt.atomIndex),
+            maxOffset: resolvedParentPt.plan.maxOffset,
+            x: fromX,
+            y: fromY,
+            label: portalText,
+          }
+        }
+
+        // Target coordinate on child: for fork prefer child's fork boundary or first rail tick if expanded; else child capsule entry
+        let toX = isTB ? hoveredNode.x : hoveredNode.x - hoveredNode.w / 2
+        let toY = isTB ? hoveredNode.y - hoveredNode.h / 2 : hoveredNode.y
+        if (isFork) {
+          const childForkPid =
+            hoveredTree?.forkMeta?.firstPostForkPlacementId ||
+            hoveredTree?.forkMeta?.forkPlacementId ||
+            (Array.isArray(hoveredTree?.placements) && hoveredTree.placements[0] ? resolvePlacementId(hoveredTree.placements[0]) : null)
+          const childRailPt = childForkPid
+            ? resolvePlacementPointOnLayout(hoveredNode.id, childForkPid, layout, direction)
+            : null
+          if (childRailPt?.found === 'visible') {
+            toX = childRailPt.x
+            toY = childRailPt.y
+          } else {
+            toX = isTB ? hoveredNode.x - hoveredNode.w / 2 : hoveredNode.x
+            toY = isTB ? hoveredNode.y : hoveredNode.y - hoveredNode.h / 2
+          }
+        }
+
+        let pathD = ''
+        if (isFork) {
+          // Crisp orthogonal/vertical solid fork stem dropping directly into the child's rail
+          if (isTB) {
+            const midX = Math.round((fromX + toX) / 2)
+            pathD = `M ${fromX.toFixed(1)} ${fromY.toFixed(1)} L ${midX.toFixed(1)} ${fromY.toFixed(1)} L ${midX.toFixed(1)} ${toY.toFixed(1)} L ${toX.toFixed(1)} ${toY.toFixed(1)}`
+          } else {
+            const dropY = Math.round(fromY + (toY - fromY) * 0.65)
+            pathD = `M ${fromX.toFixed(1)} ${fromY.toFixed(1)} L ${fromX.toFixed(1)} ${dropY.toFixed(1)} L ${toX.toFixed(1)} ${dropY.toFixed(1)} L ${toX.toFixed(1)} ${toY.toFixed(1)}`
+          }
+        } else {
+          // Sleek curved Bezier arc for independent spawn
+          const dx = toX - fromX
+          const dy = toY - fromY
+          if (isTB) {
+            const cx1 = fromX + Math.sign(dx || 1) * Math.max(24, Math.abs(dx) * 0.45)
+            const cy1 = fromY + dy * 0.25
+            const cx2 = toX - Math.sign(dx || 1) * Math.max(24, Math.abs(dx) * 0.35)
+            const cy2 = toY - dy * 0.25
+            pathD = `M ${fromX.toFixed(1)} ${fromY.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${toX.toFixed(1)} ${toY.toFixed(1)}`
+          } else {
+            const cx1 = fromX
+            const cy1 = fromY + Math.sign(dy || 1) * Math.max(24, Math.abs(dy) * 0.55)
+            const cx2 = toX - Math.max(26, Math.abs(dx) * 0.32)
+            const cy2 = toY
+            pathD = `M ${fromX.toFixed(1)} ${fromY.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${toX.toFixed(1)} ${toY.toFixed(1)}`
+          }
+        }
+
+        lineageConnector = {
+          kind: isFork ? 'fork' : 'spawn',
+          parentSessionId: parentId,
+          childSessionId: hoveredNode.id,
+          placementId: matchedPlacementId,
+          anchorType,
+          fromX,
+          fromY,
+          toX,
+          toY,
+          pathD,
+        }
+
+        maybeAddViewportPortal(parentNode, 'parent', `来自 ${shortText(parentNode.agentName || parentNode.title, 16)}`)
+      }
+
+      // Inter-agent send_message communication arcs (both outgoing & incoming)
+      const allSessionNodes = (graph?.nodes || []).filter((n) => n && n.kind === 'session')
+      const resolvePeerSession = (targetSessionId, targetAgent) => {
+        if (targetSessionId) {
+          const direct = layout.byId.get(targetSessionId) || allSessionNodes.find((s) => s.id === targetSessionId)
+          if (direct && direct.id !== hoveredNode.id) return layout.byId.get(direct.id) || direct
+        }
+        if (targetAgent) {
+          const matched = allSessionNodes.find((s) => s.id !== hoveredNode.id && sessionMatchesAgentHint(s, targetAgent))
+          if (matched) return layout.byId.get(matched.id) || matched
+        }
+        return null
+      }
+
+      const commArcs = []
+      const seenCommKeys = new Set()
+
+      const pushCommArc = ({ dir, fromSid, fromPid, toSid, toPid, peerNode, preview }) => {
+        if (!peerNode) return
+        const dedupeKey = `${dir}:${fromSid}:${fromPid || ''}:${toSid}:${toPid || ''}`
+        if (seenCommKeys.has(dedupeKey)) return
+        seenCommKeys.add(dedupeKey)
+
+        const fromNodeLayout = layout.byId.get(fromSid)
+        const toNodeLayout = layout.byId.get(toSid)
+        if (!fromNodeLayout || !toNodeLayout) return
+
+        const fromPt = fromPid ? resolvePlacementPointOnLayout(fromSid, fromPid, layout, direction) : null
+        const toPt = toPid ? resolvePlacementPointOnLayout(toSid, toPid, layout, direction) : null
+
+        const x1 = fromPt?.x ?? fromNodeLayout.x
+        const y1 = fromPt?.y ?? fromNodeLayout.y
+        const x2 = toPt?.x ?? toNodeLayout.x
+        const y2 = toPt?.y ?? toNodeLayout.y
+
+        const mx = (x1 + x2) / 2
+        const my = (y1 + y2) / 2
+        const dist = Math.hypot(x2 - x1, y2 - y1)
+        const bend = Math.min(54, Math.max(20, dist * 0.2))
+        const ctrlX = isTB ? mx + bend : mx + (dir === 'out' ? bend * 0.35 : -bend * 0.35)
+        const ctrlY = isTB ? my : my - bend * 0.55
+
+        const peerLabel = shortText(peerNode.agentName || peerNode.label || peerNode.title || peerNode.id, 14)
+        const badgeText = dir === 'out' ? `↗ 发给 ${peerLabel}` : `↙ 来自 ${peerLabel}`
+
+        commArcs.push({
+          id: `comm::${dedupeKey}`,
+          direction: dir,
+          fromSessionId: fromSid,
+          toSessionId: toSid,
+          peerSessionId: peerNode.id,
+          fromX: x1,
+          fromY: y1,
+          toX: x2,
+          toY: y2,
+          badgeX: (x1 + 2 * ctrlX + x2) / 4,
+          badgeY: (y1 + 2 * ctrlY + y2) / 4,
+          pathD: `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`,
+          badgeText,
+          preview: preview || '',
+        })
+
+        const peerInLayout = layout.byId.get(peerNode.id)
+        if (peerInLayout) {
+          maybeAddViewportPortal(
+            peerInLayout,
+            dir === 'out' ? 'comm-out' : 'comm-in',
+            dir === 'out' ? `发往 ${peerLabel}` : `来自 ${peerLabel}`,
+          )
+        }
+      }
+
+      // 1. Outgoing & explicit incoming commEvents on hoveredTree
+      for (const ev of Array.isArray(hoveredTree?.commEvents) ? hoveredTree.commEvents : []) {
+        if (!ev) continue
+        const peer = resolvePeerSession(ev.targetSessionId, ev.targetAgent)
+        if (!peer) continue
+        if (ev.direction === 'in') {
+          pushCommArc({
+            dir: 'in',
+            fromSid: peer.id,
+            fromPid: null,
+            toSid: hoveredNode.id,
+            toPid: ev.placementId,
+            peerNode: peer,
+            preview: ev.preview,
+          })
+        } else {
+          pushCommArc({
+            dir: 'out',
+            fromSid: hoveredNode.id,
+            fromPid: ev.placementId,
+            toSid: peer.id,
+            toPid: null,
+            peerNode: peer,
+            preview: ev.preview,
+          })
+        }
+      }
+
+      // 2. Incoming commEvents discovered from other loaded trees targeting hoveredNode
+      if (treeCache && typeof treeCache === 'object') {
+        for (const [otherSid, otherTree] of Object.entries(treeCache)) {
+          if (!otherTree || otherSid === hoveredNode.id) continue
+          const otherNode = layout.byId.get(otherSid)
+          if (!otherNode) continue
+          for (const ev of Array.isArray(otherTree.commEvents) ? otherTree.commEvents : []) {
+            if (!ev || ev.direction === 'in') continue
+            const hitsHovered =
+              (ev.targetSessionId && ev.targetSessionId === hoveredNode.id) ||
+              (ev.targetAgent && sessionMatchesAgentHint(hoveredNode, ev.targetAgent))
+            if (!hitsHovered) continue
+            pushCommArc({
+              dir: 'in',
+              fromSid: otherSid,
+              fromPid: ev.placementId,
+              toSid: hoveredNode.id,
+              toPid: null,
+              peerNode: otherNode,
+              preview: ev.preview,
+            })
+          }
+        }
+      }
+
+      if (!lineageConnector && !railPortal && commArcs.length === 0 && viewportPortals.length === 0) {
+        return null
+      }
+
+      return {
+        hoveredSessionId,
+        lineageConnector,
+        railPortal,
+        commArcs,
+        viewportPortals,
+      }
+    }
+
+    /* ======================================================================
        SCOPED CSS — PAPER & GRAPHITE INK + DARK INK-SLATE
        ====================================================================== */
     const CSS = `
@@ -7879,6 +8553,256 @@ window.__ModuleLoader__.load({
 
 .nt-sess-dot.active {
   box-shadow: 0 0 0 2px rgba(21, 128, 61, 0.28);
+}
+
+@keyframes dsh-nt-lamp-breathe {
+  0%, 100% {
+    background: #2563eb;
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.36), 0 0 7px rgba(37, 99, 235, 0.56);
+    transform: scale(1);
+  }
+  50% {
+    background: #38bdf8;
+    box-shadow: 0 0 0 4.5px rgba(56, 189, 248, 0.18), 0 0 12px rgba(56, 189, 248, 0.78);
+    transform: scale(1.16);
+  }
+}
+
+.dsh-nt-lamp-running {
+  background: #2563eb !important;
+  box-shadow: 0 0 0 2.5px rgba(56, 189, 248, 0.34), 0 0 8px rgba(37, 99, 235, 0.62);
+  animation: dsh-nt-lamp-breathe 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dsh-nt-lamp-running {
+    animation: none;
+  }
+}
+
+/* Isomorphic Multi-Intent Tags on Session & Subagent Capsules */
+.nt-intent-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.nt-sess-pill.vertical .nt-intent-tags {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nt-intent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 52px;
+  height: 15px;
+  padding: 0 4.5px;
+  border-radius: 999px;
+  border: 1px solid var(--nt-card-border);
+  background: var(--nt-pill-bg);
+  color: var(--nt-text-sub);
+  font: 500 8.5px/1 var(--nt-font);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.nt-sess-pill.vertical .nt-intent-pill {
+  max-width: 18px;
+  width: 18px;
+  height: 16px;
+  padding: 0;
+  justify-content: center;
+}
+
+.nt-sess-pill.vertical .nt-intent-label {
+  display: none;
+}
+
+.nt-intent-pill:hover {
+  border-color: var(--nt-active-ring);
+  color: var(--nt-text);
+  background: var(--nt-btn-hover);
+}
+
+.nt-intent-dot {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.nt-intent-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.nt-intent-more {
+  max-width: 28px;
+  padding: 0 4px;
+  font-family: var(--nt-mono);
+  font-weight: 600;
+}
+
+.nt-intent-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 140px;
+  max-width: 220px;
+  padding: 5px;
+  border-radius: 9px;
+  background: var(--nt-tip-bg);
+  border: 1px solid var(--nt-tip-border);
+  box-shadow: var(--nt-tip-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  z-index: 18;
+}
+
+.nt-intent-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 3.5px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nt-tip-title);
+  font: 500 10.5px/1.25 var(--nt-font);
+  text-align: left;
+  cursor: pointer;
+}
+
+.nt-intent-popover-item:hover {
+  background: var(--nt-btn-hover);
+}
+
+/* Inherited Context Prefix Ticks & Portal Reveal Pulse */
+.nt-atom-inherited {
+  opacity: 0.52;
+}
+
+.nt-atom-inherited:hover,
+.nt-atom-inherited.hi {
+  opacity: 1;
+}
+
+@keyframes nt-portal-pulse {
+  0%, 100% { filter: drop-shadow(0 0 0px rgba(37, 99, 235, 0)); }
+  45% { filter: drop-shadow(0 0 7px rgba(56, 189, 248, 0.95)); }
+}
+
+.nt-atom-pulse {
+  animation: nt-portal-pulse 0.8s ease-in-out 2;
+}
+
+/* Package B: Top-Layer Hover Lineage Overlay & Edge Portals */
+.dsh-nt-lineage-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.nt-edge-portal-chip {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  margin-top: -6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2.5px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.52);
+  background: var(--nt-tip-bg);
+  color: #1d4ed8;
+  font: 600 9.5px/1.2 var(--nt-font);
+  box-shadow: var(--nt-tip-shadow);
+  cursor: pointer;
+  white-space: nowrap;
+  z-index: 9;
+  transition: transform 0.12s, background 0.12s, border-color 0.12s;
+}
+
+.nt-root.dark .nt-edge-portal-chip {
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.62);
+}
+
+.nt-edge-portal-chip.spawn {
+  border-color: rgba(217, 119, 6, 0.55);
+  color: #b45309;
+}
+
+.nt-root.dark .nt-edge-portal-chip.spawn {
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.62);
+}
+
+.nt-edge-portal-chip:hover {
+  transform: translate(-50%, -104%);
+  background: var(--nt-btn-hover);
+}
+
+.nt-vp-portal-pill {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(168, 85, 247, 0.48);
+  background: var(--nt-tip-bg);
+  color: #7e22ce;
+  font: 600 10.5px/1.2 var(--nt-font);
+  box-shadow: var(--nt-tip-shadow);
+  cursor: pointer;
+  white-space: nowrap;
+  z-index: 12;
+  transition: background 0.12s, transform 0.12s;
+}
+
+.nt-root.dark .nt-vp-portal-pill {
+  color: #d8b4fe;
+  border-color: rgba(192, 132, 252, 0.58);
+}
+
+.nt-vp-portal-pill:hover {
+  background: var(--nt-btn-hover);
+}
+
+.nt-comm-badge {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  background: var(--nt-tip-bg);
+  border: 1px solid rgba(168, 85, 247, 0.44);
+  color: #7e22ce;
+  font: 600 9px/1.2 var(--nt-font);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.10);
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 8;
+}
+
+.nt-root.dark .nt-comm-badge {
+  color: #e9d5ff;
+  border-color: rgba(192, 132, 252, 0.52);
 }
 
 .nt-sess-title {
@@ -8488,6 +9412,8 @@ window.__ModuleLoader__.load({
         return state?.byId?.[activeSid]?.cwd || ''
       }) || ''
 
+      const browserRunningKey = useSessionsSafe((state) => extractRunningSessionIdsFromStore(state).join('\u0001')) || ''
+
       const storeWorkspaces = useWorkspacesSafe((state) => (Array.isArray(state?.items) ? state.items : [])) || []
 
       const workspaceMatchBySession = useMemo(() => {
@@ -8513,8 +9439,179 @@ window.__ModuleLoader__.load({
       const [selectedId, setSelectedId] = useState(null)
       const [detailOpenId, setDetailOpenId] = useState(null)
       const [hoveredId, setHoveredId] = useState(null)
+      const [portalHoverSessionId, setPortalHoverSessionId] = useState(null)
+      const [pulsingNodeId, setPulsingNodeId] = useState(null)
+      const [openIntentPopoverSid, setOpenIntentPopoverSid] = useState(null)
+      const [intentLinksState, setIntentLinksState] = useState(() => {
+        const ws = effectiveWorkspace || ''
+        const globalMap = typeof window !== 'undefined' ? window.__DSH_INTENT_TREE_LINKS__?.[ws] : null
+        return globalMap ? normalizeIntentLinksMap(globalMap) : {}
+      })
       const [search, setSearch] = useState('')
       const [matchIdx, setMatchIdx] = useState(-1)
+      const pendingFocusSessionIdRef = useRef(null)
+      const hoverLeaveGraceRef = useRef(null)
+      const pulseTimerRef = useRef(null)
+
+      useEffect(() => () => {
+        if (hoverLeaveGraceRef.current) clearTimeout(hoverLeaveGraceRef.current)
+        if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current)
+      }, [])
+
+      const runningSessionIdSet = useMemo(() => {
+        const set = new Set()
+        if (browserRunningKey) {
+          for (const sid of browserRunningKey.split('\u0001')) {
+            if (sid) set.add(sid)
+          }
+        }
+        if (Array.isArray(graph?.runningSessionIds)) {
+          for (const sid of graph.runningSessionIds) {
+            if (sid) set.add(String(sid))
+          }
+        }
+        if (Array.isArray(graph?.nodes)) {
+          for (const n of graph.nodes) {
+            if (n && n.kind === 'session' && n.isRunning === true && n.id) {
+              set.add(String(n.id))
+            }
+          }
+        }
+        return set
+      }, [browserRunningKey, graph])
+
+      const activeWorkspacePath = graph?.workspace || effectiveWorkspace || ''
+
+      // Multi-intent links sourcing: zero hard coupling with intent-tree plugin
+      useEffect(() => {
+        const ws = activeWorkspacePath
+        if (!ws) return
+        let cancelled = false
+        const readGlobal = () => {
+          const raw = typeof window !== 'undefined' ? window.__DSH_INTENT_TREE_LINKS__?.[ws] : null
+          return raw ? normalizeIntentLinksMap(raw) : null
+        }
+        const initialGlobal = readGlobal()
+        if (initialGlobal) {
+          setIntentLinksState(initialGlobal)
+        } else {
+          const peeked = intentLinksSync.peek(ws)
+          if (peeked) setIntentLinksState(peeked)
+        }
+
+        const onLinksUpdated = (ev) => {
+          const detail = ev?.detail || {}
+          if (detail.workspace && detail.workspace !== ws) return
+          const raw = detail.bySessionId || detail.links || detail.bySession || (typeof window !== 'undefined' ? window.__DSH_INTENT_TREE_LINKS__?.[ws] : null)
+          if (raw) {
+            setIntentLinksState(normalizeIntentLinksMap(raw))
+          }
+        }
+        if (typeof window !== 'undefined') {
+          window.addEventListener('dsh:intent-tree:links-updated', onLinksUpdated)
+        }
+
+        if (tabVisible && typeof fetch === 'function') {
+          void intentLinksSync.load(ws).then((fetched) => {
+            if (cancelled || !fetched) return
+            const latestGlobal = readGlobal()
+            setIntentLinksState(latestGlobal && Object.keys(latestGlobal).length > 0 ? { ...fetched, ...latestGlobal } : fetched)
+          })
+        }
+
+        return () => {
+          cancelled = true
+          if (typeof window !== 'undefined') {
+            window.removeEventListener('dsh:intent-tree:links-updated', onLinksUpdated)
+          }
+        }
+      }, [activeWorkspacePath, tabVisible])
+
+      // Bidirectional jump listener: dsh:node-tree:focus-session
+      useEffect(() => {
+        if (typeof window === 'undefined') return
+        const onFocusSession = (ev) => {
+          const sid = ev?.detail?.sessionId ? String(ev.detail.sessionId).trim() : ''
+          if (!sid) return
+          const rawNodes = Array.isArray(graph?.nodes) ? graph.nodes : []
+          const byIdRaw = new Map(rawNodes.map((n) => [n.id, n]))
+          if (!byIdRaw.has(sid)) return
+
+          // Expand entire ancestor lineage so target session is uncollapsed
+          const ancestors = []
+          const seen = new Set()
+          let cur = byIdRaw.get(sid)
+          while (cur && !seen.has(cur.id)) {
+            seen.add(cur.id)
+            const pid = cur.parentId && cur.parentId !== 'WORKSPACE_ROOT' && byIdRaw.has(cur.parentId)
+              ? cur.parentId
+              : (cur.parentSession && byIdRaw.has(cur.parentSession) ? cur.parentSession : null)
+            if (pid) {
+              ancestors.push(pid)
+              cur = byIdRaw.get(pid)
+            } else {
+              break
+            }
+          }
+          if (ancestors.length > 0) {
+            setCollapsedSessionChildren((prev) => {
+              let next = null
+              for (const anc of ancestors) {
+                if (prev[anc]) {
+                  if (!next) next = { ...prev }
+                  delete next[anc]
+                }
+              }
+              return next || prev
+            })
+            setExpandedSessionChildren((prev) => {
+              let next = null
+              for (const anc of ancestors) {
+                if (!prev[anc]) {
+                  if (!next) next = { ...prev }
+                  next[anc] = true
+                }
+              }
+              return next || prev
+            })
+          }
+
+          // Ensure target session & ancestors sit inside their parent virtual windows
+          const parentChildrenMap = new Map()
+          for (const n of rawNodes) {
+            if (!n || n.kind !== 'session') continue
+            const pKey = n.parentId && byIdRaw.has(n.parentId) ? n.parentId : 'WORKSPACE_ROOT'
+            if (!parentChildrenMap.has(pKey)) parentChildrenMap.set(pKey, [])
+            parentChildrenMap.get(pKey).push(n)
+          }
+          for (const list of parentChildrenMap.values()) list.sort(compareCreatedDesc)
+          const chainToEnsure = [sid, ...ancestors]
+          setWindowOffsets((prev) => {
+            let next = null
+            for (const memberId of chainToEnsure) {
+              const member = byIdRaw.get(memberId)
+              if (!member) continue
+              const pKey = member.parentId && byIdRaw.has(member.parentId) ? member.parentId : 'WORKSPACE_ROOT'
+              const sibs = parentChildrenMap.get(pKey) || []
+              if (sibs.length <= DEFAULT_VIRTUAL_WINDOW_SIZE) continue
+              const idx = sibs.findIndex((s) => s.id === memberId)
+              if (idx < 0) continue
+              const maxOff = Math.max(0, sibs.length - DEFAULT_VIRTUAL_WINDOW_SIZE)
+              const desired = Math.max(0, Math.min(maxOff, idx - Math.floor(DEFAULT_VIRTUAL_WINDOW_SIZE / 2)))
+              if (prev[pKey] !== desired) {
+                if (!next) next = { ...prev }
+                next[pKey] = desired
+              }
+            }
+            return next || prev
+          })
+
+          setSelectedId(sid)
+          pendingFocusSessionIdRef.current = sid
+        }
+        window.addEventListener('dsh:node-tree:focus-session', onFocusSession)
+        return () => window.removeEventListener('dsh:node-tree:focus-session', onFocusSession)
+      }, [graph])
 
       // Panorama state: cached session trees + which sessions have their context rails open
       const [treeCache, setTreeCache] = useState(() => {
@@ -9370,6 +10467,7 @@ window.__ModuleLoader__.load({
           railWindowPx: dynamicRailWindowPx,
           tokenHeight: tokenHeightCfg,
           itemGap,
+          intentLinksBySession: intentLinksState,
         })
       }, [
         graph,
@@ -9387,6 +10485,7 @@ window.__ModuleLoader__.load({
         dynamicRailWindowPx,
         tokenHeightCfg,
         itemGap,
+        intentLinksState,
       ])
 
       virtualWindowsRef.current = layout.virtualWindows
@@ -9485,6 +10584,78 @@ window.__ModuleLoader__.load({
           y: rect.height * 0.42 - node.y * targetZoom,
         }, 220)
       }, [animateCameraTo])
+
+      // Complete pending dsh:node-tree:focus-session camera pan once expanded layout includes the target node
+      useEffect(() => {
+        const pendingSid = pendingFocusSessionIdRef.current
+        if (!pendingSid) return
+        const target = layout.byId.get(pendingSid)
+        if (!target) return
+        pendingFocusSessionIdRef.current = null
+        flyToNode(target, 1.0)
+      }, [layout, flyToNode])
+
+      const activeHoverSessionId = useMemo(() => {
+        if (portalHoverSessionId && layout.byId.get(portalHoverSessionId)?.kind === 'session') {
+          return portalHoverSessionId
+        }
+        if (hoveredId && layout.byId.get(hoveredId)?.kind === 'session') {
+          return hoveredId
+        }
+        return null
+      }, [portalHoverSessionId, hoveredId, layout])
+
+      // On session hover, opportunistically warm parent timeline (deduped & ETag-cached) for exact spawn/fork placement
+      useEffect(() => {
+        if (!activeHoverSessionId || !view.visible) return
+        const n = layout.byId.get(activeHoverSessionId)
+        if (!n || n.kind !== 'session') return
+        const parentId = n.parentId && n.parentId !== 'WORKSPACE_ROOT' ? n.parentId : n.parentSession
+        if (parentId && !treeCache[parentId]) {
+          void fetchSessionTreeData(parentId, { silent: true })
+        }
+        if (!treeCache[activeHoverSessionId]) {
+          void fetchSessionTreeData(activeHoverSessionId, { silent: true })
+        }
+      }, [activeHoverSessionId, layout, treeCache, view.visible, fetchSessionTreeData])
+
+      const handleRevealRailPortal = useCallback((portal) => {
+        if (!portal || !portal.groupKey) return
+        setExpandedWindowGroups((prev) => {
+          if (!prev[portal.groupKey]) return prev
+          const next = { ...prev }
+          delete next[portal.groupKey]
+          return next
+        })
+        setWindowOffsets((prev) => ({
+          ...prev,
+          [portal.groupKey]: portal.revealOffset,
+        }))
+        const targetCtxId = `ctx::${portal.parentSessionId}::${portal.targetPlacementId}`
+        setPulsingNodeId(targetCtxId)
+        if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current)
+        pulseTimerRef.current = setTimeout(() => {
+          setPulsingNodeId((cur) => (cur === targetCtxId ? null : cur))
+        }, 1700)
+      }, [])
+
+      const handleSessionMouseEnter = useCallback((sid) => {
+        if (hoverLeaveGraceRef.current) {
+          clearTimeout(hoverLeaveGraceRef.current)
+          hoverLeaveGraceRef.current = null
+        }
+        setHoveredId(sid)
+        setPortalHoverSessionId(null)
+      }, [])
+
+      const handleSessionMouseLeave = useCallback((sid) => {
+        setHoveredId((cur) => (cur === sid ? null : cur))
+        if (hoverLeaveGraceRef.current) clearTimeout(hoverLeaveGraceRef.current)
+        setPortalHoverSessionId(sid)
+        hoverLeaveGraceRef.current = setTimeout(() => {
+          setPortalHoverSessionId((cur) => (cur === sid ? null : cur))
+        }, 180)
+      }, [])
 
       const focusViewportBands = useCallback((forceCenter = false) => {
         if (!viewportBands.length) return false
@@ -11178,6 +12349,8 @@ window.__ModuleLoader__.load({
         if (n.railFadeLevel === 1) atomCls += ' rail-fade-1'
         else if (n.railFadeLevel === 2) atomCls += ' rail-fade-2'
         else if (n.railFadeLevel >= 3) atomCls += ' rail-fade-3'
+        if (n.isInherited || n.placement?.inherited || n.item?.inherited) atomCls += ' nt-atom-inherited'
+        if (pulsingNodeId === n.id) atomCls += ' nt-atom-pulse'
         if (isMatch || isHovered || isViewportMatch) atomCls += ' hi'
 
         const nodeGap = n.itemGap ?? itemGap
@@ -11369,11 +12542,47 @@ window.__ModuleLoader__.load({
                 gap: nodeGap,
               })
 
+        const isInheritedAtom = Boolean(n.isInherited || p.inherited)
+        const isForkDivider = Boolean(n.isForkBoundary)
+        if (isForkDivider) {
+          const isTB = layoutDir === 'tb'
+          const notchX = isTB ? (n.railX ?? n.x) : left - 0.5
+          const notchY = isTB ? top - 0.5 : (n.railY ?? n.y)
+          parts.push(
+            h('g', { key: 'fork-divider', 'data-fork-divider': '1', pointerEvents: 'none' },
+              isTB
+                ? h('line', {
+                    x1: left - 3,
+                    y1: notchY,
+                    x2: left + n.w + 3,
+                    y2: notchY,
+                    stroke: 'var(--nt-spine-fork)',
+                    strokeWidth: 1.5,
+                    strokeDasharray: '2 1.5',
+                  })
+                : h('line', {
+                    x1: notchX,
+                    y1: top - 3,
+                    x2: notchX,
+                    y2: top + n.h + 3,
+                    stroke: 'var(--nt-spine-fork)',
+                    strokeWidth: 1.5,
+                    strokeDasharray: '2 1.5',
+                  }),
+              h('polygon', {
+                points: `${notchX.toFixed(1)},${(notchY - 3).toFixed(1)} ${(notchX + 3).toFixed(1)},${notchY.toFixed(1)} ${notchX.toFixed(1)},${(notchY + 3).toFixed(1)} ${(notchX - 3).toFixed(1)},${notchY.toFixed(1)}`,
+                fill: 'var(--nt-active-ring)',
+              }),
+            ),
+          )
+        }
+
         return h('g', {
           key: n.id,
           className: cls,
           'data-node-id': n.id,
           'data-node-kind': n.kind,
+          'data-inherited': isInheritedAtom ? '1' : undefined,
           'data-group-block': n.isGroup ? '1' : undefined,
           'data-compression-block': n.isCompression ? '1' : undefined,
           'data-rail-window-key': n.railWindowGroupKey || undefined,
@@ -11535,10 +12744,15 @@ window.__ModuleLoader__.load({
         // 3. Isomorphic Session Capsule (main, subagent, grandchild)
         if (n.kind === 'session') {
           const isActive = Boolean(activeSid && n.id === activeSid)
+          const isRunning = isSessionRunning(n, runningSessionIdSet)
           const isCtxOpen = Boolean(expandedSessionIds[n.id])
           const isExpanding = Boolean(expandingIds[n.id])
           const hasSubs = (n.directChildCount || 0) > 0
           const subsOpen = Boolean(n.childrenExpanded)
+          const intentTags = Array.isArray(n.intentTags) ? n.intentTags : (intentLinksState[n.id] || [])
+          const inlineIntentTags = intentTags.slice(0, 2)
+          const overflowIntentTags = intentTags.slice(2)
+          const isPopoverOpen = openIntentPopoverSid === n.id && overflowIntentTags.length > 0
 
           const isVerticalPill = layoutDir === 'tb'
           let pillCls = 'nt-sess-pill' + (n.isMain ? '' : ' sub') + (isVerticalPill ? ' vertical' : '')
@@ -11554,12 +12768,28 @@ window.__ModuleLoader__.load({
                 ? (dark ? '#fbbf24' : '#c4841c')
                 : (dark ? '#94a3b8' : '#64594a')
 
+          const dispatchFocusIntent = (e, tag) => {
+            e.stopPropagation()
+            setOpenIntentPopoverSid(null)
+            if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+              window.dispatchEvent(new CustomEvent('dsh:intent-tree:focus-node', {
+                detail: {
+                  workspace: activeWorkspacePath,
+                  nodeId: tag.nodeId,
+                  source: 'node-tree',
+                },
+              }))
+            }
+          }
+
           return h('div', {
             key: n.id,
             className: wrapBaseCls,
             style: boxStyle,
-            onMouseEnter: () => setHoveredId(n.id),
-            onMouseLeave: () => setHoveredId((cur) => (cur === n.id ? null : cur)),
+            'data-session-id': n.id,
+            'data-session-running': isRunning ? '1' : undefined,
+            onMouseEnter: () => handleSessionMouseEnter(n.id),
+            onMouseLeave: () => handleSessionMouseLeave(n.id),
             onClick: (e) => {
               e.stopPropagation()
               setSelectedId(n.id)
@@ -11568,9 +12798,74 @@ window.__ModuleLoader__.load({
             onDoubleClick: (e) => { e.stopPropagation(); openSession(n.id) },
             onContextMenu: handleOpenContextMenu,
           },
-            h('div', { className: pillCls, 'data-pill-orientation': isVerticalPill ? 'vertical' : 'horizontal' },
-              h('span', { className: 'nt-sess-dot' + (isActive ? ' active' : ''), style: { background: dotColor } }),
+            h('div', {
+              className: pillCls,
+              'data-pill-orientation': isVerticalPill ? 'vertical' : 'horizontal',
+              'data-session-running': isRunning ? '1' : undefined,
+            },
+              h('span', {
+                className: 'nt-sess-dot' + (isActive ? ' active' : '') + (isRunning ? ' dsh-nt-lamp-running' : ''),
+                'data-running-lamp': isRunning ? '1' : undefined,
+                style: isRunning ? undefined : { background: dotColor },
+                title: isRunning ? '运行中' : undefined,
+              }),
               h('span', { className: 'nt-sess-title', title: n.title }, n.title),
+              intentTags.length > 0 && h('span', {
+                className: 'nt-intent-tags',
+                'data-nt-intent-tags': n.id,
+                onClick: (e) => e.stopPropagation(),
+                onMouseDown: (e) => e.stopPropagation(),
+              },
+                inlineIntentTags.map((tag) =>
+                  h('button', {
+                    key: tag.nodeId,
+                    type: 'button',
+                    className: 'nt-intent-pill',
+                    'data-nt-intent-tag': tag.nodeId,
+                    title: `${tag.title} (${tag.status})`,
+                    onClick: (e) => dispatchFocusIntent(e, tag),
+                  },
+                    h('span', {
+                      className: 'nt-intent-dot',
+                      style: { background: intentStatusColor(tag.status, dark) },
+                    }),
+                    h('span', { className: 'nt-intent-label' }, tag.title),
+                  ),
+                ),
+                overflowIntentTags.length > 0 && h('button', {
+                  key: 'more',
+                  type: 'button',
+                  className: 'nt-intent-pill nt-intent-more',
+                  'data-nt-intent-more': String(overflowIntentTags.length),
+                  title: overflowIntentTags.map((t) => t.title).join(' / '),
+                  onMouseEnter: () => setOpenIntentPopoverSid(n.id),
+                  onClick: (e) => {
+                    e.stopPropagation()
+                    setOpenIntentPopoverSid((cur) => (cur === n.id ? null : n.id))
+                  },
+                }, `+${overflowIntentTags.length}`),
+                isPopoverOpen && h('div', {
+                  className: 'nt-intent-popover',
+                  'data-nt-intent-popover': n.id,
+                  onMouseLeave: () => setOpenIntentPopoverSid((cur) => (cur === n.id ? null : cur)),
+                },
+                  overflowIntentTags.map((tag) =>
+                    h('button', {
+                      key: tag.nodeId,
+                      type: 'button',
+                      className: 'nt-intent-popover-item',
+                      'data-nt-intent-tag': tag.nodeId,
+                      onClick: (e) => dispatchFocusIntent(e, tag),
+                    },
+                      h('span', {
+                        className: 'nt-intent-dot',
+                        style: { background: intentStatusColor(tag.status, dark) },
+                      }),
+                      h('span', { className: 'nt-intent-label' }, tag.title),
+                    ),
+                  ),
+                ),
+              ),
               hasSubs && h('button', {
                 type: 'button',
                 className: 'nt-sess-mini-btn subs',
@@ -11941,8 +13236,33 @@ window.__ModuleLoader__.load({
       const scene = useMemo(() => cullScene(layout, sceneView), [
         layout, sceneView?.minX, sceneView?.minY, sceneView?.maxX, sceneView?.maxY,
       ])
+      const hoverLineageOverlay = useMemo(() => computeHoverLineageOverlay({
+        hoveredSessionId: activeHoverSessionId,
+        layout,
+        graph,
+        treeCache,
+        sceneView,
+        direction: layoutDir,
+        canvasSize,
+        cam,
+      }), [
+        activeHoverSessionId,
+        layout,
+        graph,
+        treeCache,
+        sceneView?.minX,
+        sceneView?.minY,
+        sceneView?.maxX,
+        sceneView?.maxY,
+        layoutDir,
+        canvasSize.width,
+        canvasSize.height,
+        cam.x,
+        cam.y,
+        cam.zoom,
+      ])
       const atomLayer = useMemo(() => h('g', { className: 'nt-layer-atoms' }, scene.atoms.map(renderContextAtom)), [
-        scene, layout, layoutDir, itemGap, dark, hoveredId, chatHoveredNodeId, lineageSet, hasSearch, matchIdSet,
+        scene, layout, layoutDir, itemGap, dark, hoveredId, chatHoveredNodeId, pulsingNodeId, lineageSet, hasSearch, matchIdSet,
         activeSid, viewportVisibleNodeIds, jumpToContainerChild, toggleContainerExpand, switchBranchAndJump, jumpToChatForPlacement,
       ])
       const currentWsVal = graph?.workspace || effectiveWorkspace || ''
@@ -12393,6 +13713,123 @@ window.__ModuleLoader__.load({
             ),
             // HTML DOM layer: ONLY workspace / session capsules & anchor controls (zero context ticks!)
             scene.cards.map(renderHtmlNodeCard),
+            // Package B: Hover-revealed top-layer SVG lineage & inter-agent comm overlay (zero spaghetti when idle!)
+            hoverLineageOverlay && h('svg', {
+              className: 'dsh-nt-lineage-overlay',
+              'data-nt-lineage-overlay': hoverLineageOverlay.hoveredSessionId,
+            },
+              h('defs', null,
+                h('marker', {
+                  id: `nt-comm-arrow-${svgGradInstanceRef.current}`,
+                  viewBox: '0 0 8 8',
+                  refX: 6.5,
+                  refY: 4,
+                  markerWidth: 6,
+                  markerHeight: 6,
+                  orient: 'auto-start-reverse',
+                },
+                  h('path', {
+                    d: 'M 0 1 L 7 4 L 0 7 z',
+                    fill: dark ? '#c084fc' : '#9333ea',
+                  }),
+                ),
+              ),
+              hoverLineageOverlay.lineageConnector && (() => {
+                const lc = hoverLineageOverlay.lineageConnector
+                const isForkLine = lc.kind === 'fork'
+                const strokeColor = isForkLine
+                  ? (dark ? '#60a5fa' : '#2563eb')
+                  : (dark ? '#fbbf24' : '#d97706')
+                return h('g', {
+                  key: 'lineage-conn',
+                  'data-lineage-kind': lc.kind,
+                  'data-lineage-anchor-type': lc.anchorType,
+                  'data-lineage-placement-id': lc.placementId || undefined,
+                },
+                  h('path', {
+                    d: lc.pathD,
+                    fill: 'none',
+                    stroke: strokeColor,
+                    strokeWidth: isForkLine ? 2.1 : 1.75,
+                    strokeDasharray: isForkLine ? undefined : '4.5 3',
+                    strokeLinecap: 'round',
+                    strokeLinejoin: 'round',
+                    opacity: 0.92,
+                  }),
+                  h('circle', {
+                    cx: lc.fromX,
+                    cy: lc.fromY,
+                    r: 4.6,
+                    fill: strokeColor,
+                    opacity: 0.24,
+                  }),
+                  h('circle', {
+                    cx: lc.fromX,
+                    cy: lc.fromY,
+                    r: 2.6,
+                    fill: strokeColor,
+                    stroke: 'var(--nt-bg)',
+                    strokeWidth: 1.1,
+                  }),
+                )
+              })(),
+              (hoverLineageOverlay.commArcs || []).map((arc) =>
+                h('g', {
+                  key: arc.id,
+                  'data-comm-arc': '1',
+                  'data-comm-direction': arc.direction,
+                  'data-comm-peer': arc.peerSessionId,
+                },
+                  h('path', {
+                    d: arc.pathD,
+                    fill: 'none',
+                    stroke: dark ? '#c084fc' : '#9333ea',
+                    strokeWidth: 1.5,
+                    strokeDasharray: '4 3',
+                    strokeLinecap: 'round',
+                    markerEnd: `url(#nt-comm-arrow-${svgGradInstanceRef.current})`,
+                    opacity: 0.88,
+                  }),
+                ),
+              ),
+            ),
+            // Concise hover badges on inter-agent comm arcs
+            hoverLineageOverlay && (hoverLineageOverlay.commArcs || []).map((arc) =>
+              h('div', {
+                key: `badge::${arc.id}`,
+                className: 'nt-comm-badge',
+                'data-comm-badge': arc.peerSessionId,
+                style: { left: arc.badgeX, top: arc.badgeY },
+                title: arc.preview || arc.badgeText,
+              }, arc.badgeText),
+            ),
+            // Case A: Clickable Rail Edge Portal chip docked at parent rail's faded edge
+            hoverLineageOverlay?.railPortal && (() => {
+              const rp = hoverLineageOverlay.railPortal
+              return h('button', {
+                key: rp.id,
+                type: 'button',
+                className: 'nt-edge-portal-chip' + (rp.kind === 'spawn' ? ' spawn' : ''),
+                'data-edge-portal': 'rail',
+                'data-portal-side': rp.side,
+                'data-portal-group-key': rp.groupKey,
+                style: { left: rp.x, top: rp.y },
+                onMouseDown: (e) => e.stopPropagation(),
+                onMouseEnter: () => {
+                  if (hoverLeaveGraceRef.current) {
+                    clearTimeout(hoverLeaveGraceRef.current)
+                    hoverLeaveGraceRef.current = null
+                  }
+                  setPortalHoverSessionId(hoverLineageOverlay.hoveredSessionId)
+                },
+                onMouseLeave: () => handleSessionMouseLeave(hoverLineageOverlay.hoveredSessionId),
+                onClick: (e) => {
+                  e.stopPropagation()
+                  handleRevealRailPortal(rp)
+                },
+                title: '点击滑动父轨以显示确切派生/分叉节点',
+              }, rp.label)
+            })(),
             // Floating collapse pills for expanded rails
             (layout.expandedRailBadges || []).map((badge) => {
               const anchor = layout.byId.get(badge.anchorNodeId)
@@ -12419,6 +13856,49 @@ window.__ModuleLoader__.load({
 
           renderHoverTooltip(),
           renderDetailCard(),
+          // Case B: Viewport-Edge Directional Portals for off-viewport communicating peers / parents
+          hoverLineageOverlay && (hoverLineageOverlay.viewportPortals || []).map((vp, idx) => {
+            const style = {}
+            if (vp.edge === 'top') {
+              style.top = 10 + idx * 28
+              style.left = vp.screenX != null ? vp.screenX : '50%'
+              style.transform = 'translateX(-50%)'
+            } else if (vp.edge === 'bottom') {
+              style.bottom = 44 + idx * 28
+              style.left = vp.screenX != null ? vp.screenX : '50%'
+              style.transform = 'translateX(-50%)'
+            } else if (vp.edge === 'left') {
+              style.left = 10
+              style.top = 48 + idx * 28
+            } else {
+              style.right = 10
+              style.top = 48 + idx * 28
+            }
+            return h('button', {
+              key: vp.id,
+              type: 'button',
+              className: 'nt-vp-portal-pill',
+              'data-edge-portal': 'viewport',
+              'data-portal-edge': vp.edge,
+              'data-portal-target-session': vp.targetSessionId,
+              style,
+              onMouseDown: (e) => e.stopPropagation(),
+              onMouseEnter: () => {
+                if (hoverLeaveGraceRef.current) {
+                  clearTimeout(hoverLeaveGraceRef.current)
+                  hoverLeaveGraceRef.current = null
+                }
+                setPortalHoverSessionId(hoverLineageOverlay.hoveredSessionId)
+              },
+              onMouseLeave: () => handleSessionMouseLeave(hoverLineageOverlay.hoveredSessionId),
+              onClick: (e) => {
+                e.stopPropagation()
+                setSelectedId(vp.targetSessionId)
+                flyToNode(vp.node, 1.0)
+              },
+              title: '点击平滑跳转至该会话',
+            }, vp.label)
+          }),
 
           // Minimal Honest Legend (matching borderless mineral blocks & 1px baseline)
           h('div', { className: 'nt-legend' },
@@ -12688,6 +14168,13 @@ window.__ModuleLoader__.load({
         GOLD_SPINE_STROKE_WIDTH,
         getGoldSpineGradientStops,
         computeTooltipPosition,
+        extractRunningSessionIdsFromStore,
+        isSessionRunning,
+        normalizeIntentLinksMap,
+        intentStatusColor,
+        createIntentLinksFetcher,
+        computeRevealOffsetForAtomIndex,
+        computeHoverLineageOverlay,
         NodeTreeApp,
       },
       apply(ctx) {
