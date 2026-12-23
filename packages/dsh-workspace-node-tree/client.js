@@ -17721,7 +17721,7 @@ window.__ModuleLoader__.load({
             // SINGLE UNIFIED WORLD-COORDINATE CANVAS <svg>:
             // Viewport bands + compression bays + 1px hairline baselines/edges + ALL context atoms + gold group spines
             h('svg', { className: 'nt-canvas-svg', 'data-nt-unified-svg': '1' },
-              (scene.groupSpines.length > 0 || intentChapterOverlays.bands.length > 0) && h('defs', null,
+              scene.groupSpines.length > 0 && h('defs', null,
                 scene.groupSpines.map((spine, idx) => {
                   const gradId = `nt-gold-spine-grad-${svgGradInstanceRef.current}-${idx}-${spine.nestDepth}`
                   const isSpineHi = hoveredId === spine.nodeId
@@ -17745,27 +17745,6 @@ window.__ModuleLoader__.load({
                     h('stop', { offset: '100%', stopColor: stops.end }),
                   )
                 }),
-                // Intent chapter bar gradients (uniform blue; open-ended fade for unfinished, lead-in fade when started off-window)
-                intentChapterOverlays.bands.length > 0 && (() => {
-                  const gid = svgGradInstanceRef.current
-                  const barBlue = dark ? '#60a5fa' : '#2563eb'
-                  const mkGrad = (suffix, x2, y2, stops) => h('linearGradient', {
-                    key: `ic-grad-${suffix}`,
-                    id: `nt-ic-${suffix}-${gid}`,
-                    x1: '0%',
-                    y1: '0%',
-                    x2,
-                    y2,
-                  }, stops.map(([offset, opacity], i) => h('stop', { key: i, offset, stopColor: barBlue, stopOpacity: opacity })))
-                  return [
-                    mkGrad('open-tail-lr', '100%', '0%', [['0%', 1], ['76%', 1], ['100%', 0]]),
-                    mkGrad('open-tail-tb', '0%', '100%', [['0%', 1], ['76%', 1], ['100%', 0]]),
-                    mkGrad('open-lead-lr', '100%', '0%', [['0%', 0], ['14%', 1], ['100%', 1]]),
-                    mkGrad('open-lead-tb', '0%', '100%', [['0%', 0], ['14%', 1], ['100%', 1]]),
-                    mkGrad('open-both-lr', '100%', '0%', [['0%', 0], ['12%', 1], ['78%', 1], ['100%', 0]]),
-                    mkGrad('open-both-tb', '0%', '100%', [['0%', 0], ['12%', 1], ['78%', 1], ['100%', 0]]),
-                  ]
-                })(),
               ),
 
               // Layer 1: Fixed full-lane-height viewport highlight bands (constant cross-axis envelope!)
@@ -18006,7 +17985,7 @@ window.__ModuleLoader__.load({
                 }),
               ),
 
-              // Layer 5.5: Context-Rail Intent Chapter Bars (uniform blue bars across history; completed has closed end cap, unfinished fades open without end cap)
+              // Layer 5.5: Context-Rail Intent Chapter Bars (uniform solid blue rounded bars; completed has closed end cap, unfinished has clean rounded end without cap)
               intentChapterOverlays.bands.length > 0 && h('g', {
                 className: 'nt-layer-intent-chapters',
                 'data-nt-intent-chapters': '1',
@@ -18016,13 +17995,6 @@ window.__ModuleLoader__.load({
                   const isHov = hoveredIntentChapter?.nodeId === band.nodeId && hoveredIntentChapter?.sessionId === band.sessionId
                   const barBlue = dark ? '#60a5fa' : '#2563eb'
                   const endCapColor = dark ? '#4ade80' : '#16a34a'
-                  const gid = svgGradInstanceRef.current
-                  const dirKey = isTB ? 'tb' : 'lr'
-                  const barFill = band.openTail && band.openLead
-                    ? `url(#nt-ic-open-both-${dirKey}-${gid})`
-                    : (band.openTail
-                      ? `url(#nt-ic-open-tail-${dirKey}-${gid})`
-                      : (band.openLead ? `url(#nt-ic-open-lead-${dirKey}-${gid})` : barBlue))
                   const visX = isTB ? (band.x - 1.3) : band.x
                   const visY = isTB ? band.y : (band.y - 1.3)
                   const visW = isTB ? 2.6 : band.w
@@ -18067,7 +18039,7 @@ window.__ModuleLoader__.load({
                       width: visW,
                       height: visH,
                       rx: 1.3,
-                      fill: barFill,
+                      fill: barBlue,
                       opacity: isHov ? 1 : 0.78,
                       pointerEvents: 'none',
                     }),
