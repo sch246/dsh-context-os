@@ -2713,11 +2713,15 @@ window.__ModuleLoader__.load({
         const omittedDrop = cfg.omittedDrop ?? 9
         const bayPad = cfg.frozenBayPad ?? 6
 
+        let waitBridgeGap = 0
         const unitPid = u.placementId || (u.placement ? resolvePlacementId(u.placement) : '')
         if (waitGapsByPid && unitPid && waitGapsByPid.has(unitPid)) {
           const extraGap = Number(waitGapsByPid.get(unitPid)) || 0
           waitGapsByPid.delete(unitPid)
-          if (extraGap > 0) leftX += extraGap
+          if (extraGap > 0) {
+            leftX += extraGap
+            waitBridgeGap = extraGap
+          }
         }
 
         const baseH = u.baseSpan != null ? u.baseSpan : u.h
@@ -2783,8 +2787,9 @@ window.__ModuleLoader__.load({
                 source: structuralParentId,
                 target: flat.id,
                 edgeType: u.isCompression ? 'context-compression' : 'context-active',
-                edgeSemantic: 'materialized-rail',
+                edgeSemantic: waitBridgeGap > 0 ? 'wait-bridge' : 'materialized-rail',
                 isMaterializedRail: true,
+                isWaitBridge: waitBridgeGap > 0,
               })
             }
           } else {
@@ -3047,11 +3052,15 @@ window.__ModuleLoader__.load({
         const omittedDrop = cfg.omittedDrop ?? 9
         const bayPad = cfg.frozenBayPad ?? 6
 
+        let waitBridgeGap = 0
         const unitPid = u.placementId || (u.placement ? resolvePlacementId(u.placement) : '')
         if (waitGapsByPid && unitPid && waitGapsByPid.has(unitPid)) {
           const extraGap = Number(waitGapsByPid.get(unitPid)) || 0
           waitGapsByPid.delete(unitPid)
-          if (extraGap > 0) topY += extraGap
+          if (extraGap > 0) {
+            topY += extraGap
+            waitBridgeGap = extraGap
+          }
         }
 
         const isRailAnchor = u.kind === 'rail-anchor'
@@ -3116,8 +3125,9 @@ window.__ModuleLoader__.load({
                 source: structuralParentId,
                 target: flat.id,
                 edgeType: u.isCompression ? 'context-compression' : 'context-active',
-                edgeSemantic: 'materialized-rail',
+                edgeSemantic: waitBridgeGap > 0 ? 'wait-bridge' : 'materialized-rail',
                 isMaterializedRail: true,
+                isWaitBridge: waitBridgeGap > 0,
               })
             }
           } else {
@@ -3532,10 +3542,13 @@ window.__ModuleLoader__.load({
         const waitGaps = new Map()
         for (const ch of s.mountedCandidateChildren) {
           if (isSessRunning(ch)) continue
-          const spawnRes = resolveSpawnEventForChildSession(ch, parentTree, expandedTrees[ch.id] || null)
+          // Only stretch parent wait-gap when the child has an actually loaded inline rail (never for placeholder stubs!)
+          if (!Array.isArray(ch.ctxRoots) || ch.ctxRoots.length === 0) continue
+          const childTree = expandedTrees[ch.id] || null
+          const spawnRes = resolveSpawnEventForChildSession(ch, parentTree, childTree)
           const spawnPid = spawnRes?.placementId ? String(spawnRes.placementId) : null
           if (!spawnPid || !natStart.has(spawnPid)) continue
-          const returnRes = resolveReturnEventForChildSession(ch, parentTree, spawnRes)
+          const returnRes = resolveReturnEventForChildSession(ch, parentTree, spawnRes, childTree)
           const returnPid = returnRes?.placementId ? String(returnRes.placementId) : null
           if (!returnPid || returnPid === spawnPid || !natStart.has(returnPid)) continue
 
@@ -3543,12 +3556,10 @@ window.__ModuleLoader__.load({
           const rPos = natStart.get(returnPid)
           if (rPos <= sPos) continue
           const naturalInterval = (rPos + (natSpan.get(returnPid) || 0) * 0.5) - (sPos + (natSpan.get(spawnPid) || 0) * 0.5)
-          const childSpan = ch.ctxRoots.length > 0
-            ? Math.max(24, isTB ? (ch.ownRailSpanH || ch.h || 36) : (ch.ownRailSpanW || ch.w || 36))
-            : Math.max(24, ch.mountedStubSpan || 36)
+          const childSpan = Math.max(24, isTB ? (ch.ownRailSpanH || ch.h || 36) : (ch.ownRailSpanW || ch.w || 36))
           const needed = Math.round(childSpan + 10 - naturalInterval)
-          if (needed > 4) {
-            const capped = Math.min(360, needed)
+          if (needed > 6) {
+            const capped = Math.min(320, needed)
             const prev = waitGaps.get(returnPid) || 0
             if (capped > prev) waitGaps.set(returnPid, capped)
           }
@@ -3841,10 +3852,11 @@ window.__ModuleLoader__.load({
               )
 
               for (const ch of s.mountedCandidateChildren) {
-                const spawnRes = resolveSpawnEventForChildSession(ch, parentTree, expandedTrees[ch.id] || null)
+                const childTree = expandedTrees[ch.id] || null
+                const spawnRes = resolveSpawnEventForChildSession(ch, parentTree, childTree)
                 const spawnPid = spawnRes?.placementId ? String(spawnRes.placementId) : null
                 const spawnIdx = spawnPid && pidToIdx.has(spawnPid) ? pidToIdx.get(spawnPid) : null
-                const returnRes = resolveReturnEventForChildSession(ch, parentTree, spawnRes)
+                const returnRes = resolveReturnEventForChildSession(ch, parentTree, spawnRes, childTree)
                 const returnIdx = returnRes?.placementIndex != null ? returnRes.placementIndex : null
                 const forceKeep = Boolean(isSessRunning(ch) || ch.id === activeSessionId || expandedTrees[ch.id])
 
@@ -4389,10 +4401,11 @@ window.__ModuleLoader__.load({
               )
 
               for (const ch of s.mountedCandidateChildren) {
-                const spawnRes = resolveSpawnEventForChildSession(ch, parentTree, expandedTrees[ch.id] || null)
+                const childTree = expandedTrees[ch.id] || null
+                const spawnRes = resolveSpawnEventForChildSession(ch, parentTree, childTree)
                 const spawnPid = spawnRes?.placementId ? String(spawnRes.placementId) : null
                 const spawnIdx = spawnPid && pidToIdx.has(spawnPid) ? pidToIdx.get(spawnPid) : null
-                const returnRes = resolveReturnEventForChildSession(ch, parentTree, spawnRes)
+                const returnRes = resolveReturnEventForChildSession(ch, parentTree, spawnRes, childTree)
                 const returnIdx = returnRes?.placementIndex != null ? returnRes.placementIndex : null
                 const forceKeep = Boolean(isSessRunning(ch) || ch.id === activeSessionId || expandedTrees[ch.id])
 
@@ -9140,6 +9153,11 @@ window.__ModuleLoader__.load({
         })
       }
 
+      const isMountedOnParent = Boolean(hoveredNode.mountedOnParent)
+      const existingMountedLink = isMountedOnParent && Array.isArray(layout.mountedSubagentLinks)
+        ? layout.mountedSubagentLinks.find((l) => l && l.childSessionId === hoveredNode.id && !l.spawnClippedBefore)
+        : null
+
       if ((isSpawn || isFork) && parentNode) {
         let matchedPlacementId = null
         let matchedTurn = null
@@ -9259,7 +9277,17 @@ window.__ModuleLoader__.load({
         }
 
         let pathD = ''
-        if (isFork) {
+        if (existingMountedLink) {
+          // Mounted swimlane subagent already sits directly below/right of its spawn anchor:
+          // snap highlight strictly onto the straight orthogonal spawn stem (never draw a sideways Bezier belly loop!)
+          fromX = existingMountedLink.fromX
+          fromY = existingMountedLink.fromY
+          toX = existingMountedLink.toX
+          toY = existingMountedLink.toY
+          pathD = isTB
+            ? `M ${fromX.toFixed(1)} ${fromY.toFixed(1)} L ${toX.toFixed(1)} ${fromY.toFixed(1)} L ${toX.toFixed(1)} ${toY.toFixed(1)}`
+            : `M ${fromX.toFixed(1)} ${fromY.toFixed(1)} L ${fromX.toFixed(1)} ${toY.toFixed(1)} L ${toX.toFixed(1)} ${toY.toFixed(1)}`
+        } else if (isFork) {
           // Crisp orthogonal/vertical solid fork stem dropping directly into the child's rail
           if (isTB) {
             const midX = Math.round((fromX + toX) / 2)
@@ -10241,7 +10269,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function resolveReturnEventForChildSession(childNode, parentTree, spawnResolved = null) {
+    function resolveReturnEventForChildSession(childNode, parentTree, spawnResolved = null, childTree = null) {
       if (!childNode || !parentTree || childNode.isRunning === true) return null
       const parentPlacements = Array.isArray(parentTree.placements) ? parentTree.placements : []
       if (parentPlacements.length === 0) return null
@@ -10341,8 +10369,25 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // 4. Timestamp fallback via childNode.updatedAt (only when strictly after spawn and within parent timeline)
-      const childEndMs = Number(childNode.updatedAtMs || (typeof childNode.updatedAt === 'string' ? Date.parse(childNode.updatedAt) : childNode.updatedAt) || 0) || 0
+      // 4. Timestamp fallback: strongly prefer actual childTree last placement timestamp over filesystem mtime (`updatedAt`)
+      // because host restarts / compaction can bulk-touch `updatedAt` hours later across many historical subagents!
+      let treeLastMs = 0
+      if (childTree && Array.isArray(childTree.placements)) {
+        for (const cp of childTree.placements) {
+          const ct = Number(cp?.createdAt || 0) || 0
+          if (ct > treeLastMs) treeLastMs = ct
+        }
+      }
+      const rawUpdatedMs = Number(
+        childNode.updatedAtMs ||
+        (typeof childNode.updatedAt === 'string' ? Date.parse(childNode.updatedAt) : childNode.updatedAt) ||
+        0,
+      ) || 0
+      // Only fall back to raw `updatedAt` when no `childTree` timestamp exists AND it isn't a suspicious multi-hour bulk-touch jump
+      const safeRawUpdatedMs = (treeLastMs <= 0 && rawUpdatedMs > 0 && (spawnTimeMs <= 0 || (rawUpdatedMs - spawnTimeMs) <= 90 * 60 * 1000))
+        ? rawUpdatedMs
+        : 0
+      const childEndMs = treeLastMs > 0 ? treeLastMs : safeRawUpdatedMs
       if (childEndMs > 0 && (spawnTimeMs <= 0 || childEndMs >= spawnTimeMs + 1500)) {
         const startI = Math.max(0, spawnIdx + 1)
         let candidateIdx = -1
@@ -10361,7 +10406,7 @@ window.__ModuleLoader__.load({
             turn: p.turn || null,
             timeMs: Number(p.createdAt) || childEndMs,
             status: 'finished',
-            source: 'timestamp',
+            source: treeLastMs > 0 ? 'child-tree-timestamp' : 'timestamp',
           }
         }
       }
@@ -12016,10 +12061,11 @@ window.__ModuleLoader__.load({
 
 .nt-mounted-stub {
   width: 100%;
-  height: 100%;
-  border-radius: 3px;
-  background: rgba(180, 140, 62, 0.18);
-  border: 1px solid rgba(180, 140, 62, 0.42);
+  height: 8px;
+  align-self: center;
+  border-radius: 4px;
+  background: rgba(180, 140, 62, 0.22);
+  border: 1px dashed rgba(180, 140, 62, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -14818,18 +14864,36 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('keydown', onKey)
       }, [clearSelection])
 
-      // Opportunistically auto-preview mounted in-window subagent rails (no default white cards -> show real mini rails!)
-      // Stays capped & silent, never overwrites explicit `expandedSessionIds` or user-collapsed rails.
+      // Opportunistically auto-preview mounted subagent rails (viewport-first, up to 64 total, gently batched)
+      // Stays silent and never overwrites explicit `expandedSessionIds` or user-collapsed rails.
       useEffect(() => {
         if (!view.visible) return
         const links = Array.isArray(layout.mountedSubagentLinks) ? layout.mountedSubagentLinks : []
         if (links.length === 0) return
+        const viewBox = computeSceneViewport(camRef.current, canvasSize)
+        const vCenterX = viewBox ? (viewBox.minX + viewBox.maxX) * 0.5 : 0
+        const vCenterY = viewBox ? (viewBox.minY + viewBox.maxY) * 0.5 : 0
+        const isNearView = (lnk) => {
+          if (!viewBox) return true
+          const pad = 320
+          const x = lnk.childStartX ?? lnk.toX ?? 0
+          const y = lnk.childMidY ?? lnk.toY ?? 0
+          return x >= viewBox.minX - pad && x <= viewBox.maxX + pad && y >= viewBox.minY - pad && y <= viewBox.maxY + pad
+        }
+        const sortedLinks = [...links].sort((a, b) => {
+          const aIn = isNearView(a) ? 0 : 1
+          const bIn = isNearView(b) ? 0 : 1
+          if (aIn !== bIn) return aIn - bIn
+          const da = Math.hypot((a.childStartX ?? a.toX ?? 0) - vCenterX, (a.childMidY ?? a.toY ?? 0) - vCenterY)
+          const db = Math.hypot((b.childStartX ?? b.toX ?? 0) - vCenterX, (b.childMidY ?? b.toY ?? 0) - vCenterY)
+          return da - db
+        })
         const targets = []
-        for (const lnk of links) {
+        for (const lnk of sortedLinks) {
           const cid = lnk?.childSessionId
           if (!cid || collapsedMountedRails[cid]) continue
           targets.push(cid)
-          if (targets.length >= 16) break
+          if (targets.length >= 64) break
         }
         if (targets.length === 0) return
         setAutoMountedSessionIds((prev) => {
@@ -14843,12 +14907,15 @@ window.__ModuleLoader__.load({
           }
           return changed ? next : prev
         })
+        let launched = 0
         for (const cid of targets) {
           if (!treeCache[cid] && !expandingIds[cid]) {
             void fetchSessionTreeData(cid, { silent: true })
+            launched++
+            if (launched >= 10) break
           }
         }
-      }, [layout.mountedSubagentLinks, view.visible, collapsedMountedRails, treeCache, expandingIds, fetchSessionTreeData])
+      }, [layout.mountedSubagentLinks, view.visible, collapsedMountedRails, treeCache, expandingIds, fetchSessionTreeData, canvasSize.width, canvasSize.height])
 
       const toggleSessionContext = useCallback(async (sessionId) => {
         if (!sessionId) return
@@ -16873,22 +16940,32 @@ window.__ModuleLoader__.load({
       const lineageSet = useMemo(() => {
         let next = null
         if (hoveredId) {
-          // Expanded fold-groups have no cap node in parentMap/childrenMap; when hovering their gold spine,
-          // spotlight all visible member atoms + their ancestor session/workspace lineage instead of dimming them!
-          const grpGeom = layout.geometryIndex?.byGroupId?.get(hoveredId)
-          if (grpGeom && Array.isArray(grpGeom.visibleAtomIds) && grpGeom.visibleAtomIds.length > 0) {
-            const ids = new Set([hoveredId])
-            for (const aid of grpGeom.visibleAtomIds) ids.add(aid)
-            // Walk ONLY session-tree ancestors (session capsule -> parent sessions -> workspace root),
-            // NEVER preceding context atoms on the linear rail so BOTH left and right outside atoms dim symmetrically!
-            let cur = grpGeom.spine?.sessionId || grpGeom.semanticNode?.sessionId || null
-            while (cur && !ids.has(cur)) {
-              ids.add(cur)
-              cur = layout.parentMap.get(cur)
-            }
-            next = ids
+          const hoveredFlat = layout.byId.get(hoveredId)
+          const hoveredOwnerSess = hoveredFlat?.kind === 'session'
+            ? hoveredFlat
+            : (hoveredFlat?.sessionId ? layout.byId.get(hoveredFlat.sessionId) : null)
+          // Hovering a mounted subagent (or its inline rail atoms) already spotlights via its floating nameplate,
+          // orthogonal connectors, and top-layer valbars — NEVER wash out the whole main rail to 25% dim!
+          if (hoveredOwnerSess?.mountedOnParent) {
+            next = null
           } else {
-            next = computeLineageSet(hoveredId, layout.parentMap, layout.childrenMap)
+            // Expanded fold-groups have no cap node in parentMap/childrenMap; when hovering their gold spine,
+            // spotlight all visible member atoms + their ancestor session/workspace lineage instead of dimming them!
+            const grpGeom = layout.geometryIndex?.byGroupId?.get(hoveredId)
+            if (grpGeom && Array.isArray(grpGeom.visibleAtomIds) && grpGeom.visibleAtomIds.length > 0) {
+              const ids = new Set([hoveredId])
+              for (const aid of grpGeom.visibleAtomIds) ids.add(aid)
+              // Walk ONLY session-tree ancestors (session capsule -> parent sessions -> workspace root),
+              // NEVER preceding context atoms on the linear rail so BOTH left and right outside atoms dim symmetrically!
+              let cur = grpGeom.spine?.sessionId || grpGeom.semanticNode?.sessionId || null
+              while (cur && !ids.has(cur)) {
+                ids.add(cur)
+                cur = layout.parentMap.get(cur)
+              }
+              next = ids
+            } else {
+              next = computeLineageSet(hoveredId, layout.parentMap, layout.childrenMap)
+            }
           }
         }
         const prev = lineageSetRef.current
@@ -19827,7 +19904,8 @@ window.__ModuleLoader__.load({
                   const isDim = Boolean(lineageSet && !isLineageHi && sem !== 'workspace-spine')
 
                   let strokeWidth = 1.0
-                  if (edge.isMaterializedRail) strokeWidth = isLineageHi ? 1.3 : 1.0
+                  if (sem === 'wait-bridge' || edge.isWaitBridge) strokeWidth = 1.4
+                  else if (edge.isMaterializedRail) strokeWidth = isLineageHi ? 1.3 : 1.0
                   else if (sem === 'workspace-spine' || sem === 'session-lineage-fork' || sem === 'session-lineage-spawn') {
                     strokeWidth = isLineageHi ? 1.5 : 1.1
                   } else if (sem === 'provenance-bow-entry' || sem === 'provenance-bow-exit') {
@@ -19837,11 +19915,14 @@ window.__ModuleLoader__.load({
                   }
 
                   let dashed
-                  if (sem === 'provenance-bow-entry' || sem === 'provenance-bow-exit') dashed = '3 2.2'
+                  if (sem === 'wait-bridge' || edge.isWaitBridge) dashed = '3 3'
+                  else if (sem === 'provenance-bow-entry' || sem === 'provenance-bow-exit') dashed = '3 2.2'
                   else if (sem === 'provenance-frozen' || sem === 'omitted-structural' || sem === 'window-spine') dashed = '2 2.2'
 
                   let edgeOpacity
-                  if (!isDim) {
+                  if (sem === 'wait-bridge' || edge.isWaitBridge) {
+                    edgeOpacity = isDim ? 0.22 : 0.45
+                  } else if (!isDim) {
                     const maxFade = Math.max(a.railFadeLevel || 0, b.railFadeLevel || 0)
                     if (a.kind === 'rail-anchor' || b.kind === 'rail-anchor') {
                       edgeOpacity = 0.24
