@@ -8396,13 +8396,23 @@ window.__ModuleLoader__.load({
       const sessionEditable = isSessionContextEditable(tree, sessionNode)
 
       const mat = layout.materializationsBySession?.[sessionId]
-      const branchOrder = Array.isArray(mat?.branchPathIds) ? mat.branchPathIds : []
-      const branchPos = new Map(branchOrder.map((pid, idx) => [String(pid), idx]))
+      const branchOrder = Array.isArray(mat?.branchPathIds) ? mat.branchPathIds.map((pid) => String(pid)) : []
+      const branchPos = new Map(branchOrder.map((pid, idx) => [pid, idx]))
 
       const allTopLevel = sameSessionItems.every((n) => n.kind === 'context' && isRealContextOsPlacementId(resolvePlacementId(n.placement)))
       let orderedTopItems = []
       let topPlacementIds = []
       let topContiguous = false
+      let beforeIds = []
+      let afterIds = []
+      let beforeDeleteScope = null
+      let afterDeleteScope = null
+      let insertBeforeAnchor = null
+      let insertAfterAnchor = null
+      let hasTailAfterSingle = false
+      let hasTailAfterInsertBefore = false
+      let hasTailAfterInsertAfter = false
+
       if (allTopLevel) {
         orderedTopItems = [...sameSessionItems].sort((a, b) => {
           const pa = branchPos.get(resolvePlacementId(a.placement))
@@ -8416,6 +8426,35 @@ window.__ModuleLoader__.load({
           topContiguous = indices[indices.length - 1] - indices[0] === indices.length - 1
         } else if (topPlacementIds.length === 1) {
           topContiguous = true
+        }
+        const firstPid = topPlacementIds[0]
+        const lastPid = topPlacementIds[topPlacementIds.length - 1]
+        const firstIdx = firstPid != null ? branchPos.get(firstPid) : undefined
+        const lastIdx = lastPid != null ? branchPos.get(lastPid) : undefined
+        if (firstIdx !== undefined) {
+          const beforePids = branchOrder.slice(0, firstIdx)
+          beforeIds = beforePids.map((pid) => `ctx::${sessionId}::${pid}`)
+          if (beforePids.length > 0) {
+            beforeDeleteScope = { kind: 'top', placementIds: beforePids, label: '前侧全部' }
+          }
+          insertBeforeAnchor = {
+            kind: 'topSeam',
+            afterPlacementId: firstIdx > 0 ? branchOrder[firstIdx - 1] : null,
+          }
+          hasTailAfterInsertBefore = true
+        }
+        if (lastIdx !== undefined) {
+          const afterPids = branchOrder.slice(lastIdx + 1)
+          afterIds = afterPids.map((pid) => `ctx::${sessionId}::${pid}`)
+          if (afterPids.length > 0) {
+            afterDeleteScope = { kind: 'top', placementIds: afterPids, label: '后侧全部' }
+          }
+          insertAfterAnchor = {
+            kind: 'topSeam',
+            afterPlacementId: lastPid,
+          }
+          hasTailAfterInsertAfter = afterPids.length > 0
+          hasTailAfterSingle = afterPids.length > 0
         }
       }
 
@@ -8431,6 +8470,7 @@ window.__ModuleLoader__.load({
       let nestedContainerPath = []
       let nestedChildSteps = []
       let nestedContiguous = false
+      let orderedNestedItems = []
       if (allNested) {
         const firstOwner = sameSessionItems[0].ownerPlacementId
         const firstParentKey = JSON.stringify(sameSessionItems[0].parentChildPath || [])
@@ -8440,15 +8480,79 @@ window.__ModuleLoader__.load({
         if (sameContainerGroup) {
           nestedOwnerPlacementId = firstOwner
           nestedContainerPath = sameSessionItems[0].parentChildPath || []
-          const sortedNested = [...sameSessionItems].sort((a, b) => (a.childStepRef.index - b.childStepRef.index))
-          nestedChildSteps = sortedNested.map((n) => n.childStepRef)
+          orderedNestedItems = [...sameSessionItems].sort((a, b) => (a.childStepRef.index - b.childStepRef.index))
+          nestedChildSteps = orderedNestedItems.map((n) => n.childStepRef)
           if (nestedChildSteps.length >= 2) {
             nestedContiguous = nestedChildSteps[nestedChildSteps.length - 1].index - nestedChildSteps[0].index === nestedChildSteps.length - 1
           } else if (nestedChildSteps.length === 1) {
             nestedContiguous = true
           }
+
+          // Collect all sibling container-child nodes inside the same container for before/after selection & insertion
+          const sibList = []
+          const seenSib = new Set()
+          const pushSib = (n) => {
+            if (!n || seenSib.has(n.id) || n.kind !== 'container-child' || n.sessionId !== sessionId) return
+            if (n.ownerPlacementId !== firstOwner) return
+            if (JSON.stringify(n.parentChildPath || []) !== firstParentKey) return
+            if (!n.childStepRef || !n.childStepRef.expectedNodeId) return
+            seenSib.add(n.id)
+            sibList.push(n)
+          }
+          for (const n of (layout.nodes || [])) pushSib(n)
+          if (layout.semanticById) {
+            for (const n of layout.semanticById.values()) pushSib(n)
+          }
+          sibList.sort((a, b) => a.childStepRef.index - b.childStepRef.index)
+          const firstChildIdx = nestedChildSteps[0].index
+          const lastChildIdx = nestedChildSteps[nestedChildSteps.length - 1].index
+          const beforeSibs = sibList.filter((s) => s.childStepRef.index < firstChildIdx)
+          const afterSibs = sibList.filter((s) => s.childStepRef.index > lastChildIdx)
+          beforeIds = beforeSibs.map((s) => s.id)
+          afterIds = afterSibs.map((s) => s.id)
+          if (beforeSibs.length > 0) {
+            beforeDeleteScope = {
+              kind: 'nested',
+              ownerPlacementId: nestedOwnerPlacementId,
+              containerPath: nestedContainerPath,
+              childSteps: beforeSibs.map((s) => s.childStepRef),
+              items: beforeSibs,
+              label: '前侧全部',
+            }
+          }
+          if (afterSibs.length > 0) {
+            afterDeleteScope = {
+              kind: 'nested',
+              ownerPlacementId: nestedOwnerPlacementId,
+              containerPath: nestedContainerPath,
+              childSteps: afterSibs.map((s) => s.childStepRef),
+              items: afterSibs,
+              label: '后侧全部',
+            }
+          }
+          insertBeforeAnchor = {
+            kind: 'groupSeam',
+            ownerPlacementId: nestedOwnerPlacementId,
+            containerPath: nestedContainerPath,
+            targetIndex: firstChildIdx,
+          }
+          insertAfterAnchor = {
+            kind: 'groupSeam',
+            ownerPlacementId: nestedOwnerPlacementId,
+            containerPath: nestedContainerPath,
+            targetIndex: lastChildIdx + 1,
+          }
+          const ownerIdx = branchPos.get(String(nestedOwnerPlacementId))
+          const ownerHasTail = ownerIdx !== undefined && ownerIdx < branchOrder.length - 1
+          hasTailAfterInsertBefore = true
+          hasTailAfterInsertAfter = afterSibs.length > 0 || ownerHasTail
+          hasTailAfterSingle = afterSibs.length > 0 || ownerHasTail
         }
       }
+
+      const orderedItems = allTopLevel
+        ? orderedTopItems
+        : (sameContainerGroup ? orderedNestedItems : sameSessionItems)
 
       const hasRealIds = sameSessionItems.every((n) =>
         n.kind === 'context'
@@ -8481,19 +8585,44 @@ window.__ModuleLoader__.load({
 
       const pinNodeIds = []
       const seenPinNodes = new Set()
+      const copyNodeIds = []
       let allPinned = true
-      for (const n of sameSessionItems) {
+      for (const n of orderedItems) {
         const nid = n.kind === 'context' ? n.placement?.nodeId : n.item?.nodeId
         const isPinned = Boolean(n.kind === 'context' ? n.placement?.pinned : n.item?.pinned)
         if (!isPinned) allPinned = false
-        if (nid && !seenPinNodes.has(String(nid))) {
-          seenPinNodes.add(String(nid))
-          pinNodeIds.push(String(nid))
+        if (nid) {
+          copyNodeIds.push(String(nid))
+          if (!seenPinNodes.has(String(nid))) {
+            seenPinNodes.add(String(nid))
+            pinNodeIds.push(String(nid))
+          }
         }
       }
       if (pinNodeIds.length === 0) allPinned = false
 
+      const isSingleSummaryMember = Boolean(
+        single &&
+        (single.isCompression ||
+          singleIt?.slotRole === 'summary' ||
+          singleIt?.kind === 'summary' ||
+          singleP?.kind === 'summary'),
+      )
+
       const canViewOriginal = Boolean(single && single.isCompression && singleHasKids)
+      const canEditBody = Boolean(
+        editable &&
+        single &&
+        !single.isGroup &&
+        !single.isCompression &&
+        (single.kind === 'context' || (single.kind === 'container-child' && Array.isArray(single.childPath) && single.childPath.length > 0)),
+      )
+      const canEditSummary = Boolean(
+        editable &&
+        single &&
+        single.isCompression &&
+        (single.kind === 'context' || (single.kind === 'container-child' && Array.isArray(single.childPath) && single.childPath.length > 0)),
+      )
       const canDecompress = Boolean(
         editable &&
         single &&
@@ -8512,6 +8641,23 @@ window.__ModuleLoader__.load({
         sameSessionItems.length >= 2 &&
         ((allTopLevel && topContiguous) || (sameContainerGroup && nestedContiguous)),
       )
+      const canCompress = Boolean(
+        editable &&
+        (
+          (sameSessionItems.length >= 2 && ((allTopLevel && topContiguous) || (sameContainerGroup && nestedContiguous))) ||
+          (single && single.isGroup && !single.isCompression && (allTopLevel || sameContainerGroup))
+        ),
+      )
+      const compressSelection = !canCompress
+        ? null
+        : allTopLevel
+          ? { placementIds: topPlacementIds }
+          : {
+              ownerPlacementId: nestedOwnerPlacementId,
+              containerPath: nestedContainerPath,
+              childSteps: nestedChildSteps,
+            }
+      const canCopy = Boolean(editable && copyNodeIds.length > 0)
       const canPin = Boolean(editable && pinNodeIds.length > 0)
       const deleteScope = !editable
         ? null
@@ -8523,6 +8669,7 @@ window.__ModuleLoader__.load({
                 ownerPlacementId: nestedOwnerPlacementId,
                 containerPath: nestedContainerPath,
                 childSteps: nestedChildSteps,
+                items: orderedNestedItems,
               }
             : null
 
@@ -8535,9 +8682,10 @@ window.__ModuleLoader__.load({
         readOnly: !sessionEditable,
         count: sameSessionItems.length,
         label,
-        items: sameSessionItems,
+        items: orderedItems,
         singleItem: single,
-        firstItem: allTopLevel ? orderedTopItems[0] : sameSessionItems[0],
+        firstItem: orderedItems[0],
+        lastItem: orderedItems[orderedItems.length - 1],
         allTopLevel,
         topPlacementIds,
         topContiguous,
@@ -8546,6 +8694,24 @@ window.__ModuleLoader__.load({
         nestedContainerPath,
         nestedChildSteps,
         nestedContiguous,
+        beforeIds,
+        afterIds,
+        beforeCount: beforeIds.length,
+        afterCount: afterIds.length,
+        beforeDeleteScope: editable ? beforeDeleteScope : null,
+        afterDeleteScope: editable ? afterDeleteScope : null,
+        insertBeforeAnchor: editable ? insertBeforeAnchor : null,
+        insertAfterAnchor: editable ? insertAfterAnchor : null,
+        hasTailAfterSingle,
+        hasTailAfterInsertBefore,
+        hasTailAfterInsertAfter,
+        isSingleSummaryMember,
+        canEditBody,
+        canEditSummary,
+        canCompress,
+        compressSelection,
+        canCopy,
+        copyNodeIds,
         canViewOriginal,
         canDecompress,
         canUngroup,
@@ -8555,6 +8721,487 @@ window.__ModuleLoader__.load({
         allPinned,
         deleteScope,
         canDelete: Boolean(deleteScope),
+      }
+    }
+
+    function computeMergedSelectionEnvelopes(selectedIds, layout, resolveFocusBox, direction = 'lr', itemGap = 1) {
+      if (!Array.isArray(selectedIds) || selectedIds.length === 0 || !layout || typeof resolveFocusBox !== 'function') {
+        return []
+      }
+      const isTB = direction === 'tb'
+      const bySession = new Map()
+      const seenIds = new Set()
+
+      for (const rawId of selectedIds) {
+        if (!rawId || seenIds.has(rawId)) continue
+        seenIds.add(rawId)
+        const box = resolveFocusBox(rawId)
+        if (!box) continue
+        const node = resolveSelectableNodeById(layout, rawId)
+        const sid = node?.sessionId || '__unknown__'
+        if (!bySession.has(sid)) bySession.set(sid, [])
+        bySession.get(sid).push({
+          id: rawId,
+          box,
+          node,
+          start: isTB ? box.top : box.left,
+          end: isTB ? (box.top + box.h) : (box.left + box.w),
+          crossStart: isTB ? box.left : box.top,
+          crossEnd: isTB ? (box.left + box.w) : (box.top + box.h),
+        })
+      }
+
+      const envelopes = []
+      const gapTol = Math.max(4.5, (Number(itemGap) || 0) + 3.0)
+
+      for (const [sid, entries] of bySession.entries()) {
+        // Build ordered visible atom list on this session rail so adjacency uses true physical sequence
+        const railAtoms = (layout.nodes || [])
+          .filter((n) => n && n.sessionId === sid && isTickLikeNode(n))
+          .sort((a, b) => {
+            const ca = isTB ? (a.y - a.h / 2) : (a.x - a.w / 2)
+            const cb = isTB ? (b.y - b.h / 2) : (b.x - b.w / 2)
+            if (Math.abs(ca - cb) > 0.01) return ca - cb
+            return String(a.id).localeCompare(String(b.id))
+          })
+        const atomIndexMap = new Map(railAtoms.map((n, idx) => [n.id, idx]))
+
+        const annotated = entries.map((entry) => {
+          let startIdx = -1
+          let endIdx = -1
+          const direct = atomIndexMap.get(entry.id)
+          if (direct !== undefined) {
+            startIdx = direct
+            endIdx = direct
+          } else {
+            const grpGeom = layout.geometryIndex?.byGroupId?.get(entry.id)
+            if (grpGeom && Array.isArray(grpGeom.visibleAtomIds)) {
+              let lo = Infinity
+              let hi = -1
+              for (const aid of grpGeom.visibleAtomIds) {
+                const ai = atomIndexMap.get(aid)
+                if (ai !== undefined) {
+                  if (ai < lo) lo = ai
+                  if (ai > hi) hi = ai
+                }
+              }
+              if (lo <= hi) {
+                startIdx = lo
+                endIdx = hi
+              }
+            }
+          }
+          return { ...entry, startIdx, endIdx }
+        })
+
+        annotated.sort((a, b) => {
+          if (a.startIdx >= 0 && b.startIdx >= 0 && a.startIdx !== b.startIdx) return a.startIdx - b.startIdx
+          if (Math.abs(a.start - b.start) > 0.01) return a.start - b.start
+          return String(a.id).localeCompare(String(b.id))
+        })
+
+        let curRun = null
+        for (const item of annotated) {
+          if (!curRun) {
+            curRun = {
+              sessionId: sid,
+              ids: [item.id],
+              left: item.box.left,
+              top: item.box.top,
+              right: item.box.left + item.box.w,
+              bottom: item.box.top + item.box.h,
+              startIdx: item.startIdx,
+              endIdx: item.endIdx,
+              lastEnd: item.end,
+              crossMin: item.crossStart,
+              crossMax: item.crossEnd,
+            }
+            continue
+          }
+
+          const idxContiguous =
+            curRun.endIdx >= 0 &&
+            item.startIdx >= 0 &&
+            item.startIdx <= curRun.endIdx + 1
+          const geomContiguous =
+            item.start - curRun.lastEnd <= gapTol &&
+            item.crossStart <= curRun.crossMax + 24 &&
+            item.crossEnd >= curRun.crossMin - 24
+
+          if (idxContiguous || geomContiguous) {
+            curRun.ids.push(item.id)
+            curRun.left = Math.min(curRun.left, item.box.left)
+            curRun.top = Math.min(curRun.top, item.box.top)
+            curRun.right = Math.max(curRun.right, item.box.left + item.box.w)
+            curRun.bottom = Math.max(curRun.bottom, item.box.top + item.box.h)
+            if (item.startIdx >= 0) {
+              curRun.startIdx = curRun.startIdx >= 0 ? Math.min(curRun.startIdx, item.startIdx) : item.startIdx
+              curRun.endIdx = Math.max(curRun.endIdx, item.endIdx)
+            }
+            curRun.lastEnd = Math.max(curRun.lastEnd, item.end)
+            curRun.crossMin = Math.min(curRun.crossMin, item.crossStart)
+            curRun.crossMax = Math.max(curRun.crossMax, item.crossEnd)
+          } else {
+            envelopes.push({
+              key: `sel-run::${sid}::${curRun.ids[0]}::${curRun.ids.length}`,
+              sessionId: sid,
+              ids: curRun.ids,
+              count: curRun.ids.length,
+              left: curRun.left,
+              top: curRun.top,
+              w: Math.max(2, curRun.right - curRun.left),
+              h: Math.max(2, curRun.bottom - curRun.top),
+            })
+            curRun = {
+              sessionId: sid,
+              ids: [item.id],
+              left: item.box.left,
+              top: item.box.top,
+              right: item.box.left + item.box.w,
+              bottom: item.box.top + item.box.h,
+              startIdx: item.startIdx,
+              endIdx: item.endIdx,
+              lastEnd: item.end,
+              crossMin: item.crossStart,
+              crossMax: item.crossEnd,
+            }
+          }
+        }
+        if (curRun) {
+          envelopes.push({
+            key: `sel-run::${sid}::${curRun.ids[0]}::${curRun.ids.length}`,
+            sessionId: sid,
+            ids: curRun.ids,
+            count: curRun.ids.length,
+            left: curRun.left,
+            top: curRun.top,
+            w: Math.max(2, curRun.right - curRun.left),
+            h: Math.max(2, curRun.bottom - curRun.top),
+          })
+        }
+      }
+
+      return envelopes
+    }
+
+    function collectSubtreeDescriptors(items, out) {
+      if (!Array.isArray(items)) return
+      for (const it of items) {
+        if (!it || typeof it !== 'object') continue
+        out.push({
+          nodeId: it.nodeId ? String(it.nodeId) : '',
+          slotId: it.slotId ? String(it.slotId) : '',
+          title: String(it.title || ''),
+          summary: String(it.summary || it.text || ''),
+          createdAt: Number(it.createdAt) || 0,
+        })
+        if (Array.isArray(it.children) && it.children.length > 0) {
+          collectSubtreeDescriptors(it.children, out)
+        }
+        if (Array.isArray(it.containerChildren) && it.containerChildren.length > 0) {
+          collectSubtreeDescriptors(it.containerChildren, out)
+        }
+      }
+    }
+
+    function resolveSpawnEventForChildSession(childNode, parentTree, childTree = null) {
+      if (!childNode || !parentTree) return null
+      const childCreatedMs = Number(childNode.createdAtMs || childNode.createdAt || 0) || 0
+      const isFork =
+        childNode.spawnKind === 'fork' ||
+        childNode.isSeeded === true ||
+        childNode.edgeType === 'lineage' ||
+        Boolean(childTree?.forkMeta?.isSeeded)
+      const spawnEvents = Array.isArray(parentTree.spawnEvents) ? parentTree.spawnEvents : []
+      const parentPlacements = Array.isArray(parentTree.placements) ? parentTree.placements : []
+
+      let matchedPlacementId = null
+      let matchedTurn = null
+      let matchedEvent = null
+
+      if (isFork) {
+        const evExact = spawnEvents.find((ev) => ev && ev.isFork && ev.childSessionId === childNode.id) ||
+          spawnEvents.find((ev) => ev && ev.childSessionId === childNode.id)
+        const evByName = !evExact && spawnEvents.find((ev) => ev && ev.isFork && sessionMatchesAgentHint(childNode, ev.childName, ev.description))
+        const chosenEv = evExact || evByName || null
+        if (chosenEv?.placementId) {
+          matchedPlacementId = String(chosenEv.placementId)
+          matchedTurn = chosenEv.turn || null
+          matchedEvent = chosenEv
+        } else if (parentPlacements.length > 0 && childCreatedMs > 0) {
+          let best = null
+          for (const p of parentPlacements) {
+            const t = Number(p.createdAt) || 0
+            if (t > 0 && t <= childCreatedMs + 5000) best = p
+          }
+          if (best) {
+            matchedPlacementId = resolvePlacementId(best)
+            matchedTurn = best.turn || null
+          }
+        }
+      } else {
+        const evExact = spawnEvents.find((ev) => ev && ev.childSessionId === childNode.id)
+        const evByName = !evExact && spawnEvents.find((ev) => ev && sessionMatchesAgentHint(childNode, ev.childName, ev.description))
+        let chosenEv = evExact || evByName || null
+        if (!chosenEv && spawnEvents.length > 0 && childCreatedMs > 0) {
+          for (const ev of spawnEvents) {
+            if (ev.timeMs > 0 && ev.timeMs <= childCreatedMs + 5000) {
+              if (!chosenEv || ev.timeMs >= chosenEv.timeMs) chosenEv = ev
+            }
+          }
+        }
+        if (chosenEv?.placementId) {
+          matchedPlacementId = String(chosenEv.placementId)
+          matchedTurn = chosenEv.turn || null
+          matchedEvent = chosenEv
+        } else if (parentPlacements.length > 0 && childCreatedMs > 0) {
+          let best = null
+          for (const p of parentPlacements) {
+            const t = Number(p.createdAt) || 0
+            if (t > 0 && t <= childCreatedMs + 5000) best = p
+          }
+          if (best) {
+            matchedPlacementId = resolvePlacementId(best)
+            matchedTurn = best.turn || null
+          }
+        }
+      }
+
+      if (!matchedPlacementId) return null
+      return {
+        isFork,
+        placementId: matchedPlacementId,
+        turn: matchedTurn,
+        event: matchedEvent,
+        timeMs: Number(matchedEvent?.timeMs || childCreatedMs || 0) || 0,
+      }
+    }
+
+    function computeReverseSpawnOverlay({
+      focusNodeId,
+      locked = false,
+      layout,
+      graph,
+      treeCache = {},
+      sceneView = null,
+      direction = 'lr',
+      canvasSize = null,
+      cam = null,
+    }) {
+      if (!focusNodeId || !layout?.byId || !graph?.nodes) return null
+      const focusNode = resolveSelectableNodeById(layout, focusNodeId)
+      if (!focusNode || (focusNode.kind !== 'context' && focusNode.kind !== 'container-child')) return null
+
+      const parentSid = focusNode.sessionId
+      if (!parentSid) return null
+      const parentTree = treeCache?.[parentSid] || null
+      if (!parentTree) return null
+
+      const parentLayoutNode = layout.byId.get(parentSid) || null
+      const isTB = direction === 'tb'
+
+      // Candidate child subagent sessions spawned/forked from parentSid
+      const childSessions = (graph.nodes || []).filter((n) => {
+        if (!n || n.kind !== 'session' || n.id === parentSid) return false
+        const pid = n.parentId && n.parentId !== 'WORKSPACE_ROOT' ? n.parentId : n.parentSession
+        return pid === parentSid
+      })
+      if (childSessions.length === 0) return null
+
+      const focusPlacementId = focusNode.kind === 'context'
+        ? resolvePlacementId(focusNode.placement)
+        : String(focusNode.ownerPlacementId || '')
+
+      // Collect descriptor hints inside focusNode (for collapsed groups/compressions & nested child steps)
+      const focusDescriptors = []
+      if (focusNode.kind === 'context' && focusNode.placement) {
+        focusDescriptors.push({
+          nodeId: focusNode.placement.nodeId ? String(focusNode.placement.nodeId) : '',
+          title: String(focusNode.placement.title || ''),
+          summary: String(focusNode.placement.summary || ''),
+          createdAt: Number(focusNode.placement.createdAt) || 0,
+        })
+        collectSubtreeDescriptors(focusNode.placement.containerChildren, focusDescriptors)
+      } else if (focusNode.kind === 'container-child' && focusNode.item) {
+        focusDescriptors.push({
+          nodeId: focusNode.item.nodeId ? String(focusNode.item.nodeId) : '',
+          slotId: focusNode.item.slotId ? String(focusNode.item.slotId) : '',
+          title: String(focusNode.item.title || ''),
+          summary: String(focusNode.item.summary || focusNode.item.text || ''),
+          createdAt: Number(focusNode.item.createdAt) || 0,
+        })
+        collectSubtreeDescriptors(focusNode.item.children, focusDescriptors)
+      }
+
+      const descriptorTextMatchesChild = (desc, childSess, ev) => {
+        const hay = `${desc.title} ${desc.summary}`.toLowerCase()
+        if (!hay.trim()) return false
+        const hints = [
+          childSess.id,
+          childSess.agentName,
+          childSess.label,
+          childSess.title,
+          ev?.childName,
+          ev?.childSessionId,
+        ].filter((s) => typeof s === 'string' && s.trim().length >= 3)
+        for (const h of hints) {
+          if (hay.includes(h.trim().toLowerCase())) return true
+        }
+        return false
+      }
+
+      const matchedChildren = []
+      for (const childSess of childSessions) {
+        const childTree = treeCache?.[childSess.id] || null
+        const resolved = resolveSpawnEventForChildSession(childSess, parentTree, childTree)
+        if (!resolved) continue
+        if (resolved.placementId !== focusPlacementId) {
+          // Also check if event's placementId or nodeId matches a nested descriptor inside a collapsed container
+          const hitInner = focusNode.kind === 'context' && focusDescriptors.some(
+            (d) => (d.nodeId && d.nodeId === resolved.placementId) || descriptorTextMatchesChild(d, childSess, resolved.event),
+          )
+          if (!hitInner) continue
+        } else if (focusNode.kind === 'container-child') {
+          // When hovering/selecting a single expanded child step inside a group, only match if this child step
+          // explicitly mentions the subagent or is the closest timestamped step in the group.
+          const ev = resolved.event
+          const explicitNodeHit = Boolean(
+            (ev?.childNodeId && focusDescriptors.some((d) => d.nodeId === String(ev.childNodeId))) ||
+            (ev?.slotId && focusDescriptors.some((d) => d.slotId === String(ev.slotId))) ||
+            focusDescriptors.some((d) => descriptorTextMatchesChild(d, childSess, ev)),
+          )
+          let closestTimeHit = false
+          if (!explicitNodeHit && resolved.timeMs > 0) {
+            const ownerP = focusNode.ownerPlacement
+            const siblings = []
+            collectSubtreeDescriptors(ownerP?.containerChildren, siblings)
+            const withTime = siblings.filter((s) => s.createdAt > 0)
+            if (withTime.length > 0) {
+              let bestDist = Infinity
+              let bestNodeId = ''
+              for (const s of withTime) {
+                const d = Math.abs(s.createdAt - resolved.timeMs)
+                if (d < bestDist) {
+                  bestDist = d
+                  bestNodeId = s.nodeId
+                }
+              }
+              closestTimeHit = Boolean(bestNodeId && focusDescriptors.some((d) => d.nodeId === bestNodeId))
+            }
+          }
+          if (!explicitNodeHit && !closestTimeHit) continue
+        }
+        matchedChildren.push({ childSess, resolved })
+      }
+
+      if (matchedChildren.length === 0) return null
+
+      // Compute origin coordinate on focusNode (or its expanded group spine)
+      let fromX = 0
+      let fromY = 0
+      const directNode = layout.byId.get(focusNodeId)
+      if (directNode && isTickLikeNode(directNode)) {
+        fromX = isTB ? (directNode.x + directNode.w / 2) : directNode.x
+        fromY = isTB ? directNode.y : (directNode.y + directNode.h / 2)
+      } else {
+        const spine = (layout.groupSpines || []).find((s) => s && s.nodeId === focusNodeId)
+        if (spine) {
+          fromX = (spine.x1 + spine.x2) / 2
+          fromY = (spine.y1 + spine.y2) / 2
+        } else if (parentLayoutNode) {
+          fromX = parentLayoutNode.x
+          fromY = parentLayoutNode.y
+        } else {
+          return null
+        }
+      }
+
+      const targets = []
+      const viewportPortals = []
+      const seenPortalIds = new Set()
+
+      for (const { childSess, resolved } of matchedChildren) {
+        const childLayoutNode = layout.byId.get(childSess.id) || null
+        const label = shortText(childSess.agentName || childSess.label || childSess.title || childSess.id, 18)
+        const isFork = Boolean(resolved.isFork)
+        let targetType = 'capsule'
+        let toX = 0
+        let toY = 0
+
+        if (childLayoutNode) {
+          toX = isTB ? childLayoutNode.x : (childLayoutNode.x - childLayoutNode.w / 2)
+          toY = isTB ? (childLayoutNode.y - childLayoutNode.h / 2) : childLayoutNode.y
+          if (sceneView && !seenPortalIds.has(childSess.id)) {
+            const offTop = childLayoutNode.y + childLayoutNode.h / 2 < sceneView.minY + 12
+            const offBottom = childLayoutNode.y - childLayoutNode.h / 2 > sceneView.maxY - 12
+            const offLeft = childLayoutNode.x + childLayoutNode.w / 2 < sceneView.minX + 12
+            const offRight = childLayoutNode.x - childLayoutNode.w / 2 > sceneView.maxX - 12
+            if (offTop || offBottom || offLeft || offRight) {
+              seenPortalIds.add(childSess.id)
+              const edge = offTop ? 'top' : (offBottom ? 'bottom' : (offLeft ? 'left' : 'right'))
+              const arrow = edge === 'top' ? '↑' : (edge === 'bottom' ? '↓' : (edge === 'left' ? '←' : '→'))
+              const screenX = cam && canvasSize?.width
+                ? Math.max(68, Math.min(canvasSize.width - 68, childLayoutNode.x * cam.zoom + cam.x))
+                : null
+              viewportPortals.push({
+                id: `vp-portal::reverse-spawn::${childSess.id}`,
+                targetSessionId: childSess.id,
+                relation: 'spawn-child',
+                edge,
+                arrow,
+                label: `${arrow} 子代理 · ${label}`,
+                screenX,
+                node: childLayoutNode,
+              })
+            }
+          }
+        } else if (parentLayoutNode) {
+          targetType = 'collapsed-badge'
+          toX = isTB ? (parentLayoutNode.x + parentLayoutNode.w / 2 - 8) : (parentLayoutNode.x + parentLayoutNode.w / 2)
+          toY = isTB ? (parentLayoutNode.y + parentLayoutNode.h / 2) : (parentLayoutNode.y - parentLayoutNode.h / 2 + 8)
+        } else {
+          continue
+        }
+
+        const dx = toX - fromX
+        const dy = toY - fromY
+        let pathD = ''
+        if (isTB) {
+          const cx1 = fromX + Math.sign(dx || 1) * Math.max(24, Math.abs(dx) * 0.45)
+          const cy1 = fromY + dy * 0.25
+          const cx2 = toX - Math.sign(dx || 1) * Math.max(24, Math.abs(dx) * 0.35)
+          const cy2 = toY - dy * 0.25
+          pathD = `M ${fromX.toFixed(1)} ${fromY.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${toX.toFixed(1)} ${toY.toFixed(1)}`
+        } else {
+          const cx1 = fromX
+          const cy1 = fromY + Math.sign(dy || 1) * Math.max(24, Math.abs(dy) * 0.55)
+          const cx2 = toX - Math.max(26, Math.abs(dx) * 0.32)
+          const cy2 = toY
+          pathD = `M ${fromX.toFixed(1)} ${fromY.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${toX.toFixed(1)} ${toY.toFixed(1)}`
+        }
+
+        targets.push({
+          childSessionId: childSess.id,
+          childTitle: label,
+          parentSessionId: parentSid,
+          kind: isFork ? 'fork' : 'spawn',
+          targetType,
+          toX,
+          toY,
+          pathD,
+          node: childLayoutNode,
+        })
+      }
+
+      if (targets.length === 0) return null
+      return {
+        focusNodeId,
+        parentSessionId: parentSid,
+        locked: Boolean(locked),
+        fromX,
+        fromY,
+        targets,
+        viewportPortals,
       }
     }
 
@@ -10135,6 +10782,192 @@ window.__ModuleLoader__.load({
 .nt-root.dark .nt-action-toast.error {
   color: #f87171;
 }
+
+/* Upper Left & Right Wings above Main Selection Bar */
+.nt-selection-wings {
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 320px;
+}
+
+.nt-wing-group {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
+  border-radius: 8px;
+  background: var(--nt-bar-bg);
+  border: 1px solid var(--nt-card-border);
+  box-shadow: var(--nt-shadow);
+  font-size: 11px;
+  color: var(--nt-text);
+}
+
+.nt-wing-group .nt-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  border-radius: 5px;
+}
+
+.nt-wing-side-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.nt-wing-side-group .nt-btn.danger {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+.nt-wing-side-group .nt-btn.danger:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.10);
+  border-color: #dc2626;
+}
+
+.nt-root.dark .nt-wing-side-group .nt-btn.danger {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.38);
+}
+
+/* Compact Draft / Compress Editor Popover */
+.nt-draft-popover {
+  pointer-events: auto;
+  width: min(440px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--nt-card-bg);
+  border: 1px solid var(--nt-card-border);
+  box-shadow: var(--nt-shadow);
+  font-size: 11.5px;
+  color: var(--nt-text);
+}
+
+.nt-draft-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nt-draft-title {
+  font-weight: 600;
+  font-size: 11.5px;
+  color: var(--nt-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nt-draft-roles {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nt-draft-input,
+.nt-draft-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--nt-card-border);
+  border-radius: 6px;
+  background: var(--nt-bg);
+  color: var(--nt-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.nt-draft-textarea {
+  min-height: 76px;
+  max-height: 180px;
+  resize: vertical;
+}
+
+.nt-draft-input:focus,
+.nt-draft-textarea:focus {
+  border-color: var(--nt-rail-accent);
+}
+
+.nt-draft-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.nt-draft-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.nt-draft-hint {
+  font-size: 10.5px;
+  color: var(--nt-text-muted);
+}
+
+.nt-draft-error {
+  font-size: 10.5px;
+  color: #dc2626;
+}
+
+.nt-root.dark .nt-draft-error {
+  color: #f87171;
+}
+
+.nt-draft-pin-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--nt-text-sub);
+  cursor: pointer;
+  user-select: none;
+}
+
+.nt-reverse-spawn-chip {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--nt-card-bg);
+  border: 1px solid #d97706;
+  color: #b45309;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--nt-shadow);
+  z-index: 6;
+}
+
+.nt-root.dark .nt-reverse-spawn-chip {
+  border-color: #fbbf24;
+  color: #fbbf24;
+}
+
+.nt-reverse-spawn-chip:hover {
+  background: var(--nt-btn-hover);
+}
 `
 
     /* ======================================================================
@@ -10289,6 +11122,8 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = useState(false)
       const [error, setError] = useState('')
       const [selectedIds, setSelectedIds] = useState([])
+      const selectedIdsRef = useRef(selectedIds)
+      selectedIdsRef.current = selectedIds
       const [selectionAnchorId, setSelectionAnchorId] = useState(null)
       const selectionAnchorIdRef = useRef(null)
       selectionAnchorIdRef.current = selectionAnchorId
@@ -10297,13 +11132,29 @@ window.__ModuleLoader__.load({
       const [deleteConfirmState, setDeleteConfirmState] = useState(null)
       const [actionToast, setActionToast] = useState(null)
       const [commPopoverOpen, setCommPopoverOpen] = useState(false)
+      const [reverseSpawnPopoverOpen, setReverseSpawnPopoverOpen] = useState(false)
+      const [hoveredWingSide, setHoveredWingSide] = useState(null)
+      const [clipboardState, setClipboardState] = useState(null)
+      const [draftEditor, setDraftEditor] = useState(null)
+      const [compressEditor, setCompressEditor] = useState(null)
+      const draftEditorRef = useRef(null)
+      draftEditorRef.current = draftEditor
+      const compressEditorRef = useRef(null)
+      compressEditorRef.current = compressEditor
+      const compressAbortRef = useRef(null)
+      const suppressNextContextMenuRef = useRef(false)
+      const suppressContextMenuUntilRef = useRef(0)
       const actionToastTimerRef = useRef(null)
       const selectedId = selectedIds.length > 0 ? selectedIds[selectedIds.length - 1] : null
       const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
       const setSelectedId = useCallback((id) => {
         setDeleteConfirmState(null)
         setCommPopoverOpen(false)
+        setReverseSpawnPopoverOpen(false)
         setHoveredAnchorInfo(null)
+        setHoveredWingSide(null)
+        setDraftEditor(null)
+        setCompressEditor(null)
         if (!id) {
           selectionAnchorIdRef.current = null
           setSelectedIds([])
@@ -10321,7 +11172,15 @@ window.__ModuleLoader__.load({
         setDetailOpenId(null)
         setDeleteConfirmState(null)
         setCommPopoverOpen(false)
+        setReverseSpawnPopoverOpen(false)
         setHoveredAnchorInfo(null)
+        setHoveredWingSide(null)
+        setDraftEditor(null)
+        if (compressAbortRef.current) {
+          try { compressAbortRef.current.abort() } catch {}
+          compressAbortRef.current = null
+        }
+        setCompressEditor(null)
       }, [])
       const [detailOpenId, setDetailOpenId] = useState(null)
       const [hoveredId, setHoveredId] = useState(null)
@@ -11763,6 +12622,18 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const onKey = (e) => {
           if (e.key === 'Escape') {
+            if (draftEditorRef.current) {
+              setDraftEditor(null)
+              return
+            }
+            if (compressEditorRef.current) {
+              if (compressAbortRef.current) {
+                try { compressAbortRef.current.abort() } catch {}
+                compressAbortRef.current = null
+              }
+              setCompressEditor(null)
+              return
+            }
             clearSelection()
           }
         }
@@ -12066,21 +12937,101 @@ window.__ModuleLoader__.load({
         return null
       }, [])
 
+      const layoutRef = useRef(layout)
+      layoutRef.current = layout
+
+      const findContextAtomForPointer = useCallback((e, preferSessionId = null) => {
+        const curLayout = layoutRef.current
+        if (!curLayout) return null
+        // 1. Direct DOM hit on an atom or expanded group spine
+        const targetEl = e?.target
+        if (!preferSessionId && targetEl && typeof targetEl.closest === 'function') {
+          const hitAtom = targetEl.closest('[data-node-id]')
+          if (hitAtom) {
+            const nid = hitAtom.getAttribute('data-node-id')
+            const node = resolveSelectableNodeById(curLayout, nid)
+            if (node && (node.kind === 'context' || node.kind === 'container-child')) return node
+          }
+          const hitSpine = targetEl.closest('[data-group-spine-hit]')
+          if (hitSpine) {
+            const sid = hitSpine.getAttribute('data-group-spine-hit')
+            const node = resolveSelectableNodeById(curLayout, sid)
+            if (node && (node.kind === 'context' || node.kind === 'container-child')) return node
+          }
+        }
+        // 2. World-coordinate lookup along the session rail band
+        const canvasEl = canvasRef.current
+        if (!canvasEl) return null
+        const rect = canvasEl.getBoundingClientRect()
+        const c = camRef.current
+        const zoom = c.zoom || 1
+        const wx = (e.clientX - rect.left - c.x) / zoom
+        const wy = (e.clientY - rect.top - c.y) / zoom
+        const isTB = layoutDirRef.current === 'tb'
+
+        let best = null
+        let bestScore = Infinity
+        const crossLimit = preferSessionId ? Infinity : 34
+        for (const n of (curLayout.nodes || [])) {
+          if (!n || (n.kind !== 'context' && n.kind !== 'container-child')) continue
+          if (preferSessionId && n.sessionId !== preferSessionId) continue
+          const left = n.x - n.w / 2
+          const right = n.x + n.w / 2
+          const top = n.y - n.h / 2
+          const bottom = n.y + n.h / 2
+          const flowDist = isTB
+            ? (wy < top ? top - wy : (wy > bottom ? wy - bottom : 0))
+            : (wx < left ? left - wx : (wx > right ? wx - right : 0))
+          const crossCenter = isTB ? (n.railX ?? n.x) : (n.railY ?? n.y)
+          const crossDist = Math.abs((isTB ? wx : wy) - crossCenter)
+          if (crossDist > crossLimit) continue
+          const score = preferSessionId ? flowDist : (flowDist * 2 + crossDist)
+          if (!preferSessionId && flowDist > 26) continue
+          if (score < bestScore) {
+            bestScore = score
+            best = n
+          }
+        }
+        return best
+      }, [])
+
       const onCanvasMouseDown = (e) => {
-        if (e.button !== 0) return
+        if (e.button !== 0 && e.button !== 2) return
         if (
           e.target.closest('.nt-detail') ||
           e.target.closest('.nt-controls') ||
           e.target.closest('.nt-legend') ||
           e.target.closest('.nt-selection-dock') ||
           e.target.closest('.nt-lineage-anchor-btn') ||
+          e.target.closest('.nt-reverse-spawn-chip') ||
           e.target.closest('.nt-comm-badge') ||
           e.target.closest('.nt-rail-collapse-pill') ||
           e.target.closest('.nt-rail-anchor') ||
           e.target.closest('.nt-win-anchor') ||
           e.target.closest('button') ||
-          e.target.closest('input')
+          e.target.closest('input') ||
+          e.target.closest('textarea')
         ) {
+          return
+        }
+
+        // Right-button drag contiguous range selection along a session rail
+        if (e.button === 2) {
+          if (dragRef.current?.mode === 'right-select') return
+          const startNode = findContextAtomForPointer(e, null)
+          if (!startNode) return
+          stopAnim()
+          dragRef.current = {
+            mode: 'right-select',
+            sessionId: startNode.sessionId,
+            startNodeId: startNode.id,
+            curNodeId: startNode.id,
+            startX: e.clientX,
+            startY: e.clientY,
+            additive: Boolean(e.ctrlKey || e.metaKey),
+            baseSelectedIds: [...(selectedIdsRef.current || [])],
+            moved: false,
+          }
           return
         }
 
@@ -12143,6 +13094,49 @@ window.__ModuleLoader__.load({
         const dx = e.clientX - d.startX
         const dy = e.clientY - d.startY
         const dist = Math.hypot(dx, dy)
+
+        if (d.mode === 'right-select') {
+          if (!d.moved && dist < 6) return
+          if (!d.moved) {
+            d.moved = true
+            suppressNextContextMenuRef.current = true
+            suppressContextMenuUntilRef.current = Date.now() + 600
+            setDeleteConfirmState(null)
+            setDraftEditor(null)
+            setCompressEditor(null)
+          }
+          const curNode = findContextAtomForPointer(e, d.sessionId)
+          if (!curNode) return
+          if (curNode.id === d.curNodeId && d.appliedOnce) return
+          d.curNodeId = curNode.id
+          d.appliedOnce = true
+          const range = computeLinearSelectableRange(
+            layoutRef.current,
+            expandedTreesRef.current,
+            d.startNodeId,
+            curNode.id,
+            layoutDirRef.current,
+          )
+          if (range.length > 0) {
+            selectionAnchorIdRef.current = d.startNodeId
+            setSelectionAnchorId(d.startNodeId)
+            if (d.additive) {
+              const sameSessBase = d.baseSelectedIds.filter((id) => {
+                const n = resolveSelectableNodeById(layoutRef.current, id)
+                return n && (n.kind === 'context' || n.kind === 'container-child') && n.sessionId === d.sessionId
+              })
+              const merged = [...sameSessBase]
+              for (const rid of range) {
+                if (!merged.includes(rid)) merged.push(rid)
+              }
+              setSelectedIds(merged)
+            } else {
+              setSelectedIds(range)
+            }
+          }
+          return
+        }
+
         if (!d.moved && dist > 4) {
           d.moved = true
           suppressClickRef.current = true
@@ -12172,7 +13166,7 @@ window.__ModuleLoader__.load({
         markSceneInteracting()
         inputRef.current.cam = { ...(inputRef.current.cam || camRef.current), x: d.panX + dx, y: d.panY + dy }
         scheduleInput()
-      }, [scheduleInput, markSceneInteracting])
+      }, [scheduleInput, markSceneInteracting, findContextAtomForPointer])
 
       const handlePointerDragEnd = useCallback(() => {
         const d = dragRef.current
@@ -12180,6 +13174,15 @@ window.__ModuleLoader__.load({
         flushInput()
         dragRef.current = null
         setGrabbing(false)
+        if (d.mode === 'right-select') {
+          if (d.moved) {
+            suppressNextContextMenuRef.current = true
+            suppressContextMenuUntilRef.current = Date.now() + 480
+            suppressClickRef.current = true
+            suppressClickUntilRef.current = Date.now() + 260
+          }
+          return
+        }
         if (d.moved) {
           suppressClickRef.current = true
           suppressClickUntilRef.current = Date.now() + 260
@@ -12190,14 +13193,27 @@ window.__ModuleLoader__.load({
         }
       }, [flushInput, clearSelection])
 
+      const onCanvasContextMenu = useCallback((e) => {
+        if (suppressNextContextMenuRef.current || Date.now() < suppressContextMenuUntilRef.current) {
+          suppressNextContextMenuRef.current = false
+          suppressContextMenuUntilRef.current = 0
+          e.preventDefault()
+          e.stopPropagation()
+        }
+      }, [])
+
       useEffect(() => {
         if (typeof window === 'undefined') return
         window.addEventListener('mousemove', handlePointerDragMove)
         window.addEventListener('mouseup', handlePointerDragEnd)
+        window.addEventListener('pointermove', handlePointerDragMove)
+        window.addEventListener('pointerup', handlePointerDragEnd)
         window.addEventListener('blur', handlePointerDragEnd)
         return () => {
           window.removeEventListener('mousemove', handlePointerDragMove)
           window.removeEventListener('mouseup', handlePointerDragEnd)
+          window.removeEventListener('pointermove', handlePointerDragMove)
+          window.removeEventListener('pointerup', handlePointerDragEnd)
           window.removeEventListener('blur', handlePointerDragEnd)
         }
       }, [handlePointerDragMove, handlePointerDragEnd])
@@ -12880,7 +13896,7 @@ window.__ModuleLoader__.load({
           }
           emitContextOsChanged(sid)
           void fetchSessionTreeData(sid, { silent: true, refresh: true, invalidate: true })
-          showActionToast({ text: '已撤销上一步编辑', error: false, canUndo: false })
+          showActionToast({ text: '已撤销上一步编辑', error: false, canUndo: false, canRedo: true, sessionId: sid })
         } catch (err) {
           showActionToast({
             text: err instanceof Error ? err.message : '撤销失败',
@@ -12891,6 +13907,553 @@ window.__ModuleLoader__.load({
           setEditBusy(false)
         }
       }, [actionToast, selectionAnalysis.sessionId, emitContextOsChanged, fetchSessionTreeData, showActionToast])
+
+      const handleRedoLastEdit = useCallback(async (targetSid) => {
+        const sid = targetSid || actionToast?.sessionId || selectionAnalysis.sessionId
+        if (!sid) return
+        setEditBusy(true)
+        try {
+          const resp = await fetch('/api/context-os.redo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: sid }),
+          })
+          const data = await resp.json().catch(() => null)
+          if (!resp.ok || !data || data.ok === false) {
+            showActionToast({
+              text: data?.error || '无可重做操作',
+              error: true,
+              canUndo: false,
+            })
+            return
+          }
+          emitContextOsChanged(sid)
+          void fetchSessionTreeData(sid, { silent: true, refresh: true, invalidate: true })
+          showActionToast({ text: '已重做编辑', error: false, canUndo: true, sessionId: sid })
+        } catch (err) {
+          showActionToast({
+            text: err instanceof Error ? err.message : '重做失败',
+            error: true,
+            canUndo: false,
+          })
+        } finally {
+          setEditBusy(false)
+        }
+      }, [actionToast, selectionAnalysis.sessionId, emitContextOsChanged, fetchSessionTreeData, showActionToast])
+
+      const handleCopySelected = useCallback(async () => {
+        if (!selectionAnalysis.canCopy || !selectionAnalysis.sessionId) return
+        const sid = selectionAnalysis.sessionId
+        setEditBusy(true)
+        try {
+          const resp = await fetch('/api/context-os.serialize', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: sid, nodeIds: selectionAnalysis.copyNodeIds }),
+          })
+          const data = await resp.json().catch(() => null)
+          if (!resp.ok || !data || data.ok === false || !Array.isArray(data.blocks)) {
+            showActionToast({
+              text: data?.error || `复制失败 (HTTP ${resp.status})`,
+              error: true,
+              canUndo: false,
+            })
+            return
+          }
+          const blocks = data.blocks
+          setClipboardState({ blocks, sourceSessionId: sid, count: blocks.length })
+          try {
+            if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+              await navigator.clipboard.writeText(JSON.stringify({ kind: 'dsh-context-os-blocks', blocks }))
+            }
+          } catch {}
+          showActionToast({
+            text: `已复制 ${blocks.length} 项，可在选中处前贴/后贴`,
+            error: false,
+            canUndo: false,
+          })
+        } catch (err) {
+          showActionToast({
+            text: err instanceof Error ? err.message : '复制失败',
+            error: true,
+            canUndo: false,
+          })
+        } finally {
+          setEditBusy(false)
+        }
+      }, [selectionAnalysis, showActionToast])
+
+      const handlePasteAtEdge = useCallback(async (side) => {
+        if (!selectionAnalysis.editable || !clipboardState?.blocks?.length) return
+        const anchor = side === 'before' ? selectionAnalysis.insertBeforeAnchor : selectionAnalysis.insertAfterAnchor
+        if (!anchor) return
+        const op = anchor.kind === 'topSeam'
+          ? {
+              type: 'placement.paste',
+              afterPlacementId: anchor.afterPlacementId,
+              blocks: clipboardState.blocks,
+            }
+          : {
+              type: 'placement.paste',
+              ownerPlacementId: anchor.ownerPlacementId,
+              containerPath: anchor.containerPath,
+              targetIndex: anchor.targetIndex,
+              blocks: clipboardState.blocks,
+            }
+        await runContextEditOp(
+          selectionAnalysis.sessionId,
+          { op },
+          `已在${side === 'before' ? '前侧' : '后侧'}粘贴 ${clipboardState.blocks.length} 项`,
+        )
+      }, [selectionAnalysis, clipboardState, runContextEditOp])
+
+      const handleSelectSide = useCallback((side) => {
+        const ids = side === 'before' ? selectionAnalysis.beforeIds : selectionAnalysis.afterIds
+        if (!Array.isArray(ids) || ids.length === 0) return
+        setDeleteConfirmState(null)
+        setDraftEditor(null)
+        setCompressEditor(null)
+        selectionAnchorIdRef.current = ids[0]
+        setSelectionAnchorId(ids[0])
+        setSelectedIds(ids)
+      }, [selectionAnalysis.beforeIds, selectionAnalysis.afterIds])
+
+      const handleOpenEditDraft = useCallback(async (isSummaryMode = false) => {
+        if (!selectionAnalysis.editable || !selectionAnalysis.singleItem) return
+        const item = selectionAnalysis.singleItem
+        const sid = selectionAnalysis.sessionId
+        const baseRevision = typeof selectionAnalysis.tree?.revision === 'number'
+          ? selectionAnalysis.tree.revision
+          : undefined
+        setDeleteConfirmState(null)
+        setCompressEditor(null)
+
+        if (isSummaryMode) {
+          const children = item.kind === 'context'
+            ? (item.placement?.containerChildren || [])
+            : (item.item?.children || [])
+          const sumIdx = children.findIndex((c) => c && (c.slotRole === 'summary' || c.kind === 'summary'))
+          const sumChild = sumIdx >= 0 ? children[sumIdx] : null
+          const sumNodeId = sumChild?.nodeId ? String(sumChild.nodeId) : ''
+          const initialTitle =
+            item.placement?.compression?.summaryTitle ||
+            sumChild?.title ||
+            item.placement?.title ||
+            item.item?.title ||
+            '上下文摘要'
+          const initialText =
+            item.placement?.compression?.summaryPreview ||
+            sumChild?.summary ||
+            sumChild?.text ||
+            ''
+          const ownerPlacementId = item.kind === 'context'
+            ? resolvePlacementId(item.placement)
+            : item.ownerPlacementId
+          const summaryPath = sumChild && sumNodeId
+            ? [
+                ...(item.kind === 'container-child' ? (item.childPath || []) : []),
+                { index: sumIdx, expectedNodeId: sumNodeId },
+              ]
+            : null
+
+          const draftId = `edit-sum::${Date.now()}`
+          setDraftEditor({
+            id: draftId,
+            mode: 'edit-summary',
+            sessionId: sid,
+            baseRevision,
+            ownerPlacementId,
+            summaryPath,
+            summaryNodeId: sumNodeId,
+            role: 'summary',
+            title: initialTitle,
+            text: initialText,
+            pinned: false,
+            loading: Boolean(sumNodeId),
+            error: '',
+            canBranch: false,
+            isSummaryMember: true,
+          })
+
+          if (sumNodeId) {
+            try {
+              const resp = await fetch(`/api/context-os.node?sessionId=${encodeURIComponent(sid)}&nodeId=${encodeURIComponent(sumNodeId)}`)
+              const data = await resp.json().catch(() => null)
+              if (resp.ok && data && data.ok !== false) {
+                const loadedText = data.body?.text ?? data.node?.inlineText ?? initialText
+                const loadedTitle = data.node?.title || initialTitle
+                setDraftEditor((cur) => (cur && cur.id === draftId
+                  ? { ...cur, title: loadedTitle, text: loadedText, loading: false }
+                  : cur))
+              } else {
+                setDraftEditor((cur) => (cur && cur.id === draftId ? { ...cur, loading: false } : cur))
+              }
+            } catch {
+              setDraftEditor((cur) => (cur && cur.id === draftId ? { ...cur, loading: false } : cur))
+            }
+          }
+          return
+        }
+
+        // Ordinary message body edit
+        const nodeId = item.kind === 'context' ? item.placement?.nodeId : item.item?.nodeId
+        const placementId = item.kind === 'context' ? resolvePlacementId(item.placement) : item.ownerPlacementId
+        const path = item.kind === 'container-child' ? (item.childPath || []) : []
+        const rawKind = (item.kind === 'context' ? (item.placement?.kind || item.placement?.role) : (item.item?.kind || item.item?.role)) || 'user'
+        const initialTitle = (item.kind === 'context' ? item.placement?.title : item.item?.title) || ''
+        const initialText = (item.kind === 'context' ? (item.placement?.text || item.placement?.summary) : (item.item?.text || item.item?.summary)) || ''
+        const isSum = Boolean(selectionAnalysis.isSingleSummaryMember)
+        const canBranch = Boolean(!isSum && selectionAnalysis.hasTailAfterSingle)
+        const draftId = `edit-body::${Date.now()}`
+
+        setDraftEditor({
+          id: draftId,
+          mode: 'edit-body',
+          sessionId: sid,
+          baseRevision,
+          placementId,
+          path,
+          nodeId: nodeId ? String(nodeId) : '',
+          role: String(rawKind),
+          title: initialTitle,
+          text: initialText,
+          pinned: Boolean(item.kind === 'context' ? item.placement?.pinned : item.item?.pinned),
+          loading: Boolean(nodeId || placementId),
+          error: '',
+          canBranch,
+          isSummaryMember: isSum,
+        })
+
+        try {
+          let loadedText = null
+          let loadedTitle = null
+          if (nodeId) {
+            const resp = await fetch(`/api/context-os.node?sessionId=${encodeURIComponent(sid)}&nodeId=${encodeURIComponent(String(nodeId))}`)
+            const data = await resp.json().catch(() => null)
+            if (resp.ok && data && data.ok !== false) {
+              loadedText = data.body?.text ?? data.node?.inlineText ?? null
+              loadedTitle = data.node?.title ?? null
+            }
+          }
+          if (loadedText === null && placementId && baseRevision !== undefined) {
+            const resp = await fetch(`/api/context-os.detail?sessionId=${encodeURIComponent(sid)}&placementId=${encodeURIComponent(placementId)}&revision=${encodeURIComponent(String(baseRevision))}`)
+            const data = await resp.json().catch(() => null)
+            if (resp.ok && data && data.ok !== false && data.node) {
+              loadedText = data.node.effectiveText ?? data.node.body?.text ?? null
+              loadedTitle = data.node.title ?? null
+            }
+          }
+          setDraftEditor((cur) => (cur && cur.id === draftId
+            ? {
+                ...cur,
+                ...(loadedText !== null ? { text: loadedText } : {}),
+                ...(loadedTitle ? { title: loadedTitle } : {}),
+                loading: false,
+              }
+            : cur))
+        } catch {
+          setDraftEditor((cur) => (cur && cur.id === draftId ? { ...cur, loading: false } : cur))
+        }
+      }, [selectionAnalysis])
+
+      const handleOpenInsertDraft = useCallback((side) => {
+        if (!selectionAnalysis.editable) return
+        const anchor = side === 'before' ? selectionAnalysis.insertBeforeAnchor : selectionAnalysis.insertAfterAnchor
+        if (!anchor) return
+        const sid = selectionAnalysis.sessionId
+        const baseRevision = typeof selectionAnalysis.tree?.revision === 'number'
+          ? selectionAnalysis.tree.revision
+          : undefined
+        const canBranch = side === 'before'
+          ? Boolean(selectionAnalysis.hasTailAfterInsertBefore)
+          : Boolean(selectionAnalysis.hasTailAfterInsertAfter)
+        setDeleteConfirmState(null)
+        setCompressEditor(null)
+        setDraftEditor({
+          id: `insert-${side}::${Date.now()}`,
+          mode: 'insert',
+          insertSide: side,
+          insertAnchor: anchor,
+          sessionId: sid,
+          baseRevision,
+          role: 'user',
+          title: '',
+          text: '',
+          pinned: true,
+          pinnedTouched: false,
+          loading: false,
+          error: '',
+          canBranch,
+          isSummaryMember: false,
+        })
+      }, [selectionAnalysis])
+
+      const handleCommitDraft = useCallback(async ({ mode = 'save', triggerRun = false } = {}) => {
+        const draft = draftEditorRef.current
+        if (!draft || editBusy) return
+        if (draft.isSummaryMember && mode !== 'save') {
+          setDraftEditor((cur) => (cur ? { ...cur, error: '截断摘要的后续前请先解压' } : cur))
+          return
+        }
+        const sid = draft.sessionId
+        let payload = null
+        let successLabel = '已保存修改'
+
+        if (draft.mode === 'insert') {
+          const text = draft.text ?? ''
+          if (!text.trim()) {
+            setDraftEditor((cur) => (cur ? { ...cur, error: '请输入要插入的正文内容' } : cur))
+            return
+          }
+          const role = draft.role || 'user'
+          const rand = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+            ? crypto.randomUUID().slice(0, 8)
+            : Math.random().toString(36).slice(2, 10)
+          const nodeId = `n_${rand}`
+          const defaultTitle = role === 'user' ? 'User' : (role === 'assistant' ? 'Assistant' : 'System')
+          const createOp = {
+            type: 'node.create',
+            id: nodeId,
+            kind: role,
+            title: (draft.title && draft.title.trim()) || defaultTitle,
+            text,
+            ...(draft.pinned ? { pinned: true } : {}),
+          }
+          const anchor = draft.insertAnchor
+          const insertOp = anchor.kind === 'topSeam'
+            ? {
+                type: 'placement.insertAfter',
+                afterPlacementId: anchor.afterPlacementId,
+                nodeId,
+                mode,
+              }
+            : {
+                type: 'group.insertChild',
+                ownerPlacementId: anchor.ownerPlacementId,
+                containerPath: anchor.containerPath,
+                targetIndex: anchor.targetIndex,
+                nodeId,
+                mode,
+              }
+          payload = { ops: [createOp, insertOp] }
+          successLabel = mode === 'branch' ? '已插入并切换到新分支' : '已插入消息'
+        } else if (draft.mode === 'edit-summary') {
+          if (!draft.text || !draft.text.trim()) {
+            setDraftEditor((cur) => (cur ? { ...cur, error: '摘要正文不能为空' } : cur))
+            return
+          }
+          const op = draft.summaryPath && draft.ownerPlacementId
+            ? {
+                type: 'placement.editAction',
+                mode: 'save',
+                placementId: draft.ownerPlacementId,
+                path: draft.summaryPath,
+                ...(draft.title?.trim() ? { title: draft.title.trim() } : {}),
+                text: draft.text,
+              }
+            : {
+                type: 'node.update',
+                nodeId: draft.summaryNodeId,
+                ...(draft.title?.trim() ? { title: draft.title.trim() } : {}),
+                text: draft.text,
+              }
+          payload = { op }
+          successLabel = '已更新摘要'
+        } else {
+          const op = {
+            type: 'placement.editAction',
+            mode,
+            placementId: draft.placementId,
+            ...(Array.isArray(draft.path) && draft.path.length > 0 ? { path: draft.path } : {}),
+            ...(draft.title?.trim() ? { title: draft.title.trim() } : {}),
+            text: draft.text ?? '',
+          }
+          payload = { op }
+          successLabel = mode === 'branch' ? '已保存并切换到新分支' : '已保存正文'
+        }
+
+        const res = await runContextEditOp(
+          sid,
+          {
+            ...(typeof draft.baseRevision === 'number' ? { expectedRevision: draft.baseRevision } : {}),
+            ...payload,
+          },
+          successLabel,
+        )
+        if (!res) return
+        setDraftEditor(null)
+
+        if (triggerRun) {
+          try {
+            const nextRev = typeof res.state?.revision === 'number' ? res.state.revision : undefined
+            const cursor = res.state?.activeCursor
+            const expectedCursorId = cursor?.kind === 'placement'
+              ? `placement:${cursor.placementId}`
+              : (cursor?.kind === 'slice' ? `slice:${cursor.sliceId}` : undefined)
+            const runResp = await fetch('/api/context-os.run', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                sessionId: sid,
+                ...(nextRev !== undefined ? { expectedRevision: nextRev } : {}),
+                ...(expectedCursorId ? { expectedCursorId } : {}),
+              }),
+            })
+            const runData = await runResp.json().catch(() => null)
+            if (!runResp.ok || !runData || runData.ok === false) {
+              showActionToast({
+                text: runData?.error || '已保存，但触发运行失败',
+                error: true,
+                canUndo: true,
+                sessionId: sid,
+              })
+            } else {
+              showActionToast({
+                text: mode === 'branch' ? '已分叉并触发运行' : '已保存并触发运行',
+                error: false,
+                canUndo: true,
+                sessionId: sid,
+              })
+            }
+          } catch (err) {
+            showActionToast({
+              text: err instanceof Error ? err.message : '已保存，但触发运行失败',
+              error: true,
+              canUndo: true,
+              sessionId: sid,
+            })
+          }
+        }
+      }, [editBusy, runContextEditOp, showActionToast])
+
+      const handleOpenCompressEditor = useCallback(async () => {
+        if (!selectionAnalysis.canCompress || !selectionAnalysis.compressSelection) return
+        const sid = selectionAnalysis.sessionId
+        const baseRevision = typeof selectionAnalysis.tree?.revision === 'number'
+          ? selectionAnalysis.tree.revision
+          : undefined
+        const sel = selectionAnalysis.compressSelection
+        setDeleteConfirmState(null)
+        setDraftEditor(null)
+        if (compressAbortRef.current) {
+          try { compressAbortRef.current.abort() } catch {}
+          compressAbortRef.current = null
+        }
+        const editorId = `comp::${Date.now()}`
+        setCompressEditor({
+          id: editorId,
+          sessionId: sid,
+          baseRevision,
+          selection: sel,
+          title: '',
+          summaryText: '',
+          instruction: '',
+          preview: null,
+          loadingPreview: true,
+          generating: false,
+          error: '',
+        })
+        try {
+          const resp = await fetch('/api/context-os.compress-preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId: sid,
+              ...(baseRevision !== undefined ? { expectedRevision: baseRevision } : {}),
+              ...sel,
+            }),
+          })
+          const data = await resp.json().catch(() => null)
+          if (!resp.ok || !data || data.ok === false) {
+            setCompressEditor((cur) => (cur && cur.id === editorId
+              ? { ...cur, loadingPreview: false, error: data?.error || `压缩预览失败 (HTTP ${resp.status})` }
+              : cur))
+            return
+          }
+          setCompressEditor((cur) => (cur && cur.id === editorId
+            ? { ...cur, loadingPreview: false, preview: data, baseRevision: data.revision ?? cur.baseRevision }
+            : cur))
+        } catch (err) {
+          setCompressEditor((cur) => (cur && cur.id === editorId
+            ? { ...cur, loadingPreview: false, error: err instanceof Error ? err.message : '压缩预览失败' }
+            : cur))
+        }
+      }, [selectionAnalysis])
+
+      const handleGenerateCompressSummary = useCallback(async () => {
+        const ed = compressEditorRef.current
+        if (!ed || ed.generating) return
+        const controller = new AbortController()
+        compressAbortRef.current = controller
+        setCompressEditor((cur) => (cur && cur.id === ed.id ? { ...cur, generating: true, error: '' } : cur))
+        try {
+          const resp = await fetch('/api/context-os.summarize', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+            body: JSON.stringify({
+              sessionId: ed.sessionId,
+              ...(ed.baseRevision !== undefined ? { expectedRevision: ed.baseRevision } : {}),
+              ...ed.selection,
+              ...(ed.instruction?.trim() ? { instruction: ed.instruction.trim() } : {}),
+            }),
+          })
+          const data = await resp.json().catch(() => null)
+          if (controller.signal.aborted) return
+          if (!resp.ok || !data || data.ok === false) {
+            setCompressEditor((cur) => (cur && cur.id === ed.id
+              ? { ...cur, generating: false, error: data?.error || `摘要生成失败 (HTTP ${resp.status})` }
+              : cur))
+            return
+          }
+          setCompressEditor((cur) => (cur && cur.id === ed.id
+            ? {
+                ...cur,
+                generating: false,
+                title: data.suggestedTitle || cur.title || '上下文摘要',
+                summaryText: data.summaryText || cur.summaryText,
+              }
+            : cur))
+        } catch (err) {
+          if (controller.signal.aborted) return
+          setCompressEditor((cur) => (cur && cur.id === ed.id
+            ? { ...cur, generating: false, error: err instanceof Error ? err.message : '摘要生成失败' }
+            : cur))
+        } finally {
+          if (compressAbortRef.current === controller) compressAbortRef.current = null
+        }
+      }, [])
+
+      const handleConfirmCompress = useCallback(async (strategyOverride) => {
+        const ed = compressEditorRef.current
+        if (!ed || editBusy) return
+        if (!ed.summaryText || !ed.summaryText.trim()) {
+          setCompressEditor((cur) => (cur ? { ...cur, error: '请输入或生成摘要正文后再压缩' } : cur))
+          return
+        }
+        const impactKind = ed.preview?.branchImpact?.kind || 'none'
+        const crossBranchStrategy = strategyOverride || (impactKind === 'none' ? 'requireConfirm' : 'branchAndCompress')
+        const op = {
+          type: 'group.compress',
+          ...ed.selection,
+          summaryTitle: (ed.title && ed.title.trim()) || '上下文摘要',
+          summaryText: ed.summaryText.trim(),
+          crossBranchStrategy,
+        }
+        const res = await runContextEditOp(
+          ed.sessionId,
+          {
+            ...(typeof ed.baseRevision === 'number' ? { expectedRevision: ed.baseRevision } : {}),
+            op,
+          },
+          crossBranchStrategy === 'branchAndCompress' ? '已分支并压缩为摘要' : '已压缩为摘要',
+          { clearAfter: true },
+        )
+        if (res) setCompressEditor(null)
+      }, [editBusy, runContextEditOp])
 
       const handleDecompressSelected = useCallback((dissolve = false) => {
         if (!selectionAnalysis.canDecompress || !selectionAnalysis.singleItem) return
@@ -12961,10 +14524,10 @@ window.__ModuleLoader__.load({
         )
       }, [selectionAnalysis, runContextEditOp])
 
-      const handleRequestDeleteSelected = useCallback(async () => {
-        if (!selectionAnalysis.canDelete || !selectionAnalysis.deleteScope) return
-        const scope = selectionAnalysis.deleteScope
-        const sid = selectionAnalysis.sessionId
+      const requestDeleteForScope = useCallback(async (sid, scope, itemsForNested = []) => {
+        if (!sid || !scope || !selectionAnalysis.editable) return
+        setDraftEditor(null)
+        setCompressEditor(null)
         if (scope.kind === 'top') {
           setEditBusy(true)
           try {
@@ -13003,20 +14566,32 @@ window.__ModuleLoader__.load({
           return
         }
         // Nested container child deletion preview (count pinned vs removable locally before confirming)
-        const pinnedCount = selectionAnalysis.items.filter((n) => Boolean(n.item?.pinned)).length
+        const targetItems = Array.isArray(scope.items) && scope.items.length > 0 ? scope.items : itemsForNested
+        const pinnedCount = targetItems.filter((n) => Boolean(n.item?.pinned)).length
         setDeleteConfirmState({
           sessionId: sid,
           scope,
           plan: {
-            removablePlacementIds: selectionAnalysis.items.filter((n) => !n.item?.pinned).map((n) => n.id),
-            skippedPinnedPlacementIds: selectionAnalysis.items.filter((n) => Boolean(n.item?.pinned)).map((n) => n.id),
+            removablePlacementIds: targetItems.filter((n) => !n.item?.pinned).map((n) => n.id),
+            skippedPinnedPlacementIds: targetItems.filter((n) => Boolean(n.item?.pinned)).map((n) => n.id),
             crossesBranchPoint: false,
             affectedExternalBranches: 0,
             nestedCount: scope.childSteps.length,
             pinnedCount,
           },
         })
-      }, [selectionAnalysis, showActionToast])
+      }, [selectionAnalysis.editable, showActionToast])
+
+      const handleRequestDeleteSelected = useCallback(async () => {
+        if (!selectionAnalysis.canDelete || !selectionAnalysis.deleteScope) return
+        await requestDeleteForScope(selectionAnalysis.sessionId, selectionAnalysis.deleteScope, selectionAnalysis.items)
+      }, [selectionAnalysis, requestDeleteForScope])
+
+      const handleRequestDeleteSide = useCallback(async (side) => {
+        const scope = side === 'before' ? selectionAnalysis.beforeDeleteScope : selectionAnalysis.afterDeleteScope
+        if (!scope || !selectionAnalysis.sessionId) return
+        await requestDeleteForScope(selectionAnalysis.sessionId, scope, scope.items || [])
+      }, [selectionAnalysis, requestDeleteForScope])
 
       const handleConfirmDeleteSelected = useCallback(() => {
         if (!deleteConfirmState || !selectionAnalysis.editable) return
@@ -14778,6 +16353,66 @@ window.__ModuleLoader__.load({
         )
       }
 
+      const lockedReverseSpawnNodeId = useMemo(() => {
+        if (selectionAnalysis.mode !== 'context' || !selectionAnalysis.singleItem) return null
+        return selectionAnalysis.singleItem.id
+      }, [selectionAnalysis])
+
+      const activeReverseSpawnNodeId = useMemo(() => {
+        if (lockedReverseSpawnNodeId) return lockedReverseSpawnNodeId
+        if (hoveredId) {
+          const n = resolveSelectableNodeById(layout, hoveredId)
+          if (n && (n.kind === 'context' || n.kind === 'container-child')) return hoveredId
+        }
+        return null
+      }, [lockedReverseSpawnNodeId, hoveredId, layout])
+
+      const isReverseSpawnLocked = Boolean(lockedReverseSpawnNodeId && activeReverseSpawnNodeId === lockedReverseSpawnNodeId)
+
+      const reverseSpawnOverlay = useMemo(() => computeReverseSpawnOverlay({
+        focusNodeId: activeReverseSpawnNodeId,
+        locked: isReverseSpawnLocked,
+        layout,
+        graph,
+        treeCache: expandedTreesForLayout,
+        sceneView,
+        direction: layoutDir,
+        canvasSize,
+        cam,
+      }), [
+        activeReverseSpawnNodeId,
+        isReverseSpawnLocked,
+        layout,
+        graph,
+        expandedTreesForLayout,
+        sceneView?.minX,
+        sceneView?.minY,
+        sceneView?.maxX,
+        sceneView?.maxY,
+        layoutDir,
+        canvasSize.width,
+        canvasSize.height,
+        cam.x,
+        cam.y,
+        cam.zoom,
+      ])
+
+      const handleOpenSpawnedSubagent = useCallback((target) => {
+        if (!target || !target.childSessionId) return
+        if (target.targetType === 'collapsed-badge' && target.parentSessionId) {
+          setExpandedSessionChildren((prev) => ({ ...prev, [target.parentSessionId]: true }))
+          setCollapsedSessionChildren((prev) => {
+            if (!prev[target.parentSessionId]) return prev
+            const next = { ...prev }
+            delete next[target.parentSessionId]
+            return next
+          })
+        }
+        openSession(target.childSessionId)
+        const childNode = target.node || layout.byId.get(target.childSessionId)
+        if (childNode) flyToNode(childNode, 1.0)
+      }, [layout.byId, flyToNode])
+
       const renderSelectionDock = () => {
         const showBar = selectionAnalysis.mode === 'context' || selectionAnalysis.mode === 'session'
         if (!showBar && !actionToast) return null
@@ -14787,6 +16422,15 @@ window.__ModuleLoader__.load({
         const isSessionMode = selectionAnalysis.mode === 'session'
         const isContextMode = selectionAnalysis.mode === 'context'
         const confirmPlan = deleteConfirmState?.plan || null
+        const reverseTargets = (isContextMode && reverseSpawnOverlay?.locked) ? (reverseSpawnOverlay.targets || []) : []
+        const hasClipboard = Boolean(clipboardState && clipboardState.blocks && clipboardState.blocks.length > 0)
+        const showWings = Boolean(
+          isContextMode &&
+          (selectionAnalysis.insertBeforeAnchor ||
+            selectionAnalysis.insertAfterAnchor ||
+            selectionAnalysis.beforeCount > 0 ||
+            selectionAnalysis.afterCount > 0),
+        )
 
         return h('div', {
           className: 'nt-selection-dock',
@@ -14806,6 +16450,13 @@ window.__ModuleLoader__.load({
               disabled: editBusy,
               onClick: () => { void handleUndoLastEdit(actionToast.sessionId) },
             }, '撤销'),
+            actionToast.canRedo && h('button', {
+              type: 'button',
+              className: 'nt-btn',
+              'data-nt-action': 'redo',
+              disabled: editBusy,
+              onClick: () => { void handleRedoLastEdit(actionToast.sessionId) },
+            }, '重做'),
             h('button', {
               type: 'button',
               className: 'nt-close',
@@ -14825,7 +16476,8 @@ window.__ModuleLoader__.load({
               const skip = Array.isArray(confirmPlan.skippedPinnedPlacementIds)
                 ? confirmPlan.skippedPinnedPlacementIds.length
                 : (confirmPlan.pinnedCount || 0)
-              const parts = [`将移除 ${rem} 项`]
+              const scopePrefix = deleteConfirmState.scope?.label ? `[${deleteConfirmState.scope.label}] ` : ''
+              const parts = [`${scopePrefix}将移除 ${rem} 项`]
               if (skip > 0) parts.push(`跳过 ${skip} 个钉住项`)
               if (confirmPlan.crossesBranchPoint) {
                 parts.push(`跨分叉点（影响 ${confirmPlan.affectedExternalBranches || 1} 条外部分支，将自动分支后删除）`)
@@ -14845,6 +16497,222 @@ window.__ModuleLoader__.load({
               'data-nt-action': 'cancel-delete',
               onClick: () => setDeleteConfirmState(null),
             }, '取消'),
+          ),
+
+          // Draft Editor Popover (Edit Body / Edit Summary / Insert Before or After — follows ContextOS main draft contract)
+          isContextMode && draftEditor && h('div', {
+            className: 'nt-draft-popover',
+            'data-nt-draft-editor': draftEditor.mode,
+            onKeyDown: (e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                setDraftEditor(null)
+              } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault()
+                e.stopPropagation()
+                void handleCommitDraft({ mode: 'save', triggerRun: false })
+              }
+            },
+          },
+            h('div', { className: 'nt-draft-head' },
+              h('span', { className: 'nt-draft-title' },
+                draftEditor.mode === 'insert'
+                  ? (draftEditor.insertSide === 'before' ? '前侧插入草稿' : '后侧插入草稿')
+                  : (draftEditor.mode === 'edit-summary' ? '编辑摘要草稿' : '编辑正文草稿'),
+                draftEditor.loading && h('span', { className: 'nt-draft-hint' }, '加载原文…'),
+              ),
+              draftEditor.mode === 'insert' && h('div', { className: 'nt-draft-roles', 'data-nt-draft-roles': '1' },
+                [
+                  { id: 'user', label: '用户' },
+                  { id: 'assistant', label: '助手' },
+                  { id: 'system', label: '系统' },
+                ].map((opt) =>
+                  h('button', {
+                    key: opt.id,
+                    type: 'button',
+                    className: 'nt-btn' + (draftEditor.role === opt.id ? ' active' : ''),
+                    'data-nt-draft-role': opt.id,
+                    onClick: () => setDraftEditor((cur) => (cur ? {
+                      ...cur,
+                      role: opt.id,
+                      pinned: cur.pinnedTouched ? cur.pinned : opt.id === 'user',
+                    } : cur)),
+                  }, opt.label),
+                ),
+              ),
+            ),
+            draftEditor.mode === 'edit-summary' && h('input', {
+              type: 'text',
+              className: 'nt-draft-input',
+              'data-nt-draft-title-input': '1',
+              value: draftEditor.title || '',
+              placeholder: '摘要标题',
+              disabled: editBusy,
+              onChange: (e) => setDraftEditor((cur) => (cur ? { ...cur, title: e.target.value, error: '' } : cur)),
+            }),
+            h('textarea', {
+              className: 'nt-draft-textarea',
+              'data-nt-draft-textarea': '1',
+              value: draftEditor.text || '',
+              placeholder: draftEditor.mode === 'insert'
+                ? '输入要插入的消息内容…'
+                : (draftEditor.mode === 'edit-summary' ? '编辑摘要正文…' : '编辑消息正文…'),
+              disabled: editBusy,
+              onChange: (e) => setDraftEditor((cur) => (cur ? { ...cur, text: e.target.value, error: '' } : cur)),
+            }),
+            draftEditor.isSummaryMember && h('div', { className: 'nt-draft-hint', 'data-nt-summary-branch-guard': '1' },
+              '截断摘要的后续前请先解压（此处仅支持原地保存）',
+            ),
+            draftEditor.error && h('div', { className: 'nt-draft-error' }, draftEditor.error),
+            h('div', { className: 'nt-draft-foot' },
+              draftEditor.mode === 'insert' && h('label', { className: 'nt-draft-pin-label' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(draftEditor.pinned),
+                  onChange: (e) => setDraftEditor((cur) => (cur ? { ...cur, pinned: e.target.checked, pinnedTouched: true } : cur)),
+                }),
+                '钉住',
+              ),
+              h('div', { className: 'nt-draft-foot-actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'nt-btn',
+                  'data-nt-draft-action': 'cancel',
+                  disabled: editBusy,
+                  onClick: () => setDraftEditor(null),
+                }, '取消'),
+                h('button', {
+                  type: 'button',
+                  className: 'nt-btn nt-btn-primary',
+                  'data-nt-draft-action': 'save',
+                  disabled: editBusy || draftEditor.loading,
+                  onClick: () => { void handleCommitDraft({ mode: 'save', triggerRun: false }) },
+                }, '仅保存'),
+                draftEditor.canBranch && !draftEditor.isSummaryMember && h('button', {
+                  type: 'button',
+                  className: 'nt-btn',
+                  'data-nt-draft-action': 'branch',
+                  disabled: editBusy || draftEditor.loading,
+                  onClick: () => { void handleCommitDraft({ mode: 'branch', triggerRun: false }) },
+                }, '保存并分叉'),
+                !draftEditor.isSummaryMember && draftEditor.role === 'user' && h('button', {
+                  type: 'button',
+                  className: 'nt-btn',
+                  'data-nt-draft-action': draftEditor.canBranch ? 'branch-run' : 'save-run',
+                  disabled: editBusy || draftEditor.loading,
+                  onClick: () => {
+                    void handleCommitDraft({
+                      mode: draftEditor.canBranch ? 'branch' : 'save',
+                      triggerRun: true,
+                    })
+                  },
+                }, draftEditor.canBranch ? '分叉并运行' : '保存并运行'),
+              ),
+            ),
+          ),
+
+          // Compress Draft Popover (preview + AI summarize + group.compress)
+          isContextMode && compressEditor && h('div', {
+            className: 'nt-draft-popover',
+            'data-nt-compress-editor': '1',
+            onKeyDown: (e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                if (compressAbortRef.current) {
+                  try { compressAbortRef.current.abort() } catch {}
+                  compressAbortRef.current = null
+                }
+                setCompressEditor(null)
+              }
+            },
+          },
+            h('div', { className: 'nt-draft-head' },
+              h('span', { className: 'nt-draft-title' },
+                '压缩草稿',
+                h('span', { className: 'nt-draft-hint' },
+                  compressEditor.loadingPreview
+                    ? '正在预览…'
+                    : (compressEditor.preview
+                      ? `冻结 ${compressEditor.preview.frozenCount ?? 0} 项 · 保留 ${compressEditor.preview.retainedCount ?? 0} 项`
+                      : ''),
+                ),
+              ),
+              h('button', {
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-compress-action': 'generate',
+                disabled: editBusy || compressEditor.loadingPreview || compressEditor.generating,
+                onClick: () => { void handleGenerateCompressSummary() },
+              }, compressEditor.generating ? '生成中…' : '自动生成'),
+            ),
+            h('input', {
+              type: 'text',
+              className: 'nt-draft-input',
+              'data-nt-compress-title': '1',
+              value: compressEditor.title || '',
+              placeholder: '摘要标题',
+              disabled: editBusy,
+              onChange: (e) => setCompressEditor((cur) => (cur ? { ...cur, title: e.target.value, error: '' } : cur)),
+            }),
+            h('textarea', {
+              className: 'nt-draft-textarea',
+              'data-nt-compress-textarea': '1',
+              value: compressEditor.summaryText || '',
+              placeholder: '输入摘要正文，或点击右上角自动生成…',
+              disabled: editBusy,
+              onChange: (e) => setCompressEditor((cur) => (cur ? { ...cur, summaryText: e.target.value, error: '' } : cur)),
+            }),
+            compressEditor.preview?.branchImpact?.kind === 'middle' && h('div', { className: 'nt-draft-hint' },
+              '选区位于中间分叉点，将创建新分支后压缩（保留原分支）',
+            ),
+            compressEditor.error && h('div', { className: 'nt-draft-error' }, compressEditor.error),
+            h('div', { className: 'nt-draft-foot' },
+              h('div', { className: 'nt-draft-foot-actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'nt-btn',
+                  'data-nt-compress-action': 'cancel',
+                  disabled: editBusy,
+                  onClick: () => {
+                    if (compressAbortRef.current) {
+                      try { compressAbortRef.current.abort() } catch {}
+                      compressAbortRef.current = null
+                    }
+                    setCompressEditor(null)
+                  },
+                }, '取消'),
+                h('button', {
+                  type: 'button',
+                  className: 'nt-btn nt-btn-primary',
+                  'data-nt-compress-action': 'confirm',
+                  disabled: editBusy || compressEditor.loadingPreview || compressEditor.generating || !compressEditor.summaryText?.trim(),
+                  onClick: () => { void handleConfirmCompress() },
+                }, (compressEditor.preview?.branchImpact?.kind && compressEditor.preview.branchImpact.kind !== 'none') ? '分支后压缩' : '确认压缩'),
+              ),
+            ),
+          ),
+
+          isContextMode && reverseSpawnPopoverOpen && reverseTargets.length > 1 && h('div', {
+            className: 'nt-comm-popover',
+            'data-nt-reverse-spawn-popover': '1',
+          },
+            reverseTargets.map((t) =>
+              h('button', {
+                key: t.childSessionId,
+                type: 'button',
+                className: 'nt-comm-popover-item',
+                'data-nt-open-spawned': t.childSessionId,
+                onClick: () => {
+                  setReverseSpawnPopoverOpen(false)
+                  handleOpenSpawnedSubagent(t)
+                },
+              },
+                h('span', null, `↗ ${t.childTitle}`),
+                t.targetType === 'collapsed-badge' && h('span', { style: { color: 'var(--nt-text-muted)', fontSize: 10 } }, '已折叠'),
+              ),
+            ),
           ),
 
           isSessionMode && commPopoverOpen && commArcs.length > 0 && h('div', {
@@ -14869,6 +16737,108 @@ window.__ModuleLoader__.load({
                 h('span', null, arc.badgeText),
                 arc.anchorTimeMs > 0 && h('span', { style: { color: 'var(--nt-text-muted)', fontSize: 10 } }, fmtTimeSec(arc.anchorTimeMs)),
               ),
+            ),
+          ),
+
+          // Upper Left & Right Wings (Before / After insert, paste, select-all, hover-revealed delete-all)
+          showWings && h('div', {
+            className: 'nt-selection-wings',
+            'data-nt-selection-wings': '1',
+          },
+            h('div', {
+              className: 'nt-wing-group',
+              'data-nt-wing': 'left',
+            },
+              selectionAnalysis.editable && selectionAnalysis.insertBeforeAnchor && h('button', {
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'insert-before',
+                disabled: editBusy,
+                onClick: () => handleOpenInsertDraft('before'),
+              }, '↖ 前插'),
+              selectionAnalysis.editable && selectionAnalysis.insertBeforeAnchor && hasClipboard && h('button', {
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'paste-before',
+                disabled: editBusy,
+                onClick: () => { void handlePasteAtEdge('before') },
+              }, '前贴'),
+              h('span', {
+                className: 'nt-wing-side-group',
+                'data-nt-side-group': 'before',
+                onMouseEnter: () => setHoveredWingSide('before'),
+                onMouseLeave: () => setHoveredWingSide((cur) => (cur === 'before' ? null : cur)),
+                onFocus: () => setHoveredWingSide('before'),
+                onBlur: (e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget)) {
+                    setHoveredWingSide((cur) => (cur === 'before' ? null : cur))
+                  }
+                },
+              },
+                h('button', {
+                  type: 'button',
+                  className: 'nt-btn',
+                  'data-nt-action': 'select-before',
+                  disabled: editBusy || selectionAnalysis.beforeCount === 0,
+                  onClick: () => handleSelectSide('before'),
+                  title: selectionAnalysis.beforeCount > 0 ? `选中前面全部 ${selectionAnalysis.beforeCount} 项` : '前面没有更多项',
+                }, '← 选前'),
+                selectionAnalysis.editable && selectionAnalysis.beforeCount > 0 && hoveredWingSide === 'before' && h('button', {
+                  type: 'button',
+                  className: 'nt-btn danger',
+                  'data-nt-action': 'delete-before',
+                  disabled: editBusy,
+                  onClick: () => { void handleRequestDeleteSide('before') },
+                }, '删前全部'),
+              ),
+            ),
+
+            h('div', {
+              className: 'nt-wing-group',
+              'data-nt-wing': 'right',
+            },
+              h('span', {
+                className: 'nt-wing-side-group',
+                'data-nt-side-group': 'after',
+                onMouseEnter: () => setHoveredWingSide('after'),
+                onMouseLeave: () => setHoveredWingSide((cur) => (cur === 'after' ? null : cur)),
+                onFocus: () => setHoveredWingSide('after'),
+                onBlur: (e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget)) {
+                    setHoveredWingSide((cur) => (cur === 'after' ? null : cur))
+                  }
+                },
+              },
+                selectionAnalysis.editable && selectionAnalysis.afterCount > 0 && hoveredWingSide === 'after' && h('button', {
+                  type: 'button',
+                  className: 'nt-btn danger',
+                  'data-nt-action': 'delete-after',
+                  disabled: editBusy,
+                  onClick: () => { void handleRequestDeleteSide('after') },
+                }, '删后全部'),
+                h('button', {
+                  type: 'button',
+                  className: 'nt-btn',
+                  'data-nt-action': 'select-after',
+                  disabled: editBusy || selectionAnalysis.afterCount === 0,
+                  onClick: () => handleSelectSide('after'),
+                  title: selectionAnalysis.afterCount > 0 ? `选中后面全部 ${selectionAnalysis.afterCount} 项` : '后面没有更多项',
+                }, '选后 →'),
+              ),
+              selectionAnalysis.editable && selectionAnalysis.insertAfterAnchor && hasClipboard && h('button', {
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'paste-after',
+                disabled: editBusy,
+                onClick: () => { void handlePasteAtEdge('after') },
+              }, '后贴'),
+              selectionAnalysis.editable && selectionAnalysis.insertAfterAnchor && h('button', {
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'insert-after',
+                disabled: editBusy,
+                onClick: () => handleOpenInsertDraft('after'),
+              }, '后插 ↗'),
             ),
           ),
 
@@ -14937,6 +16907,7 @@ window.__ModuleLoader__.load({
               }, '×'),
             ],
 
+            // Main Edit Bar: strictly Edit Body/Summary, Compress/Decompress/Dissolve, Copy, Delete (+ Jump, Pin, Spawned Subagent) — NO standalone Branch button!
             isContextMode && [
               h('span', { key: 'sum', className: 'nt-selection-summary', 'data-nt-selection-label': '1' },
                 selectionAnalysis.label,
@@ -14950,6 +16921,45 @@ window.__ModuleLoader__.load({
                 'data-nt-action': 'jump-selected',
                 onClick: handleJumpSelected,
               }, '跳转定位'),
+              reverseTargets.length === 1 && h('button', {
+                key: 'open-spawned-one',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'open-spawned-subagent',
+                'data-spawned-session-id': reverseTargets[0].childSessionId,
+                onClick: () => handleOpenSpawnedSubagent(reverseTargets[0]),
+              }, `↗ 子代理 · ${shortText(reverseTargets[0].childTitle, 12)}`),
+              reverseTargets.length > 1 && h('button', {
+                key: 'open-spawned-many',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'toggle-spawned-list',
+                onClick: () => setReverseSpawnPopoverOpen((v) => !v),
+              }, `↗ 子代理 (${reverseTargets.length}) ▾`),
+              selectionAnalysis.canEditBody && h('button', {
+                key: 'edit-body',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'edit-body',
+                disabled: editBusy,
+                onClick: () => { void handleOpenEditDraft(false) },
+              }, '编辑正文'),
+              selectionAnalysis.canEditSummary && h('button', {
+                key: 'edit-summary',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'edit-summary',
+                disabled: editBusy,
+                onClick: () => { void handleOpenEditDraft(true) },
+              }, '编辑摘要'),
+              selectionAnalysis.canCompress && h('button', {
+                key: 'compress',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'compress',
+                disabled: editBusy,
+                onClick: () => { void handleOpenCompressEditor() },
+              }, '压缩'),
               selectionAnalysis.canViewOriginal && h('button', {
                 key: 'view-orig',
                 type: 'button',
@@ -14989,6 +16999,14 @@ window.__ModuleLoader__.load({
                 disabled: editBusy,
                 onClick: handleGroupSelected,
               }, '编为组'),
+              selectionAnalysis.canCopy && h('button', {
+                key: 'copy',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'copy',
+                disabled: editBusy,
+                onClick: () => { void handleCopySelected() },
+              }, '复制'),
               selectionAnalysis.canPin && h('button', {
                 key: 'pin',
                 type: 'button',
@@ -15129,8 +17147,11 @@ window.__ModuleLoader__.load({
           className: 'nt-canvas' + (grabbing ? ' grabbing' : ''),
           onMouseEnter: onCanvasMouseEnter,
           onMouseDown: onCanvasMouseDown,
+          onPointerDown: onCanvasMouseDown,
           onMouseMove: onCanvasMouseMove,
           onMouseLeave: onCanvasMouseLeave,
+          onContextMenu: onCanvasContextMenu,
+          onContextMenuCapture: onCanvasContextMenu,
           onClickCapture: onCanvasClickCapture,
           onDoubleClickCapture: onCanvasDoubleClickCapture,
         },
@@ -15422,23 +17443,19 @@ window.__ModuleLoader__.load({
                 }),
               ),
 
-              // Layer 6: Crisp Top-Layer Selection Frames + Hover Outline Frame & Exact Proportional Triangle Pointer
-              // Preserves semantic block fill colors (never turns blocks blue) while keeping atomLayer 100% memoized!
+              // Layer 6: Smart Merged Contiguous Selection Envelopes + Hover Outline Frame & Exact Proportional Triangle Pointer
+              // Merges physically contiguous selected atoms into ONE clean outer frame per run (eliminating dense black fences!)
               (() => {
                 const isTB = layoutDir === 'tb'
-                const selectedBoxes = []
-                if (selectionAnalysis.mode === 'context') {
-                  for (const selId of selectedIds) {
-                    const box = resolveFocusBoxForId(selId)
-                    if (box) selectedBoxes.push(box)
-                  }
-                }
+                const selectionEnvelopes = selectionAnalysis.mode === 'context'
+                  ? computeMergedSelectionEnvelopes(selectedIds, layout, resolveFocusBoxForId, layoutDir, itemGap)
+                  : []
                 const canvasHoverBox = hoveredId ? resolveFocusBoxForId(hoveredId) : null
                 const chatHoverBox = !canvasHoverBox && chatHoveredNodeId ? resolveFocusBoxForId(chatHoveredNodeId) : null
                 const activeHoverBox = canvasHoverBox || chatHoverBox || (readingAnchorNodeId && resolveFocusBoxForId(readingAnchorNodeId))
                 const hoverSource = canvasHoverBox ? 'canvas' : (chatHoverBox ? 'chat' : 'reading')
                 hoverFocusBoxRef.current = hoverSource === 'canvas' ? activeHoverBox : null
-                if (!activeHoverBox && selectedBoxes.length === 0) return null
+                if (!activeHoverBox && selectionEnvelopes.length === 0) return null
 
                 let ptrFrac = viewportState.anchorItem?.pointerFrac ?? 0.5
                 const curHoverWorld = canvasHoverWorldRef.current
@@ -15454,17 +17471,19 @@ window.__ModuleLoader__.load({
                 }
 
                 return h('g', { className: 'nt-layer-focus-overlay', pointerEvents: 'none' },
-                  selectedBoxes.map((sBox) =>
+                  selectionEnvelopes.map((env) =>
                     h('rect', {
-                      key: `sel-frame::${sBox.id}`,
+                      key: env.key,
                       'data-selection-frame': '1',
-                      'data-selected-node-id': sBox.id,
-                      x: sBox.left - 1.1,
-                      y: sBox.top - 1.1,
-                      width: sBox.w + 2.2,
-                      height: sBox.h + 2.2,
-                      rx: 1.8,
-                      fill: dark ? 'rgba(248, 250, 252, 0.10)' : 'rgba(24, 24, 27, 0.08)',
+                      'data-selection-run-count': String(env.count),
+                      'data-selected-node-ids': env.ids.join(','),
+                      ...(env.count === 1 ? { 'data-selected-node-id': env.ids[0] } : {}),
+                      x: env.left - 1.4,
+                      y: env.top - 1.4,
+                      width: env.w + 2.8,
+                      height: env.h + 2.8,
+                      rx: env.count > 1 ? 3.2 : 1.8,
+                      fill: dark ? 'rgba(248, 250, 252, 0.08)' : 'rgba(24, 24, 27, 0.06)',
                       stroke: 'var(--nt-tick-hover)',
                       strokeWidth: 1.8,
                     }),
@@ -15720,6 +17739,77 @@ window.__ModuleLoader__.load({
                 title: '点击展开父轨并跳转到该派生/分叉节点',
               }, rp.label)
             })(),
+            // Reverse Bidirectional Spawn Lineage Overlay: Parent rail spawn element -> Child subagent capsules (1-to-many, locks on select)
+            reverseSpawnOverlay && h('svg', {
+              className: 'dsh-nt-lineage-overlay',
+              'data-nt-reverse-spawn-overlay': reverseSpawnOverlay.focusNodeId,
+              'data-reverse-spawn-locked': reverseSpawnOverlay.locked ? '1' : '0',
+            },
+              reverseSpawnOverlay.targets.map((t) => {
+                const strokeColor = t.kind === 'fork'
+                  ? (dark ? '#60a5fa' : '#2563eb')
+                  : (dark ? '#fbbf24' : '#d97706')
+                return h('g', {
+                  key: `rev-spawn::${t.childSessionId}`,
+                  'data-reverse-spawn-edge': t.childSessionId,
+                  'data-reverse-spawn-target-type': t.targetType,
+                },
+                  h('path', {
+                    d: t.pathD,
+                    fill: 'none',
+                    stroke: strokeColor,
+                    strokeWidth: 1.9,
+                    strokeDasharray: t.kind === 'fork' ? undefined : '4.5 3',
+                    strokeLinecap: 'round',
+                    strokeLinejoin: 'round',
+                    opacity: reverseSpawnOverlay.locked ? 0.96 : 0.9,
+                  }),
+                  h('circle', {
+                    cx: reverseSpawnOverlay.fromX,
+                    cy: reverseSpawnOverlay.fromY,
+                    r: 3.2,
+                    fill: strokeColor,
+                    stroke: 'var(--nt-bg)',
+                    strokeWidth: 1.1,
+                  }),
+                  h('circle', {
+                    cx: t.toX,
+                    cy: t.toY,
+                    r: 4.5,
+                    fill: strokeColor,
+                    opacity: 0.25,
+                  }),
+                  h('circle', {
+                    cx: t.toX,
+                    cy: t.toY,
+                    r: 2.8,
+                    fill: strokeColor,
+                    stroke: 'var(--nt-bg)',
+                    strokeWidth: 1.1,
+                  }),
+                )
+              }),
+            ),
+            // Clickable endpoint chips on reverse spawn lines (open corresponding subagent directly)
+            reverseSpawnOverlay && reverseSpawnOverlay.targets.map((t) =>
+              h('button', {
+                key: `rev-spawn-chip::${t.childSessionId}`,
+                type: 'button',
+                className: 'nt-reverse-spawn-chip',
+                'data-reverse-spawn-target': t.childSessionId,
+                'data-reverse-spawn-target-type': t.targetType,
+                style: {
+                  left: t.targetType === 'collapsed-badge' ? t.toX + 12 : t.toX,
+                  top: t.targetType === 'collapsed-badge' ? t.toY - 14 : t.toY - 14,
+                },
+                title: `点击打开子代理 ${t.childTitle}`,
+                onMouseDown: (e) => e.stopPropagation(),
+                onClick: (e) => {
+                  e.stopPropagation()
+                  handleOpenSpawnedSubagent(t)
+                },
+              }, `↗ ${t.childTitle}`),
+            ),
             // Floating collapse pills for expanded rails — clear of rail bars, baseline & ▲/▸ pointer
             (layout.expandedRailBadges || []).map((badge) => {
               const anchor = layout.byId.get(badge.anchorNodeId)
@@ -15750,49 +17840,66 @@ window.__ModuleLoader__.load({
           renderHoverTooltip(),
           renderDetailCard(),
           renderSelectionDock(),
-          // Case B: Viewport-Edge Directional Portals for off-viewport communicating peers / parents
-          hoverLineageOverlay && (hoverLineageOverlay.viewportPortals || []).map((vp, idx) => {
-            const style = {}
-            if (vp.edge === 'top') {
-              style.top = 10 + idx * 28
-              style.left = vp.screenX != null ? vp.screenX : '50%'
-              style.transform = 'translateX(-50%)'
-            } else if (vp.edge === 'bottom') {
-              style.bottom = 44 + idx * 28
-              style.left = vp.screenX != null ? vp.screenX : '50%'
-              style.transform = 'translateX(-50%)'
-            } else if (vp.edge === 'left') {
-              style.left = 10
-              style.top = 48 + idx * 28
-            } else {
-              style.right = 10
-              style.top = 48 + idx * 28
-            }
-            return h('button', {
-              key: vp.id,
-              type: 'button',
-              className: 'nt-vp-portal-pill',
-              'data-edge-portal': 'viewport',
-              'data-portal-edge': vp.edge,
-              'data-portal-target-session': vp.targetSessionId,
-              style,
-              onMouseDown: (e) => e.stopPropagation(),
-              onMouseEnter: () => {
-                if (hoverLeaveGraceRef.current) {
-                  clearTimeout(hoverLeaveGraceRef.current)
-                  hoverLeaveGraceRef.current = null
-                }
-                setPortalHoverSessionId(hoverLineageOverlay.hoveredSessionId)
-              },
-              onMouseLeave: () => handleSessionMouseLeave(hoverLineageOverlay.hoveredSessionId),
-              onClick: (e) => {
-                e.stopPropagation()
-                setSelectedId(vp.targetSessionId)
-                flyToNode(vp.node, 1.0)
-              },
-              title: '点击平滑跳转至该会话',
-            }, vp.label)
-          }),
+          // Case B: Viewport-Edge Directional Portals for off-viewport communicating peers / parents / spawned children
+          (() => {
+            const combinedPortals = [
+              ...(hoverLineageOverlay?.viewportPortals || []),
+              ...(reverseSpawnOverlay?.viewportPortals || []),
+            ]
+            if (combinedPortals.length === 0) return null
+            return combinedPortals.map((vp, idx) => {
+              const style = {}
+              if (vp.edge === 'top') {
+                style.top = 10 + idx * 28
+                style.left = vp.screenX != null ? vp.screenX : '50%'
+                style.transform = 'translateX(-50%)'
+              } else if (vp.edge === 'bottom') {
+                style.bottom = 44 + idx * 28
+                style.left = vp.screenX != null ? vp.screenX : '50%'
+                style.transform = 'translateX(-50%)'
+              } else if (vp.edge === 'left') {
+                style.left = 10
+                style.top = 48 + idx * 28
+              } else {
+                style.right = 10
+                style.top = 48 + idx * 28
+              }
+              return h('button', {
+                key: vp.id,
+                type: 'button',
+                className: 'nt-vp-portal-pill',
+                'data-edge-portal': 'viewport',
+                'data-portal-edge': vp.edge,
+                'data-portal-target-session': vp.targetSessionId,
+                style,
+                onMouseDown: (e) => e.stopPropagation(),
+                onMouseEnter: () => {
+                  if (hoverLeaveGraceRef.current) {
+                    clearTimeout(hoverLeaveGraceRef.current)
+                    hoverLeaveGraceRef.current = null
+                  }
+                  if (hoverLineageOverlay?.hoveredSessionId) {
+                    setPortalHoverSessionId(hoverLineageOverlay.hoveredSessionId)
+                  }
+                },
+                onMouseLeave: () => {
+                  if (hoverLineageOverlay?.hoveredSessionId) {
+                    handleSessionMouseLeave(hoverLineageOverlay.hoveredSessionId)
+                  }
+                },
+                onClick: (e) => {
+                  e.stopPropagation()
+                  if (vp.relation === 'spawn-child') {
+                    openSession(vp.targetSessionId)
+                  } else {
+                    setSelectedId(vp.targetSessionId)
+                  }
+                  if (vp.node) flyToNode(vp.node, 1.0)
+                },
+                title: vp.relation === 'spawn-child' ? '点击打开并定位该子代理会话' : '点击平滑跳转至该会话',
+              }, vp.label)
+            })
+          })(),
 
           // Minimal Honest Legend (matching borderless mineral blocks & 1px baseline)
           h('div', { className: 'nt-legend' },
@@ -16077,6 +18184,8 @@ window.__ModuleLoader__.load({
         createIntentLinksFetcher,
         computeRevealOffsetForAtomIndex,
         computeHoverLineageOverlay,
+        computeReverseSpawnOverlay,
+        computeMergedSelectionEnvelopes,
         isSessionContextEditable,
         computeLinearSelectableRange,
         analyzeNodeSelection,

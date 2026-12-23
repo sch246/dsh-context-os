@@ -69,7 +69,7 @@ function setupDomEnv(ReactMod) {
   }
 
   const prevGlobals = {}
-  const keys = ['window', 'document', 'navigator', 'localStorage', 'HTMLElement', 'Element', 'Node', 'SVGElement', 'Event', 'MouseEvent', 'KeyboardEvent', 'CustomEvent', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame']
+  const keys = ['window', 'document', 'navigator', 'localStorage', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'Element', 'Node', 'SVGElement', 'Event', 'InputEvent', 'MouseEvent', 'KeyboardEvent', 'CustomEvent', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame']
   for (const k of keys) {
     prevGlobals[k] = Object.getOwnPropertyDescriptor(globalThis, k)
     Object.defineProperty(globalThis, k, { value: w[k], configurable: true, writable: true })
@@ -381,8 +381,8 @@ function buildEditableFixture() {
 
 test('1. Single-click selects without jump/open/toggle; double-click executes jump/open/toggle; Shift & Ctrl/Cmd multi-select + Esc/blank clear', async () => {
   const ReactMod = require('react')
-  const ReactDOMClientMod = require('react-dom/client')
   const env = setupDomEnv(ReactMod)
+  const ReactDOMClientMod = require('react-dom/client')
   const fixture = buildEditableFixture()
   const origFetch = globalThis.fetch
   const openedSessions = []
@@ -1081,6 +1081,656 @@ test('7. Pinned nodes render visible data-pinned-marker="1" on canvas and show "
     })
     const tip = mount.querySelector('.nt-tooltip')
     assert.ok(tip && tip.textContent.includes('已钉住'), 'hover tooltip on pinned atom must clearly show 已钉住')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
+
+test('8. Smart merged contiguous selection envelopes: contiguous multi-select draws 1 unified frame; disjoint draws N frames (LR & TB)', async () => {
+  const ReactMod = require('react')
+  const ReactDOMClientMod = require('react-dom/client')
+  const env = setupDomEnv(ReactMod)
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+
+  // Pure function check for both LR and TB directions
+  for (const dir of ['lr', 'tb']) {
+    const lay = env.helpers.computeTidyTreeLayout(fixture.graphResp, fixture.trees, {}, { direction: dir })
+    const resolveBox = (id) => {
+      const n = lay.byId.get(id)
+      if (!n) return null
+      return { id: n.id, left: n.x - n.w / 2, top: n.y - n.h / 2, w: n.w, h: n.h }
+    }
+    const merged3 = env.helpers.computeMergedSelectionEnvelopes(
+      ['ctx::s-main::p_1', 'ctx::s-main::p_2', 'ctx::s-main::p_grp'],
+      lay,
+      resolveBox,
+      dir,
+      1,
+    )
+    assert.equal(merged3.length, 1, `${dir}: 3 contiguous items must merge into 1 frame`)
+    assert.equal(merged3[0].count, 3, `${dir}: merged frame count must be 3`)
+
+    const disjoint = env.helpers.computeMergedSelectionEnvelopes(
+      ['ctx::s-main::p_1', 'ctx::s-main::p_2', 'ctx::s-main::p_5'],
+      lay,
+      resolveBox,
+      dir,
+      1,
+    )
+    assert.equal(disjoint.length, 2, `${dir}: 2 disjoint runs (p_1..p_2 and p_5) must produce 2 frames`)
+    assert.deepEqual(disjoint.map((d) => d.count), [2, 1])
+  }
+
+  let root = null
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    // Shift-select contiguous p_1..p_comp (4 contiguous nodes) -> MUST draw only 1 merged outer frame!
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-node-id="ctx::s-main::p_1"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 15))
+      mount.querySelector('[data-node-id="ctx::s-main::p_comp"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true, shiftKey: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    const mergedFrames = mount.querySelectorAll('[data-selection-frame="1"]')
+    assert.equal(mergedFrames.length, 1, '4 contiguous selected atoms must render ONE merged outer frame')
+    assert.equal(mergedFrames[0].getAttribute('data-selection-run-count'), '4')
+
+    // Ctrl-click p_2 to punch a hole -> splits into 2 disjoint runs (p_1 and p_grp..p_comp)
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-node-id="ctx::s-main::p_2"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true, ctrlKey: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    const splitFrames = [...mount.querySelectorAll('[data-selection-frame="1"]')]
+    assert.equal(splitFrames.length, 2, 'punching a hole in selection must split into 2 independent frames')
+    assert.deepEqual(splitFrames.map((f) => f.getAttribute('data-selection-run-count')), ['1', '2'])
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
+
+test('9. Right-drag selects contiguous range along rail & suppresses contextmenu; stationary right-click does neither', async () => {
+  const ReactMod = require('react')
+  const ReactDOMClientMod = require('react-dom/client')
+  const env = setupDomEnv(ReactMod)
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+
+  let root = null
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    const canvasEl = mount.querySelector('.nt-canvas')
+    const sceneEl = mount.querySelector('.nt-scene')
+    const p1El = mount.querySelector('[data-node-id="ctx::s-main::p_1"]')
+    const pCompEl = mount.querySelector('[data-node-id="ctx::s-main::p_comp"]')
+    assert.ok(canvasEl && sceneEl && p1El && pCompEl)
+
+    // Compute exact screen coordinates from current camera transform + SVG rects
+    const m = /translate(?:3d)?\(([-\d.]+)px,\s*([-\d.]+)px(?:,\s*[-\d.]+(?:px)?)?\)\s*scale\(([-\d.]+)\)/.exec(sceneEl.style.transform || '')
+    const camX = m ? Number(m[1]) : 0
+    const camY = m ? Number(m[2]) : 0
+    const zoom = m ? Number(m[3]) : 1
+    const base1 = p1El.querySelector('[data-atom-part="base"]')
+    const base4 = pCompEl.querySelector('[data-atom-part="base"]')
+    const x1 = (Number(base1.getAttribute('x')) + Number(base1.getAttribute('width')) / 2) * zoom + camX
+    const y1 = (Number(base1.getAttribute('y')) + Number(base1.getAttribute('height')) / 2) * zoom + camY
+    const x4 = (Number(base4.getAttribute('x')) + Number(base4.getAttribute('width')) / 2) * zoom + camX
+    const y4 = (Number(base4.getAttribute('y')) + Number(base4.getAttribute('height')) / 2) * zoom + camY
+
+    // A. Stationary right-click (< 6px movement): must NOT select and must NOT suppress contextmenu
+    let ctxEvent1 = null
+    await ReactMod.act(async () => {
+      p1El.dispatchEvent(new env.w.MouseEvent('mousedown', { bubbles: true, button: 2, clientX: x1, clientY: y1 }))
+      env.w.dispatchEvent(new env.w.MouseEvent('mousemove', { bubbles: true, button: 2, clientX: x1 + 2, clientY: y1 }))
+      env.w.dispatchEvent(new env.w.MouseEvent('mouseup', { bubbles: true, button: 2, clientX: x1 + 2, clientY: y1 }))
+      ctxEvent1 = new env.w.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x1 + 2, clientY: y1 })
+      canvasEl.dispatchEvent(ctxEvent1)
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    assert.equal(ctxEvent1.defaultPrevented, false, 'stationary right-click must NOT suppress contextmenu')
+    assert.equal(mount.querySelector('[data-nt-selection-bar]'), null, 'stationary right-click must NOT change selection')
+
+    // B. Right-drag from p_1 to p_comp (>= 6px): selects contiguous range [p_1..p_comp] with 1 merged frame & suppresses contextmenu
+    let ctxEvent2 = null
+    await ReactMod.act(async () => {
+      p1El.dispatchEvent(new env.w.MouseEvent('mousedown', { bubbles: true, button: 2, clientX: x1, clientY: y1 }))
+      env.w.dispatchEvent(new env.w.MouseEvent('mousemove', { bubbles: true, button: 2, clientX: x4, clientY: y4 }))
+      env.w.dispatchEvent(new env.w.MouseEvent('mouseup', { bubbles: true, button: 2, clientX: x4, clientY: y4 }))
+      ctxEvent2 = new env.w.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x4, clientY: y4 })
+      canvasEl.dispatchEvent(ctxEvent2)
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    assert.equal(ctxEvent2.defaultPrevented, true, 'right-drag release must suppress default contextmenu')
+    assert.equal(mount.querySelector('[data-nt-selection-bar="context"]')?.getAttribute('data-nt-selected-count'), '4')
+    const frames = mount.querySelectorAll('[data-selection-frame="1"]')
+    assert.equal(frames.length, 1, 'right-dragged contiguous range must render 1 merged frame')
+    assert.equal(frames[0].getAttribute('data-selection-run-count'), '4')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
+
+test('10. Upper wings (before/after insert, paste, select-all, hover-revealed delete-all) + main bar (no standalone branch button, zero backdrop-filter)', async () => {
+  const ReactMod = require('react')
+  const ReactDOMClientMod = require('react-dom/client')
+  const env = setupDomEnv(ReactMod)
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+  const apiCalls = []
+
+  // Guard: zero backdrop-filter anywhere in client.js
+  const src = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.equal(/backdrop-filter\s*:/i.test(src), false, 'client.js must have ZERO backdrop-filter rules')
+
+  let root = null
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url)
+      const body = init.body ? JSON.parse(init.body) : {}
+      if (u.includes('/api/context-os.serialize')) {
+        apiCalls.push({ url: u, body })
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            blocks: [{ kind: 'assistant', title: 'Step 2 spawn worker', text: 'Copied body', pinned: true }],
+          }),
+        }
+      }
+      if (u.includes('/api/context-os.plan-remove')) {
+        apiCalls.push({ url: u, body })
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            plan: {
+              baseRevision: 7,
+              placementIds: body.placementIds,
+              removablePlacementIds: body.placementIds,
+              skippedPinnedPlacementIds: [],
+              crossesBranchPoint: false,
+              affectedExternalBranches: 0,
+            },
+          }),
+        }
+      }
+      if (u.includes('/api/context-os.op') || u.includes('/api/context-os.undo') || u.includes('/api/context-os.redo')) {
+        apiCalls.push({ url: u, body })
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: { revision: 8 } }) }
+      }
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    // Select middle node p_grp (before: p_1, p_2; after: p_comp, p_5)
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-node-id="ctx::s-main::p_grp"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
+    // Main bar must NEVER contain any standalone "分叉" button
+    const mainBar = mount.querySelector('[data-nt-selection-bar="context"]')
+    assert.ok(mainBar, 'main edit bar must render')
+    assert.equal(mainBar.textContent.includes('分叉'), false, 'main edit bar must NOT have a standalone branch button')
+    assert.ok(mainBar.querySelector('[data-nt-action="compress"]'), 'ordinary group must offer 压缩')
+    assert.ok(mainBar.querySelector('[data-nt-action="ungroup"]'), 'ordinary group must offer 解散组')
+    assert.ok(mainBar.querySelector('[data-nt-action="copy"]'), 'main bar must offer 复制')
+    assert.ok(mainBar.querySelector('[data-nt-action="delete"]'), 'main bar must offer 删除')
+
+    // Upper wings must render left (前插, 选前) and right (选后, 后插)
+    const leftWing = mount.querySelector('[data-nt-wing="left"]')
+    const rightWing = mount.querySelector('[data-nt-wing="right"]')
+    assert.ok(leftWing && rightWing, 'left and right wings must render above main edit bar')
+    assert.ok(leftWing.querySelector('[data-nt-action="insert-before"]'))
+    assert.ok(leftWing.querySelector('[data-nt-action="select-before"]'))
+    assert.ok(rightWing.querySelector('[data-nt-action="insert-after"]'))
+    assert.ok(rightWing.querySelector('[data-nt-action="select-after"]'))
+
+    // Delete-before / delete-after are hidden until hovering the side button group
+    assert.equal(mount.querySelector('[data-nt-action="delete-before"]'), null)
+    assert.equal(mount.querySelector('[data-nt-action="delete-after"]'), null)
+
+    // Hover left side group -> reveals 删前全部 -> click triggers plan-remove for [p_1, p_2]
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-side-group="before"]').dispatchEvent(new env.w.MouseEvent('mouseover', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 15))
+    })
+    const delBeforeBtn = mount.querySelector('[data-nt-action="delete-before"]')
+    assert.ok(delBeforeBtn, 'hovering 选前 group must reveal 删前全部')
+    await ReactMod.act(async () => {
+      delBeforeBtn.click()
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    assert.equal(apiCalls[0].url, '/api/context-os.plan-remove')
+    assert.deepEqual(apiCalls[0].body.placementIds, ['p_1', 'p_2'])
+    assert.ok(mount.querySelector('[data-nt-delete-confirm="1"]'), '删前全部 must require plan-remove preview confirmation')
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="cancel-delete"]').click()
+      await new Promise((r) => setTimeout(r, 15))
+    })
+
+    // Copy -> calls /api/context-os.serialize -> reveals 前贴 & 后贴 on wings -> click 后贴 sends placement.paste
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="copy"]').click()
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    assert.equal(apiCalls[1].url, '/api/context-os.serialize')
+    assert.deepEqual(apiCalls[1].body.nodeIds, ['n_grp'])
+    assert.ok(mount.querySelector('[data-nt-action="paste-before"]'), 'clipboard populated must reveal 前贴')
+    assert.ok(mount.querySelector('[data-nt-action="paste-after"]'), 'clipboard populated must reveal 后贴')
+
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="paste-after"]').click()
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    assert.equal(apiCalls[2].url, '/api/context-os.op')
+    assert.equal(apiCalls[2].body.op.type, 'placement.paste')
+    assert.equal(apiCalls[2].body.op.afterPlacementId, 'p_grp')
+    assert.equal(apiCalls[2].body.op.blocks[0].pinned, true, 'pasted block preserves original pinned state')
+
+    // Undo then Redo buttons work via /api/context-os.undo & /api/context-os.redo
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="undo"]').click()
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    assert.equal(apiCalls[3].url, '/api/context-os.undo')
+    const redoBtn = mount.querySelector('[data-nt-action="redo"]')
+    assert.ok(redoBtn, 'after undo, toast must offer 重做')
+    await ReactMod.act(async () => {
+      redoBtn.click()
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    assert.equal(apiCalls[4].url, '/api/context-os.redo')
+
+    // Select-before selects [p_1, p_2]; select-after from p_2 selects [p_grp, p_comp, p_5]
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="select-before"]').click()
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    assert.equal(mount.querySelector('[data-nt-selection-bar="context"]')?.getAttribute('data-nt-selected-count'), '2')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
+
+test('11. Draft editor (edit body/summary, insert before/after) commits save & branch via real ContextOS ops; compress draft runs preview/summarize/compress', async () => {
+  const ReactMod = require('react')
+  const env = setupDomEnv(ReactMod)
+  const ReactDOMClientMod = require('react-dom/client')
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+  const apiCalls = []
+
+  let root = null
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url)
+      const body = init.body ? JSON.parse(init.body) : {}
+      if (u.includes('/api/context-os.node')) {
+        const nid = new URL(u, 'http://127.0.0.1').searchParams.get('nodeId')
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            node: { id: nid, title: nid === 'n_sum' ? 'Summary Title' : 'Step 2 Title' },
+            body: { text: nid === 'n_sum' ? 'Original summary body' : 'Original full body for p_2' },
+          }),
+        }
+      }
+      if (u.includes('/api/context-os.compress-preview')) {
+        apiCalls.push({ url: u, body })
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            revision: 7,
+            frozenCount: 2,
+            retainedCount: 0,
+            warnings: [],
+            branchImpact: { kind: 'none', affectedBranchCount: 0 },
+          }),
+        }
+      }
+      if (u.includes('/api/context-os.summarize')) {
+        apiCalls.push({ url: u, body })
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            suggestedTitle: 'AI 摘要标题',
+            summaryText: 'AI 生成的摘要正文',
+          }),
+        }
+      }
+      if (u.includes('/api/context-os.op') || u.includes('/api/context-os.run')) {
+        apiCalls.push({ url: u, body })
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            state: { revision: 8, activeCursor: { kind: 'placement', placementId: 'p_new' } },
+          }),
+        }
+      }
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    // A. Edit body on middle node p_2 -> loads full text -> offers 仅保存 & 保存并分叉 -> click 保存并分叉 submits placement.editAction { mode: 'branch' }
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-node-id="ctx::s-main::p_2"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="edit-body"]').click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    const editBox = mount.querySelector('[data-nt-draft-editor="edit-body"]')
+    assert.ok(editBox, 'edit-body draft popover must open')
+    const ta = editBox.querySelector('[data-nt-draft-textarea="1"]')
+    assert.equal(ta.value, 'Original full body for p_2', 'edit draft must load full text from /api/context-os.node')
+    assert.ok(editBox.querySelector('[data-nt-draft-action="save"]'), 'draft must offer 仅保存')
+    assert.ok(editBox.querySelector('[data-nt-draft-action="branch"]'), 'middle-node edit draft must offer 保存并分叉')
+
+    await ReactMod.act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(env.w.HTMLTextAreaElement.prototype, 'value').set
+      setter.call(ta, 'Updated body on new branch')
+      ta.dispatchEvent(new env.w.Event('input', { bubbles: true }))
+      ta.dispatchEvent(new env.w.Event('change', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 15))
+    })
+    await ReactMod.act(async () => {
+      editBox.querySelector('[data-nt-draft-action="branch"]').click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    assert.equal(apiCalls[0].url, '/api/context-os.op')
+    assert.equal(apiCalls[0].body.op.type, 'placement.editAction')
+    assert.equal(apiCalls[0].body.op.mode, 'branch')
+    assert.equal(apiCalls[0].body.op.placementId, 'p_2')
+    assert.equal(apiCalls[0].body.op.text, 'Updated body on new branch')
+
+    // B. Edit summary on compression group p_comp -> shows decompress guard, NO branch button, submits save only
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-node-id="ctx::s-main::p_comp"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="edit-summary"]').click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    const sumBox = mount.querySelector('[data-nt-draft-editor="edit-summary"]')
+    assert.ok(sumBox, 'edit-summary draft popover must open')
+    assert.ok(sumBox.querySelector('[data-nt-summary-branch-guard="1"]'), 'summary draft must warn to decompress before truncating')
+    assert.equal(sumBox.querySelector('[data-nt-draft-action="branch"]'), null, 'summary draft must NOT offer branch truncation')
+    await ReactMod.act(async () => {
+      sumBox.querySelector('[data-nt-draft-action="save"]').click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    assert.equal(apiCalls[1].url, '/api/context-os.op')
+    assert.equal(apiCalls[1].body.op.type, 'placement.editAction')
+    assert.equal(apiCalls[1].body.op.mode, 'save')
+    assert.equal(apiCalls[1].body.op.placementId, 'p_comp')
+    assert.deepEqual(apiCalls[1].body.op.path, [{ index: 0, expectedNodeId: 'n_sum' }])
+
+    // C. Insert before p_2 -> opens insert draft with roles + 仅保存 + 保存并分叉 + 分叉并运行
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-node-id="ctx::s-main::p_2"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="insert-before"]').click()
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    const insBox = mount.querySelector('[data-nt-draft-editor="insert"]')
+    assert.ok(insBox, 'insert-before must open insert draft popover')
+    const insTa = insBox.querySelector('[data-nt-draft-textarea="1"]')
+    await ReactMod.act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(env.w.HTMLTextAreaElement.prototype, 'value').set
+      setter.call(insTa, 'Inserted user prompt')
+      insTa.dispatchEvent(new env.w.Event('input', { bubbles: true }))
+      insTa.dispatchEvent(new env.w.Event('change', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 15))
+    })
+    await ReactMod.act(async () => {
+      insBox.querySelector('[data-nt-draft-action="branch-run"]').click()
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    assert.equal(apiCalls[2].url, '/api/context-os.op')
+    assert.equal(apiCalls[2].body.ops[0].type, 'node.create')
+    assert.equal(apiCalls[2].body.ops[0].kind, 'user')
+    assert.equal(apiCalls[2].body.ops[1].type, 'placement.insertAfter')
+    assert.equal(apiCalls[2].body.ops[1].afterPlacementId, 'p_1')
+    assert.equal(apiCalls[2].body.ops[1].mode, 'branch')
+    assert.equal(apiCalls[3].url, '/api/context-os.run')
+    assert.equal(apiCalls[3].body.expectedCursorId, 'placement:p_new')
+
+    // D. Multi-select p_1..p_2 -> click 压缩 -> calls compress-preview, summarize, and group.compress
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-node-id="ctx::s-main::p_1"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 15))
+      mount.querySelector('[data-node-id="ctx::s-main::p_2"]').dispatchEvent(new env.w.MouseEvent('click', { bubbles: true, shiftKey: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await ReactMod.act(async () => {
+      mount.querySelector('[data-nt-action="compress"]').click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    assert.equal(apiCalls[4].url, '/api/context-os.compress-preview')
+    const compBox = mount.querySelector('[data-nt-compress-editor="1"]')
+    assert.ok(compBox && compBox.textContent.includes('冻结 2 项'))
+    await ReactMod.act(async () => {
+      compBox.querySelector('[data-nt-compress-action="generate"]').click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    assert.equal(apiCalls[5].url, '/api/context-os.summarize')
+    await ReactMod.act(async () => {
+      compBox.querySelector('[data-nt-compress-action="confirm"]').click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    assert.equal(apiCalls[6].url, '/api/context-os.op')
+    assert.equal(apiCalls[6].body.op.type, 'group.compress')
+    assert.deepEqual(apiCalls[6].body.op.placementIds, ['p_1', 'p_2'])
+    assert.equal(apiCalls[6].body.op.summaryTitle, 'AI 摘要标题')
+    assert.equal(apiCalls[6].body.op.summaryText, 'AI 生成的摘要正文')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
+
+test('12. Reverse bidirectional spawn lineage: hovering or selecting parent spawn element connects to child subagent (locks on select & opens on click)', async () => {
+  const ReactMod = require('react')
+  const ReactDOMClientMod = require('react-dom/client')
+  const env = setupDomEnv(ReactMod)
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+  const openedSessions = []
+
+  // Pure function test: collapsed subagent list fallback routes to collapsed-badge
+  const collapsedLay = env.helpers.computeTidyTreeLayout(
+    fixture.graphResp,
+    fixture.trees,
+    {},
+    { collapsedSessionChildren: { [fixture.mainSid]: true } },
+  )
+  const revCollapsed = env.helpers.computeReverseSpawnOverlay({
+    focusNodeId: 'ctx::s-main::p_2',
+    locked: true,
+    layout: collapsedLay,
+    graph: fixture.graphResp,
+    treeCache: fixture.trees,
+  })
+  assert.ok(revCollapsed && revCollapsed.targets.length === 1, 'reverse overlay must still resolve collapsed subagent')
+  assert.equal(revCollapsed.targets[0].childSessionId, fixture.subSid)
+  assert.equal(revCollapsed.targets[0].targetType, 'collapsed-badge')
+
+  let root = null
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: { uiWorkspace: { openSession: (sid) => openedSessions.push(sid) } },
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    const p2El = mount.querySelector('[data-node-id="ctx::s-main::p_2"]')
+    assert.ok(p2El, 'parent spawn atom p_2 must render')
+
+    // A. Hover p_2 -> reverse spawn overlay renders edge to s-sub (unlocked)
+    await ReactMod.act(async () => {
+      p2El.dispatchEvent(new env.w.MouseEvent('mouseover', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    const hoverRev = mount.querySelector('[data-nt-reverse-spawn-overlay="ctx::s-main::p_2"]')
+    assert.ok(hoverRev, 'hovering parent spawn step must render reverse spawn overlay')
+    assert.equal(hoverRev.getAttribute('data-reverse-spawn-locked'), '0')
+    assert.ok(hoverRev.querySelector('[data-reverse-spawn-edge="s-sub"]'), 'reverse overlay must draw line to s-sub')
+
+    // B. Click p_2 to select, then mouseout -> overlay stays locked!
+    await ReactMod.act(async () => {
+      p2El.dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      p2El.dispatchEvent(new env.w.MouseEvent('mouseout', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    const lockedRev = mount.querySelector('[data-nt-reverse-spawn-overlay="ctx::s-main::p_2"]')
+    assert.ok(lockedRev, 'selecting parent spawn step must keep reverse overlay after mouseout')
+    assert.equal(lockedRev.getAttribute('data-reverse-spawn-locked'), '1')
+
+    // C. Clicking endpoint chip or action-bar subagent button opens s-sub
+    const chip = mount.querySelector('[data-reverse-spawn-target="s-sub"]')
+    assert.ok(chip, 'clickable reverse spawn endpoint chip must render')
+    await ReactMod.act(async () => {
+      chip.click()
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    assert.deepEqual(openedSessions, [fixture.subSid], 'clicking reverse spawn endpoint must open child subagent')
+
+    const barSubBtn = mount.querySelector('[data-nt-action="open-spawned-subagent"]')
+    assert.ok(barSubBtn, 'selection bar on spawn step must offer direct subagent open button')
+    await ReactMod.act(async () => {
+      barSubBtn.click()
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    assert.equal(openedSessions.length, 2)
   } finally {
     globalThis.fetch = origFetch
     if (root) {
