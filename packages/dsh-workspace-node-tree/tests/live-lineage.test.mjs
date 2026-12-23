@@ -441,7 +441,7 @@ test('Frontend: breathing blue lamp, multi-intent tags + focus-node/focus-sessio
       's-main': [{ nodeId: 'int-1', title: 'Top Goal', status: 'running' }],
       's-spawn': [
         { nodeId: 'int-a', title: 'Intent Alpha', status: 'running' },
-        { nodeId: 'int-b', title: 'Intent Beta', status: 'accepted' },
+        { nodeId: 'int-b', title: 'Intent Beta', status: 'needs_decision' },
         { nodeId: 'int-c', title: 'Intent Gamma', status: 'blocked' },
       ],
     },

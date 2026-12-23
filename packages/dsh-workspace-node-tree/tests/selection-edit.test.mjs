@@ -1739,3 +1739,197 @@ test('12. Reverse bidirectional spawn lineage: hovering or selecting parent spaw
     env.cleanup()
   }
 })
+
+test('13. Session capsule subtraction: shows only active intents (filtering accepted history) while hover tooltip preserves full intent summary', async () => {
+  const ReactMod = require('react')
+  const env = setupDomEnv(ReactMod)
+  const ReactDOMClientMod = require('react-dom/client')
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+
+  env.w.__DSH_INTENT_TREE_LINKS__ = {
+    [fixture.ws]: {
+      [fixture.mainSid]: [
+        { nodeId: 'N-aaaa1111', title: '进行中目标', status: 'running' },
+        { nodeId: 'N-bbbb2222', title: '历史已完工A', status: 'accepted' },
+        { nodeId: 'N-cccc3333', title: '历史已完工B', status: 'accepted' },
+        { nodeId: 'N-dddd4444', title: '待拍板方案', status: 'needs_decision' },
+        { nodeId: 'N-eeee5555', title: '紧急纠偏', status: 'correction' },
+      ],
+      [fixture.roSid]: [
+        { nodeId: 'N-ffff6666', title: '纯历史已完成', status: 'accepted' },
+      ],
+    },
+  }
+
+  let root = null
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('dsh-intent-tree.session-links')) {
+        return { ok: false, status: 404, json: async () => ({}) }
+      }
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    // Main capsule has 3 active (running, needs_decision, correction) + 2 accepted -> renders 2 inline + '+1', ZERO accepted pills!
+    const mainTags = mount.querySelector('[data-nt-intent-tags="s-main"]')
+    assert.ok(mainTags, 'active intent tags must render on main session capsule')
+    assert.ok(mainTags.querySelector('[data-nt-intent-tag="N-aaaa1111"]'), 'running intent must render')
+    assert.ok(mainTags.querySelector('[data-nt-intent-tag="N-dddd4444"]'), 'needs_decision intent must render')
+    assert.equal(mainTags.querySelector('[data-nt-intent-tag="N-bbbb2222"]'), null, 'accepted intent must NOT render on session capsule')
+    assert.equal(mainTags.querySelector('[data-nt-intent-tag="N-cccc3333"]'), null, 'accepted intent must NOT render on session capsule')
+    assert.ok(mainTags.querySelector('[data-nt-intent-more="1"]'), '3rd active intent (correction) must collapse into +1')
+
+    // Readonly capsule only has accepted intent -> ZERO pills on capsule
+    assert.equal(mount.querySelector('[data-nt-intent-tags="s-readonly"]'), null, 'session with only accepted intents must have clean capsule')
+
+    // Hovering session capsule still preserves FULL intent summary including accepted items in tooltip
+    const mainCapsule = mount.querySelector('[data-session-id="s-main"]')
+    await ReactMod.act(async () => {
+      mainCapsule.dispatchEvent(new env.w.MouseEvent('mouseover', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    const tipIntents = mount.querySelector('[data-nt-session-tooltip-intents="s-main"]')
+    assert.ok(tipIntents, 'session hover tooltip must show full linked intents')
+    assert.ok(tipIntents.textContent.includes('历史已完工A'), 'tooltip must preserve accepted intent history')
+    assert.ok(tipIntents.textContent.includes('进行中目标'), 'tooltip must include active intent')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
+
+test('14. Context-rail intent chapters: extracts bands & markers from intent_tree calls + spawned subagents, shows hover tooltip & dispatches focus-node', async () => {
+  const ReactMod = require('react')
+  const env = setupDomEnv(ReactMod)
+  const ReactDOMClientMod = require('react-dom/client')
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+  const focusEvents = []
+  const onFocus = (ev) => focusEvents.push(ev.detail)
+  env.w.addEventListener('dsh:intent-tree:focus-node', onFocus)
+
+  // Annotate main rail placements with intent_tree calls hitting N-1111aaaa across 2 steps (p_1 and p_5 -> chapter band),
+  // while s-sub is linked to N-2222bbbb (inferred onto parent spawn step p_2 -> single-point marker)
+  fixture.trees[fixture.mainSid].placements[0].title = 'intent_tree create N-1111aaaa'
+  fixture.trees[fixture.mainSid].placements[0].summary = '新建意图 N-1111aaaa 开始推进'
+  fixture.trees[fixture.mainSid].placements[4].title = 'intent_tree finish N-1111aaaa'
+  fixture.trees[fixture.mainSid].placements[4].summary = '完成验收 N-1111aaaa'
+
+  const intentLinks = {
+    [fixture.mainSid]: [
+      { nodeId: 'N-1111aaaa', title: '核心章节重构', status: 'running' },
+    ],
+    [fixture.subSid]: [
+      { nodeId: 'N-2222bbbb', title: '子代理专项核查', status: 'needs_decision' },
+    ],
+  }
+  env.w.__DSH_INTENT_TREE_LINKS__ = { [fixture.ws]: intentLinks }
+
+  // Pure function check for both LR and TB directions
+  for (const dir of ['lr', 'tb']) {
+    const lay = env.helpers.computeTidyTreeLayout(fixture.graphResp, fixture.trees, {}, { direction: dir })
+    const chapters = env.helpers.computeIntentChapterOverlays({
+      layout: lay,
+      graph: fixture.graphResp,
+      expandedTrees: fixture.trees,
+      intentLinks,
+      direction: dir,
+    })
+    assert.equal(chapters.bands.length, 1, `${dir}: N-1111aaaa hitting 2 steps must form 1 chapter band`)
+    assert.equal(chapters.bands[0].nodeId, 'N-1111aaaa')
+    assert.equal(chapters.markers.length, 1, `${dir}: spawned subagent intent N-2222bbbb hitting p_2 must form 1 chapter marker`)
+    assert.equal(chapters.markers[0].nodeId, 'N-2222bbbb')
+  }
+
+  let root = null
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('dsh-intent-tree.session-links')) {
+        return { ok: false, status: 404, json: async () => ({}) }
+      }
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    const bandEl = mount.querySelector('[data-intent-chapter-band="N-1111aaaa"]')
+    const markerEl = mount.querySelector('[data-intent-chapter-marker="N-2222bbbb"]')
+    assert.ok(bandEl, 'chapter band for N-1111aaaa must render on context rail')
+    assert.ok(markerEl, 'chapter marker for subagent-inferred N-2222bbbb must render on parent spawn step')
+
+    // Hover chapter band -> shows compact tooltip with title & status
+    await ReactMod.act(async () => {
+      bandEl.dispatchEvent(new env.w.MouseEvent('mouseover', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    const chapterTip = mount.querySelector('[data-intent-chapter-tooltip="N-1111aaaa"]')
+    assert.ok(chapterTip && chapterTip.textContent.includes('核心章节重构') && chapterTip.textContent.includes('点击跳至意图树'))
+
+    // Click chapter band & marker -> dispatches dsh:intent-tree:focus-node
+    await ReactMod.act(async () => {
+      bandEl.dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      markerEl.dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    assert.equal(focusEvents.length, 2)
+    assert.deepEqual(focusEvents[0], { workspace: fixture.ws, nodeId: 'N-1111aaaa', source: 'node-tree' })
+    assert.deepEqual(focusEvents[1], { workspace: fixture.ws, nodeId: 'N-2222bbbb', source: 'node-tree' })
+
+    // Hovering parent spawn atom p_2 itself shows compact intent tag in tooltip footer
+    const p2El = mount.querySelector('[data-node-id="ctx::s-main::p_2"]')
+    await ReactMod.act(async () => {
+      bandEl.dispatchEvent(new env.w.MouseEvent('mouseout', { bubbles: true }))
+      p2El.dispatchEvent(new env.w.MouseEvent('mouseover', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 25))
+    })
+    const atomTip = mount.querySelector('.nt-tooltip')
+    assert.ok(atomTip && atomTip.textContent.includes('✦ 子代理专项核查'), 'atom hover tooltip must append minimal intent tag in footer')
+  } finally {
+    env.w.removeEventListener('dsh:intent-tree:focus-node', onFocus)
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})

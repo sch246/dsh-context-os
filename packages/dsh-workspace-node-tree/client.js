@@ -7636,8 +7636,40 @@ window.__ModuleLoader__.load({
       if (s === 'accepted' || s === 'done' || s === 'completed' || s === 'resolved') return dark ? '#4ade80' : '#16a34a'
       if (s === 'blocked' || s === 'paused' || s === 'waiting' || s === 'needs_input' || s === 'needs_decision') return dark ? '#fbbf24' : '#d97706'
       if (s === 'correction') return dark ? '#f87171' : '#dc2626'
-      if (s === 'dropped' || s === 'cancelled' || s === 'archived' || s === 'rejected') return dark ? '#64748b' : '#94a3b8'
+      if (s === 'dropped' || s === 'cancelled' || s === 'archived' || s === 'rejected' || s === 'todo' || s === 'pending' || s === 'open' || s === 'debt') return dark ? '#94a3b8' : '#64748b'
       return dark ? '#a5b4fc' : '#6366f1'
+    }
+
+    function isActiveSessionIntentStatus(status) {
+      const s = String(status || '').toLowerCase()
+      return (
+        s === 'running' ||
+        s === 'in_progress' ||
+        s === 'active' ||
+        s === 'needs_decision' ||
+        s === 'needs_input' ||
+        s === 'correction' ||
+        s === 'blocked' ||
+        s === 'paused' ||
+        s === 'waiting'
+      )
+    }
+
+    function filterActiveSessionIntents(tags) {
+      if (!Array.isArray(tags) || tags.length === 0) return []
+      return tags.filter((t) => t && isActiveSessionIntentStatus(t.status))
+    }
+
+    function intentStatusLabel(status) {
+      const s = String(status || '').toLowerCase()
+      if (s === 'running' || s === 'in_progress' || s === 'active') return '进行中'
+      if (s === 'accepted' || s === 'done' || s === 'completed' || s === 'resolved') return '已完工'
+      if (s === 'needs_decision' || s === 'needs_input') return '待拍板'
+      if (s === 'correction') return '纠偏'
+      if (s === 'blocked' || s === 'paused' || s === 'waiting') return '受阻'
+      if (s === 'debt' || s === 'todo' || s === 'pending' || s === 'open') return '待办'
+      if (s === 'dropped' || s === 'cancelled' || s === 'archived' || s === 'rejected') return '已归档'
+      return s || '意图'
     }
 
     function createIntentLinksFetcher({ fetchImpl = (...args) => fetch(...args), disabledTtlMs = 10 * 60 * 1000 } = {}) {
@@ -9203,6 +9235,328 @@ window.__ModuleLoader__.load({
         targets,
         viewportPortals,
       }
+    }
+
+    function detectIntentActionHint(text) {
+      const s = String(text || '').toLowerCase()
+      if (!s) return ''
+      if (/\bdecide\b|拍板|决策/.test(s)) return 'decide'
+      if (/\bfinish\b|\baccept\b|\bcomplete\b|完工|验收/.test(s)) return 'finish'
+      if (/\bassign\b|派单|委派/.test(s)) return 'assign'
+      if (/\btriage\b|分诊|拆解/.test(s)) return 'triage'
+      if (/\bcreate\b|新建|建树/.test(s)) return 'create'
+      if (/\bupdate\b|更新|推进/.test(s)) return 'update'
+      return ''
+    }
+
+    function computeIntentChapterOverlays({
+      layout,
+      graph,
+      expandedTrees = {},
+      intentLinks = {},
+      direction = 'lr',
+    }) {
+      const empty = { bands: [], markers: [], atomIntentsByNodeId: new Map() }
+      if (!layout || !Array.isArray(layout.nodes) || layout.nodes.length === 0) return empty
+
+      // 1. Build workspace-wide intent metadata map + per-session intent lookup
+      const intentMetaById = new Map()
+      const intentsBySessionId = new Map()
+      const registerSessionTags = (sid, rawTags) => {
+        if (!sid || !Array.isArray(rawTags)) return
+        let list = intentsBySessionId.get(sid)
+        if (!list) {
+          list = []
+          intentsBySessionId.set(sid, list)
+        }
+        const seen = new Set(list.map((t) => t.nodeId))
+        for (const tag of rawTags) {
+          if (!tag || !tag.nodeId) continue
+          const nid = String(tag.nodeId)
+          const meta = {
+            nodeId: nid,
+            title: String(tag.title || nid),
+            status: String(tag.status || 'running'),
+            isRunning: Boolean(tag.isRunning || String(tag.status || '').toLowerCase() === 'running'),
+          }
+          if (!intentMetaById.has(nid)) intentMetaById.set(nid, meta)
+          if (!seen.has(nid)) {
+            seen.add(nid)
+            list.push(meta)
+          }
+        }
+      }
+      if (intentLinks && typeof intentLinks === 'object') {
+        for (const [sid, list] of Object.entries(intentLinks)) {
+          registerSessionTags(sid, list)
+        }
+      }
+      for (const gn of (graph?.nodes || [])) {
+        if (gn && gn.kind === 'session' && Array.isArray(gn.intentTags)) {
+          registerSessionTags(gn.id, gn.intentTags)
+        }
+      }
+      if (intentMetaById.size === 0) return empty
+
+      const knownIds = [...intentMetaById.keys()]
+      const isTB = direction === 'tb'
+
+      // Group visible tick-like atoms per session rail
+      const atomsBySession = new Map()
+      for (const n of layout.nodes) {
+        if (!n || !n.sessionId || !isTickLikeNode(n)) continue
+        if (!atomsBySession.has(n.sessionId)) atomsBySession.set(n.sessionId, [])
+        atomsBySession.get(n.sessionId).push(n)
+      }
+
+      const bands = []
+      const markers = []
+      const atomIntentsByNodeId = new Map()
+
+      for (const [sid, rawAtoms] of atomsBySession.entries()) {
+        const atoms = [...rawAtoms].sort((a, b) => {
+          const ca = isTB ? (a.y - a.h / 2) : (a.x - a.w / 2)
+          const cb = isTB ? (b.y - b.h / 2) : (b.x - b.w / 2)
+          if (Math.abs(ca - cb) > 0.01) return ca - cb
+          return String(a.id).localeCompare(String(b.id))
+        })
+        if (atoms.length === 0) continue
+
+        // Precompute spawn-derived intents for child sessions of this parent session
+        const parentTree = expandedTrees?.[sid] || null
+        const spawnIntentsByPlacementId = new Map() // placementId -> Array<{ meta, childTitle, childSess, event }>
+        const childSessions = (graph?.nodes || []).filter((n) => {
+          if (!n || n.kind !== 'session' || n.id === sid) return false
+          const pid = n.parentId && n.parentId !== 'WORKSPACE_ROOT' ? n.parentId : n.parentSession
+          return pid === sid
+        })
+        if (parentTree && childSessions.length > 0) {
+          for (const childSess of childSessions) {
+            const childTags = intentsBySessionId.get(childSess.id)
+            if (!childTags || childTags.length === 0) continue
+            const childTree = expandedTrees?.[childSess.id] || null
+            const resolved = resolveSpawnEventForChildSession(childSess, parentTree, childTree)
+            if (!resolved?.placementId) continue
+            if (!spawnIntentsByPlacementId.has(resolved.placementId)) {
+              spawnIntentsByPlacementId.set(resolved.placementId, [])
+            }
+            const bucket = spawnIntentsByPlacementId.get(resolved.placementId)
+            const childTitle = shortText(childSess.agentName || childSess.label || childSess.title || childSess.id, 18)
+            for (const meta of childTags) {
+              bucket.push({ meta, childTitle, childSess, resolved })
+            }
+          }
+        }
+
+        // Per-intent hit list on this session rail
+        const hitsByIntentId = new Map() // intentNodeId -> { meta, atoms: [], reasons: Set<string>, actions: Set<string> }
+        const recordHit = (atom, meta, reason, actionHint = '') => {
+          if (!atom || !meta) return
+          let entry = hitsByIntentId.get(meta.nodeId)
+          if (!entry) {
+            entry = { meta, atoms: [], atomIdSet: new Set(), reasons: new Set(), actions: new Set() }
+            hitsByIntentId.set(meta.nodeId, entry)
+          }
+          if (!entry.atomIdSet.has(atom.id)) {
+            entry.atomIdSet.add(atom.id)
+            entry.atoms.push(atom)
+          }
+          if (reason) entry.reasons.add(reason)
+          if (actionHint) entry.actions.add(actionHint)
+
+          let atomList = atomIntentsByNodeId.get(atom.id)
+          if (!atomList) {
+            atomList = []
+            atomIntentsByNodeId.set(atom.id, atomList)
+          }
+          if (!atomList.some((x) => x.nodeId === meta.nodeId)) {
+            atomList.push(meta)
+          }
+        }
+
+        const sessionActiveIntents = filterActiveSessionIntents(intentsBySessionId.get(sid) || [])
+
+        for (const atom of atoms) {
+          const textParts = []
+          const descs = []
+          if (atom.kind === 'context' && atom.placement) {
+            const p = atom.placement
+            if (p.toolName) textParts.push(String(p.toolName))
+            if (p.title) textParts.push(String(p.title))
+            if (p.summary) textParts.push(String(p.summary))
+            if (p.preview) textParts.push(String(p.preview))
+            if (p.compression?.summaryTitle) textParts.push(String(p.compression.summaryTitle))
+            if (p.compression?.summaryPreview) textParts.push(String(p.compression.summaryPreview))
+            if (Array.isArray(p.containerChildren) && p.containerChildren.length > 0) {
+              collectSubtreeDescriptors(p.containerChildren, descs)
+              for (const d of descs) {
+                if (d.title) textParts.push(d.title)
+                if (d.summary) textParts.push(d.summary)
+              }
+            }
+          } else if (atom.kind === 'container-child' && atom.item) {
+            const it = atom.item
+            if (it.toolName) textParts.push(String(it.toolName))
+            if (it.title) textParts.push(String(it.title))
+            if (it.summary) textParts.push(String(it.summary))
+            if (it.preview) textParts.push(String(it.preview))
+            if (it.text) textParts.push(String(it.text))
+            if (Array.isArray(it.children) && it.children.length > 0) {
+              collectSubtreeDescriptors(it.children, descs)
+              for (const d of descs) {
+                if (d.title) textParts.push(d.title)
+                if (d.summary) textParts.push(d.summary)
+              }
+            }
+          }
+          const combinedText = textParts.join('\n')
+          const hasIntentToolCall = /\bintent_tree\b/i.test(combinedText)
+          const actionHint = hasIntentToolCall ? detectIntentActionHint(combinedText) : ''
+
+          // Signal 1: Direct intent_tree tool call or explicit intent nodeId match (N-[a-fA-F0-9]{6,} or known IDs)
+          let matchedDirect = false
+          if (combinedText) {
+            const explicitMatches = combinedText.match(/\bN-[a-fA-F0-9]{6,}\b/g) || []
+            const seenHit = new Set()
+            for (const rawId of explicitMatches) {
+              const meta = intentMetaById.get(rawId)
+              if (meta && !seenHit.has(meta.nodeId)) {
+                seenHit.add(meta.nodeId)
+                matchedDirect = true
+                recordHit(atom, meta, hasIntentToolCall ? 'intent_tree' : 'nodeId', actionHint)
+              }
+            }
+            if (hasIntentToolCall) {
+              for (const kid of knownIds) {
+                if (seenHit.has(kid)) continue
+                const meta = intentMetaById.get(kid)
+                if (!meta) continue
+                if (combinedText.includes(kid) || (meta.title.length >= 4 && combinedText.includes(meta.title))) {
+                  seenHit.add(kid)
+                  matchedDirect = true
+                  recordHit(atom, meta, 'intent_tree', actionHint)
+                }
+              }
+              if (!matchedDirect && sessionActiveIntents.length === 1) {
+                recordHit(atom, sessionActiveIntents[0], 'intent_tree', actionHint)
+              }
+            }
+          }
+
+          // Signal 2: Subagent spawn step reverse inference
+          const atomPid = atom.kind === 'context'
+            ? resolvePlacementId(atom.placement)
+            : String(atom.ownerPlacementId || '')
+          if (atomPid && spawnIntentsByPlacementId.has(atomPid)) {
+            const candidates = spawnIntentsByPlacementId.get(atomPid)
+            for (const cand of candidates) {
+              if (atom.kind === 'container-child') {
+                // Only attribute to the specific child step inside an expanded group if it mentions the subagent
+                const hay = combinedText.toLowerCase()
+                const hints = [
+                  cand.childSess.id,
+                  cand.childSess.agentName,
+                  cand.childSess.title,
+                  cand.resolved.event?.childName,
+                ].filter((v) => typeof v === 'string' && v.trim().length >= 3)
+                const hitsChild = hints.some((h) => hay.includes(h.trim().toLowerCase()))
+                if (!hitsChild) continue
+              }
+              recordHit(atom, cand.meta, `派生 ${cand.childTitle}`, 'assign')
+            }
+          }
+        }
+
+        if (hitsByIntentId.size === 0) continue
+
+        // Build raw chapter items for this session rail and assign non-overlapping lanes (max 3 lanes)
+        const rawItems = []
+        for (const entry of hitsByIntentId.values()) {
+          const hitAtoms = entry.atoms
+          const first = hitAtoms[0]
+          const last = hitAtoms[hitAtoms.length - 1]
+          const baseRailCoord = isTB
+            ? (first.railX ?? (first.x + first.w / 2))
+            : (first.railY ?? (first.y - first.h / 2 + (first.valSpan || 0)))
+          const minFlow = Math.min(...hitAtoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
+          const maxFlow = Math.max(...hitAtoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
+          const reasonParts = []
+          const actions = [...entry.actions]
+          const reasons = [...entry.reasons]
+          if (reasons.length > 0) reasonParts.push(reasons.slice(0, 2).join(' · '))
+          if (actions.length > 0) reasonParts.push(actions.slice(0, 2).join('/'))
+          const anchorSummary = `锚定 ${hitAtoms.length} 步${reasonParts.length > 0 ? ` · ${reasonParts.join(' · ')}` : ''}`
+
+          rawItems.push({
+            kind: hitAtoms.length >= 2 ? 'band' : 'marker',
+            sessionId: sid,
+            nodeId: entry.meta.nodeId,
+            title: entry.meta.title,
+            status: entry.meta.status,
+            isRunning: entry.meta.isRunning,
+            hitCount: hitAtoms.length,
+            anchorSummary,
+            minFlow,
+            maxFlow,
+            centerFlow: (minFlow + maxFlow) / 2,
+            baseRailCoord,
+            atomIds: hitAtoms.map((a) => a.id),
+            firstAtom: first,
+            lastAtom: last,
+          })
+        }
+
+        // Bands first (longer first), then markers; greedy interval lane packing (max 3 lanes: 0, 1, 2)
+        rawItems.sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === 'band' ? -1 : 1
+          if (Math.abs(a.minFlow - b.minFlow) > 0.5) return a.minFlow - b.minFlow
+          return (b.maxFlow - b.minFlow) - (a.maxFlow - a.minFlow)
+        })
+
+        const MAX_LANES = 3
+        const laneEnds = [-Infinity, -Infinity, -Infinity]
+        for (const item of rawItems) {
+          let chosenLane = -1
+          for (let l = 0; l < MAX_LANES; l++) {
+            if (item.minFlow >= laneEnds[l] + 3) {
+              chosenLane = l
+              break
+            }
+          }
+          if (chosenLane === -1) {
+            // Pick the lane with earliest end when > 3 overlap
+            let bestEnd = Infinity
+            chosenLane = 0
+            for (let l = 0; l < MAX_LANES; l++) {
+              if (laneEnds[l] < bestEnd) {
+                bestEnd = laneEnds[l]
+                chosenLane = l
+              }
+            }
+          }
+          laneEnds[chosenLane] = Math.max(laneEnds[chosenLane], item.maxFlow + (item.kind === 'marker' ? 5 : 0))
+
+          const trackOffset = UNIFORM_BAR_HEIGHT + 7.5 + chosenLane * 4.5
+          const trackCoord = isTB
+            ? (item.baseRailCoord - trackOffset)
+            : (item.baseRailCoord + trackOffset)
+
+          const placed = {
+            ...item,
+            lane: chosenLane,
+            x: isTB ? trackCoord : item.minFlow,
+            y: isTB ? item.minFlow : trackCoord,
+            w: isTB ? 2.6 : Math.max(4, item.maxFlow - item.minFlow),
+            h: isTB ? Math.max(4, item.maxFlow - item.minFlow) : 2.6,
+            cx: isTB ? trackCoord : item.centerFlow,
+            cy: isTB ? item.centerFlow : trackCoord,
+          }
+          if (item.kind === 'band') bands.push(placed)
+          else markers.push(placed)
+        }
+      }
+
+      return { bands, markers, atomIntentsByNodeId }
     }
 
     /* ======================================================================
@@ -10968,6 +11322,27 @@ window.__ModuleLoader__.load({
 .nt-reverse-spawn-chip:hover {
   background: var(--nt-btn-hover);
 }
+
+.nt-intent-chapter-hit {
+  cursor: pointer;
+}
+
+.nt-tip-intents {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid var(--nt-bar-border);
+}
+
+.nt-tip-intent-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--nt-text-sub);
+}
 `
 
     /* ======================================================================
@@ -11128,6 +11503,7 @@ window.__ModuleLoader__.load({
       const selectionAnchorIdRef = useRef(null)
       selectionAnchorIdRef.current = selectionAnchorId
       const [hoveredAnchorInfo, setHoveredAnchorInfo] = useState(null)
+      const [hoveredIntentChapter, setHoveredIntentChapter] = useState(null)
       const [editBusy, setEditBusy] = useState(false)
       const [deleteConfirmState, setDeleteConfirmState] = useState(null)
       const [actionToast, setActionToast] = useState(null)
@@ -15804,7 +16180,8 @@ window.__ModuleLoader__.load({
           const isExpanding = Boolean(expandingIds[n.id])
           const hasSubs = (n.directChildCount || 0) > 0
           const subsOpen = Boolean(n.childrenExpanded)
-          const intentTags = Array.isArray(n.intentTags) ? n.intentTags : (intentLinksState[n.id] || [])
+          const allIntentTags = Array.isArray(n.intentTags) ? n.intentTags : (intentLinksState[n.id] || [])
+          const intentTags = filterActiveSessionIntents(allIntentTags)
           const inlineIntentTags = intentTags.slice(0, 2)
           const overflowIntentTags = intentTags.slice(2)
           const isPopoverOpen = openIntentPopoverSid === n.id && overflowIntentTags.length > 0
@@ -16027,6 +16404,7 @@ window.__ModuleLoader__.load({
           const loadedSummary = treeCache[n.id]?.summary
           const cs = loadedSummary || n.contextSummary || {}
           const dotColor = n.id === activeSid ? '#15803d' : (n.edgeType === 'lineage' ? '#2563eb' : (n.edgeType === 'spawn' ? '#d97706' : '#475569'))
+          const allSessionIntents = Array.isArray(n.intentTags) ? n.intentTags : (intentLinksState[n.id] || [])
           return h('div', { className: 'nt-tooltip', 'data-tooltip-placement': tipPlacement, style },
             h('div', { className: 'nt-tip-title' }, shortText(n.title, 52)),
             renderFooter(dotColor, [
@@ -16041,8 +16419,22 @@ window.__ModuleLoader__.load({
               n.model ? shortModel(n.model) : null,
               fmtTime(n.createdAt),
             ]),
+            allSessionIntents.length > 0 && h('div', { className: 'nt-tip-intents', 'data-nt-session-tooltip-intents': n.id },
+              allSessionIntents.slice(0, 5).map((tag) =>
+                h('div', { key: tag.nodeId, className: 'nt-tip-intent-row' },
+                  h('span', { className: 'nt-tip-dot', style: { background: intentStatusColor(tag.status, dark) } }),
+                  h('span', null, `${shortText(tag.title, 30)} · ${intentStatusLabel(tag.status)}`),
+                ),
+              ),
+              allSessionIntents.length > 5 && h('div', { className: 'nt-tip-intent-row' }, `… 共 ${allSessionIntents.length} 条关联意图`),
+            ),
           )
         }
+
+        const atomLinkedIntents = intentChapterOverlays.atomIntentsByNodeId?.get(n.id) || []
+        const atomIntentTagText = atomLinkedIntents.length > 0
+          ? `✦ ${shortText(atomLinkedIntents[0].title, 22)}${atomLinkedIntents.length > 1 ? ` +${atomLinkedIntents.length - 1}` : ''}`
+          : null
 
         if (n.kind === 'container-child') {
           const it = n.item || {}
@@ -16071,6 +16463,7 @@ window.__ModuleLoader__.load({
                 : null,
               fmtTimeSec(it.createdAt || n.createdAt),
               (it.pinned ?? it.node?.pinned) ? '📌 已钉住' : null,
+              atomIntentTagText,
               n.isOnBranchPath === false ? '历史分支' : null,
             ]),
           )
@@ -16105,6 +16498,7 @@ window.__ModuleLoader__.load({
             p.turn != null ? `T${p.turn}` : null,
             fmtTimeSec(p.createdAt || n.createdAt),
             (p.pinned ?? p.node?.pinned) ? '📌 已钉住' : null,
+            atomIntentTagText,
             n.isOnBranchPath === false ? '历史分支' : null,
           ]),
         )
@@ -16328,6 +16722,47 @@ window.__ModuleLoader__.load({
         scene, layout, layoutDir, itemGap, dark, atomHoverOverrideId, chatHoveredNodeId, pulsingNodeId, lineageSet, hasSearch, matchIdSet,
         activeSid, viewportVisibleNodeIds, selectContextNodeWithModifiers, jumpToContainerChild, toggleContainerExpand, switchBranchAndJump, jumpToChatForPlacement,
       ])
+
+      const intentChapterOverlays = useMemo(() => computeIntentChapterOverlays({
+        layout,
+        graph,
+        expandedTrees: expandedTreesForLayout,
+        intentLinks: intentLinksState,
+        direction: layoutDir,
+      }), [layout, graph, expandedTreesForLayout, intentLinksState, layoutDir])
+
+      const dispatchFocusIntentNode = useCallback((nodeId) => {
+        if (!nodeId || typeof window === 'undefined' || typeof CustomEvent !== 'function') return
+        window.dispatchEvent(new CustomEvent('dsh:intent-tree:focus-node', {
+          detail: {
+            workspace: activeWorkspacePath,
+            nodeId,
+            source: 'node-tree',
+          },
+        }))
+      }, [activeWorkspacePath])
+
+      const renderIntentChapterTooltip = () => {
+        if (!hoveredIntentChapter || grabbing) return null
+        const sx = hoveredIntentChapter.cx * cam.zoom + cam.x
+        const sy = hoveredIntentChapter.cy * cam.zoom + cam.y
+        const canvasW = canvasRectRef.current?.width || canvasSize.width || 600
+        const left = Math.max(10, Math.min(canvasW - 268, sx - 110))
+        const top = Math.max(10, sy + 14)
+        return h('div', {
+          className: 'nt-anchor-bubble',
+          'data-intent-chapter-tooltip': hoveredIntentChapter.nodeId,
+          style: { left, top },
+        },
+          h('div', { className: 'nt-anchor-bubble-title' }, hoveredIntentChapter.title),
+          h('div', { className: 'nt-anchor-bubble-meta' },
+            h('span', { className: 'nt-tip-dot', style: { background: intentStatusColor(hoveredIntentChapter.status, dark) } }),
+            h('span', null, intentStatusLabel(hoveredIntentChapter.status)),
+            h('span', null, '· 点击跳至意图树'),
+          ),
+          hoveredIntentChapter.anchorSummary && h('div', { className: 'nt-anchor-bubble-preview' }, hoveredIntentChapter.anchorSummary),
+        )
+      }
 
       const renderAnchorBubble = () => {
         if (!hoveredAnchorInfo || grabbing) return null
@@ -17443,6 +17878,93 @@ window.__ModuleLoader__.load({
                 }),
               ),
 
+              // Layer 5.5: Quiet Context-Rail Intent Chapter Bands & Single-Point Markers (outside base band; zero text noise until hover)
+              (intentChapterOverlays.bands.length > 0 || intentChapterOverlays.markers.length > 0) && h('g', {
+                className: 'nt-layer-intent-chapters',
+                'data-nt-intent-chapters': '1',
+              },
+                intentChapterOverlays.bands.map((band) => {
+                  const isTB = layoutDir === 'tb'
+                  const isHov = hoveredIntentChapter?.nodeId === band.nodeId && hoveredIntentChapter?.sessionId === band.sessionId
+                  const color = intentStatusColor(band.status, dark)
+                  const visX = isTB ? (band.x - 1.3) : band.x
+                  const visY = isTB ? band.y : (band.y - 1.3)
+                  const visW = isTB ? 2.6 : band.w
+                  const visH = isTB ? band.h : 2.6
+                  return h('g', {
+                    key: `ic-band::${band.sessionId}::${band.nodeId}`,
+                    className: 'nt-intent-chapter-hit',
+                    'data-intent-chapter-band': band.nodeId,
+                    'data-intent-session-id': band.sessionId,
+                    'data-intent-status': band.status,
+                    'data-intent-lane': String(band.lane),
+                    onMouseDown: (e) => e.stopPropagation(),
+                    onMouseEnter: () => setHoveredIntentChapter(band),
+                    onMouseLeave: () => setHoveredIntentChapter((cur) => (cur?.nodeId === band.nodeId && cur?.sessionId === band.sessionId ? null : cur)),
+                    onClick: (e) => {
+                      e.stopPropagation()
+                      dispatchFocusIntentNode(band.nodeId)
+                    },
+                  },
+                    h('rect', {
+                      x: isTB ? visX - 2.5 : visX,
+                      y: isTB ? visY : visY - 2.5,
+                      width: isTB ? visW + 5 : visW,
+                      height: isTB ? visH : visH + 5,
+                      fill: 'transparent',
+                      stroke: 'none',
+                    }),
+                    h('rect', {
+                      x: visX,
+                      y: visY,
+                      width: visW,
+                      height: visH,
+                      rx: 1.3,
+                      fill: color,
+                      opacity: isHov ? 1 : 0.62,
+                      pointerEvents: 'none',
+                    }),
+                  )
+                }),
+                intentChapterOverlays.markers.map((mk) => {
+                  const isHov = hoveredIntentChapter?.nodeId === mk.nodeId && hoveredIntentChapter?.sessionId === mk.sessionId
+                  const color = intentStatusColor(mk.status, dark)
+                  return h('g', {
+                    key: `ic-mk::${mk.sessionId}::${mk.nodeId}`,
+                    className: 'nt-intent-chapter-hit',
+                    'data-intent-chapter-marker': mk.nodeId,
+                    'data-intent-session-id': mk.sessionId,
+                    'data-intent-status': mk.status,
+                    'data-intent-lane': String(mk.lane),
+                    onMouseDown: (e) => e.stopPropagation(),
+                    onMouseEnter: () => setHoveredIntentChapter(mk),
+                    onMouseLeave: () => setHoveredIntentChapter((cur) => (cur?.nodeId === mk.nodeId && cur?.sessionId === mk.sessionId ? null : cur)),
+                    onClick: (e) => {
+                      e.stopPropagation()
+                      dispatchFocusIntentNode(mk.nodeId)
+                    },
+                  },
+                    h('circle', {
+                      cx: mk.cx,
+                      cy: mk.cy,
+                      r: 5.5,
+                      fill: 'transparent',
+                      stroke: 'none',
+                    }),
+                    h('circle', {
+                      cx: mk.cx,
+                      cy: mk.cy,
+                      r: isHov ? 3.2 : 2.5,
+                      fill: color,
+                      stroke: 'var(--nt-bg)',
+                      strokeWidth: 0.9,
+                      opacity: isHov ? 1 : 0.78,
+                      pointerEvents: 'none',
+                    }),
+                  )
+                }),
+              ),
+
               // Layer 6: Smart Merged Contiguous Selection Envelopes + Hover Outline Frame & Exact Proportional Triangle Pointer
               // Merges physically contiguous selected atoms into ONE clean outer frame per run (eliminating dense black fences!)
               (() => {
@@ -17837,6 +18359,7 @@ window.__ModuleLoader__.load({
           ),
 
           renderAnchorBubble(),
+          renderIntentChapterTooltip(),
           renderHoverTooltip(),
           renderDetailCard(),
           renderSelectionDock(),
@@ -18181,6 +18704,9 @@ window.__ModuleLoader__.load({
         isSessionRunning,
         normalizeIntentLinksMap,
         intentStatusColor,
+        isActiveSessionIntentStatus,
+        filterActiveSessionIntents,
+        computeIntentChapterOverlays,
         createIntentLinksFetcher,
         computeRevealOffsetForAtomIndex,
         computeHoverLineageOverlay,
