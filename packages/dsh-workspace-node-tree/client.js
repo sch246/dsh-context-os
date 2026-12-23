@@ -4129,6 +4129,23 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function fmtTimeSec(ms) {
+      const n = Number(ms)
+      if (!Number.isFinite(n) || n <= 0) return null
+      try {
+        const d = new Date(n)
+        if (Number.isNaN(d.getTime())) return null
+        const mm = String(d.getMonth() + 1).padStart(2, '0')
+        const dd = String(d.getDate()).padStart(2, '0')
+        const hh = String(d.getHours()).padStart(2, '0')
+        const mi = String(d.getMinutes()).padStart(2, '0')
+        const ss = String(d.getSeconds()).padStart(2, '0')
+        return `${mm}-${dd} ${hh}:${mi}:${ss}`
+      } catch {
+        return null
+      }
+    }
+
     function fmtTokens(n) {
       const v = Number(n) || 0
       if (v <= 0) return '0'
@@ -8976,10 +8993,10 @@ window.__ModuleLoader__.load({
   padding-left: 4px;
 }
 
-/* Floating overhead collapse pill for expanded rails — NEVER breaks the continuous solid rail! */
+/* Floating collapse pill for expanded rails — clears baseline, bars, and triangle pointer! */
 .nt-rail-collapse-pill {
   position: absolute;
-  transform: translate(-18%, -100%);
+  transform: translate(0, 0);
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -8990,7 +9007,7 @@ window.__ModuleLoader__.load({
   color: var(--nt-text-muted);
   font: 500 8.5px/1.15 var(--nt-font);
   cursor: pointer;
-  opacity: 0.56;
+  opacity: 0.72;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
   transition: opacity 0.12s, border-color 0.12s, color 0.12s;
   z-index: 4;
@@ -8998,7 +9015,7 @@ window.__ModuleLoader__.load({
 }
 
 .nt-rail-collapse-pill.tb {
-  transform: translate(0, -50%);
+  transform: translate(-100%, 0);
 }
 
 .nt-rail-collapse-pill:hover {
@@ -10244,7 +10261,6 @@ window.__ModuleLoader__.load({
             lastDocPointerRef.current = { x: e.clientX, y: e.clientY, active: true }
           }
           if (e && e.target && isInsideNodeTreePanel(e.target)) return
-          onChatScrollCapture(e)
           scheduleHoverSample(e)
         }
 
@@ -10253,10 +10269,22 @@ window.__ModuleLoader__.load({
           setChatHoverTarget((prev) => (prev ? null : prev))
         }
 
+        const isEditableTarget = (el) => {
+          if (!el || typeof el !== 'object') return false
+          const tag = String(el.tagName || '').toUpperCase()
+          if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return true
+          if (el.isContentEditable) return true
+          return Boolean(el.closest?.('textarea, input, select, [contenteditable="true"], [data-composer]'))
+        }
+
         const onChatScrollCapture = (e) => {
           if (e && e.target && isInsideNodeTreePanel(e.target)) return
-          if (!e.target?.closest?.('[data-conversation-scroll]') || dragRef.current) return
-          clickedY = e.type === 'click' && e.detail ? e.clientY : null
+          if (!e || e.type !== 'scroll' || dragRef.current) return
+          const target = e.target
+          if (isEditableTarget(target)) return
+          // Only follow real scrolling of the middle conversation scroll container itself
+          if (!target?.matches?.('[data-conversation-scroll]')) return
+          clickedY = null
           manualCameraRef.current = false
           if (Object.keys(windowOffsetsRef.current).length) setWindowOffsets(prev => releaseChatRailOffsets(prev, activeSid))
           pendingChatScroll = true
@@ -10290,7 +10318,6 @@ window.__ModuleLoader__.load({
         let expandSettleTimer = null
         const onChatClickCapture = (e) => {
           if (!e || !e.target || isInsideNodeTreePanel(e.target)) return
-          onChatScrollCapture(e)
           const btn = e.target.closest?.(
             'button[aria-expanded], [data-process-activity], [data-turn-process], [data-chat-group-key] button, [data-disclosure-header]',
           )
@@ -10697,11 +10724,16 @@ window.__ModuleLoader__.load({
         }
       }, [graph?.workspace, activeSid, layoutDir, layout.nodes.length, fitSmartOrAll])
 
-      // Auto-follow left-pane chat scroll (and initial session-switch viewport band) without fighting right-pane pan/zoom
+      // Auto-follow left-pane chat scroll ONLY when an actual scroll event occurred (or user explicitly toggled autoFollow on)
+      // Clicking in the middle pane or typing in the composer MUST NOT jump the right-side camera.
+      const lastFollowedScrollSeqRef = useRef(0)
       useEffect(() => {
         if (!shouldFollowChat(autoFollow, dragRef.current, manualCameraRef.current) || !viewportBands.length) return
         const force = followOnEnableRef.current
+        const curScrollSeq = viewportState.scrollSeq || 0
+        if (!force && curScrollSeq <= lastFollowedScrollSeqRef.current) return
         followOnEnableRef.current = false
+        lastFollowedScrollSeqRef.current = curScrollSeq
         focusViewportBands(force)
       }, [autoFollow, viewportBands, viewportState.scrollSeq, activeSid, layoutDir, focusViewportBands])
 
@@ -12938,6 +12970,7 @@ window.__ModuleLoader__.load({
           layoutDir,
           hasDetailDrawer: Boolean(selectedNode),
           zoom: cam.zoom,
+          isSession: n.kind === 'session' || n.kind === 'workspace',
         })
 
         const renderFooter = (dotColor, parts) => {
@@ -13010,6 +13043,7 @@ window.__ModuleLoader__.load({
               !n._isFixedUser && n._durationMs > 0
                 ? formatTimingBadge(n._durationMs, n._rateTokPerSec)
                 : null,
+              fmtTimeSec(it.createdAt || n.createdAt),
               it.pinned ? '钉住' : null,
               n.isOnBranchPath === false ? '历史分支' : null,
             ]),
@@ -13043,6 +13077,7 @@ window.__ModuleLoader__.load({
               ? formatTimingBadge(n._durationMs, n._rateTokPerSec)
               : null,
             p.turn != null ? `T${p.turn}` : null,
+            fmtTimeSec(p.createdAt || n.createdAt),
             p.pinned ? '钉住' : null,
             n.isOnBranchPath === false ? '历史分支' : null,
           ]),
@@ -13830,15 +13865,17 @@ window.__ModuleLoader__.load({
                 title: '点击滑动父轨以显示确切派生/分叉节点',
               }, rp.label)
             })(),
-            // Floating collapse pills for expanded rails
+            // Floating collapse pills for expanded rails — clear of rail bars, baseline & ▲/▸ pointer
             (layout.expandedRailBadges || []).map((badge) => {
               const anchor = layout.byId.get(badge.anchorNodeId)
               if (!anchor) return null
               const isTB = badge.direction === 'tb'
               const posStyle = isTB
-                ? { left: (anchor.railX ?? anchor.x) + Math.max(24, (anchor.w || 18) + 12), top: anchor.y }
-                : { left: anchor.x, top: (anchor.railY ?? anchor.y) + 14 }
-              if (!sceneIntersects(sceneView, posStyle.left - 24, posStyle.top - 20, posStyle.left + 112, posStyle.top + 10)) return null
+                ? { left: (anchor.railX ?? anchor.x) - 18, top: anchor.y - (anchor.h || 0) / 2 }
+                : { left: anchor.x - (anchor.w || 0) / 2, top: (anchor.railY ?? anchor.y) + 18 }
+              const cullMinX = isTB ? posStyle.left - 112 : posStyle.left - 12
+              const cullMaxX = isTB ? posStyle.left + 12 : posStyle.left + 112
+              if (!sceneIntersects(sceneView, cullMinX, posStyle.top - 12, cullMaxX, posStyle.top + 24)) return null
               return h('button', {
                 key: `collapse::${badge.groupKey}`,
                 type: 'button',
@@ -14012,6 +14049,7 @@ window.__ModuleLoader__.load({
       layoutDir = 'lr',
       hasDetailDrawer = false,
       zoom = 1,
+      isSession = false,
     }) {
       const safeZoom = Math.max(0.2, Number(zoom) || 1)
       const rightLimit = hasDetailDrawer && canvasW > 600 ? canvasW - 314 - tipW : canvasW - tipW - 12
@@ -14043,26 +14081,28 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // LR mode: prefer BELOW so parent session rail, upward spawn/fork curves, and upward token/rate bars stay unobstructed.
       const left = Math.max(12, Math.min(maxLeft, boxMidX - tipW / 2))
-      const aboveTop = boxTop - 14
-      const placeBelow = aboveTop < estTipH + 12
-      if (!placeBelow) {
+      const belowClear = isSession ? 12 : ptrClear
+      const belowTop = boxBottom + belowClear
+      const fitsBelow = belowTop + estTipH <= canvasH - 12
+      if (fitsBelow || boxTop - 14 < estTipH + 12) {
         return {
-          placement: 'above',
+          placement: 'below',
           style: {
             left: Math.round(left),
-            top: Math.round(aboveTop),
-            transform: 'translateY(-100%)',
+            top: Math.round(Math.min(Math.max(12, canvasH - estTipH - 12), belowTop)),
+            transform: 'translateY(0)',
           },
         }
       }
-      const belowTop = Math.min(Math.max(12, canvasH - estTipH - 12), boxBottom + ptrClear)
+      const aboveTop = Math.max(estTipH + 12, boxTop - 14)
       return {
-        placement: 'below',
+        placement: 'above',
         style: {
           left: Math.round(left),
-          top: Math.round(belowTop),
-          transform: 'translateY(0)',
+          top: Math.round(aboveTop),
+          transform: 'translateY(-100%)',
         },
       }
     }

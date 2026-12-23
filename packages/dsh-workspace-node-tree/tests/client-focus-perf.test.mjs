@@ -29,7 +29,7 @@ function fixture(count = 227, sessions = 1) {
   return { graph, trees }
 }
 
-test('ContextOS: scroll and click reclaim a manually paged rail, follow tail, hand off to canvas and resume', async t => {
+test('ContextOS: scroll reclaims a manually paged rail while click/typing do not jump the camera', async t => {
   const dom = new JSDOM('<main data-conversation-scroll></main><aside></aside>', { pretendToBeVisual: true, url: 'https://fixture.invalid' })
   const w = dom.window
   const { graph, trees } = fixture()
@@ -103,7 +103,22 @@ test('ContextOS: scroll and click reclaim a manually paged rail, follow tail, ha
   assert.notEqual(focus(), 'ctx::s0::p_225', [...mount.querySelectorAll('.nt-rail-anchor')].map(e=>e.textContent).join(':'))
   await pan()
   const paused = camera()
+  // Pure click in middle pane or typing/scrolling in composer textarea MUST NOT jump the right-side camera
   await act(async () => scroll.lastChild.dispatchEvent(new w.MouseEvent('click', { bubbles: true, clientY: 255, detail: 1 })))
+  await flush()
+  assert.equal(camera(), paused, 'clicking inside conversation pane must not jump right-side camera')
+  const composer = w.document.createElement('textarea')
+  scroll.appendChild(composer)
+  await act(async () => {
+    composer.value = 'typing a message'
+    composer.dispatchEvent(new w.Event('input', { bubbles: true }))
+    composer.dispatchEvent(new w.Event('scroll', { bubbles: true }))
+  })
+  await flush()
+  assert.equal(camera(), paused, 'typing/scrolling in composer textarea must not jump right-side camera')
+  // Real scroll on [data-conversation-scroll] DOES reclaim focus and pan the right-side camera
+  top = 22500
+  await act(async () => scroll.dispatchEvent(new w.Event('scroll')))
   await flush()
   assert.match(focus(), /p_226$/)
   assert.notEqual(camera(), paused)

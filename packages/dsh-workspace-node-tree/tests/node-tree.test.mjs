@@ -4929,28 +4929,12 @@ test('26. Turn-59 fixes: tooltip triangle/baseline clearance (TB+LR), zero click
     `TB left fallback right edge (${tbLeft.style.left + 274}) must stay >= 26px left of boxLeft (620) to keep ▸ uncovered`,
   )
 
-  //    c) LR normal case: prefers ABOVE boxTop
-  const lrAbove = helpers.computeTooltipPosition({
-    boxLeft: 300,
-    boxRight: 330,
-    boxTop: 220,
-    boxBottom: 256,
-    canvasW: 800,
-    canvasH: 520,
-    tipW: 274,
-    estTipH: 128,
-    layoutDir: 'lr',
-    zoom: 1,
-  })
-  assert.equal(lrAbove.placement, 'above', 'LR tooltip must prefer placing ABOVE boxTop')
-  assert.ok(lrAbove.style.top <= 220 - 14, `LR above tooltip (${lrAbove.style.top}) must sit >= 14px above boxTop`)
-
-  //    d) LR below fallback when near top edge: leaves >= 26px clearance BELOW boxBottom
+  //    c) LR normal case: prefers BELOW boxBottom (clears ▲ pointer and leaves parent rail / upward spawn curves / upward bars unobstructed)
   const lrBelow = helpers.computeTooltipPosition({
     boxLeft: 300,
     boxRight: 330,
-    boxTop: 60,
-    boxBottom: 96,
+    boxTop: 120,
+    boxBottom: 156,
     canvasW: 800,
     canvasH: 520,
     tipW: 274,
@@ -4958,11 +4942,27 @@ test('26. Turn-59 fixes: tooltip triangle/baseline clearance (TB+LR), zero click
     layoutDir: 'lr',
     zoom: 1,
   })
-  assert.equal(lrBelow.placement, 'below', 'LR tooltip near top edge must fall back BELOW')
+  assert.equal(lrBelow.placement, 'below', 'LR tooltip must prefer placing BELOW boxBottom')
   assert.ok(
-    lrBelow.style.top >= 96 + 26,
-    `LR below fallback (${lrBelow.style.top}) must clear >= 26px below boxBottom (96) to keep ▲ uncovered`,
+    lrBelow.style.top >= 156 + 26,
+    `LR below tooltip (${lrBelow.style.top}) must clear >= 26px below boxBottom (156) to keep ▲ uncovered`,
   )
+
+  //    d) LR above fallback when near bottom edge: leaves >= 14px clearance ABOVE boxTop
+  const lrAbove = helpers.computeTooltipPosition({
+    boxLeft: 300,
+    boxRight: 330,
+    boxTop: 420,
+    boxBottom: 456,
+    canvasW: 800,
+    canvasH: 520,
+    tipW: 274,
+    estTipH: 128,
+    layoutDir: 'lr',
+    zoom: 1,
+  })
+  assert.equal(lrAbove.placement, 'above', 'LR tooltip near bottom edge must fall back ABOVE')
+  assert.ok(lrAbove.style.top <= 420 - 14, `LR above fallback (${lrAbove.style.top}) must sit >= 14px above boxTop (420)`)
 
   // 2. ACP session log with reasoning blocks + temp read-only sidecar.sqlite activity_journal
   clearGraphCaches()
