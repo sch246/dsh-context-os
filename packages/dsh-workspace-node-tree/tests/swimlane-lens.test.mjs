@@ -600,7 +600,9 @@ test('8. React UI: mounted subagents hide default white pills (float on hover), 
       parentId: n > 1 ? `p_${n - 1}` : null,
       childIds: n < 4 ? [`p_${n + 1}`] : [],
       kind: n % 2 === 1 ? 'user' : 'assistant',
-      title: n <= 2 ? `Main ${n} intent_tree N-a1b2c3d4` : `Main ${n}`,
+      title: n <= 2
+        ? `Main ${n} intent_tree N-a1b2c3d4`
+        : (n === 4 ? `Main ${n} casual chat mention of N-a1b2c3d4` : `Main ${n}`),
       effectiveTokens: 4000,
       totalTokens: 4000,
       isOnActivePath: true,
@@ -724,12 +726,16 @@ test('8. React UI: mounted subagents hide default white pills (float on hover), 
   assert.ok(!retPath.getAttribute('d').includes('C'), `expected orthogonal L return path without Bezier C, got ${retPath.getAttribute('d')}`)
   assert.ok(mountLink.querySelector('[data-intent-handoff="N-1"][data-intent-handoff-mode="same"]'), 'expected same-intent handoff stream')
 
-  // 2b. Child tool-call-derived intent chapter band clips parent band at orange spawn line WITHOUT green dot (and must NOT crash on intentHierarchyState)
+  // 2b. Child tool-call-derived intent chapter band clips parent band at orange spawn line WITHOUT green dot,
+  // ignores trailing casual chat mention on p_4, AND draws a crisp blue orthogonal connector plugging parent -> child!
   const parentHandoffBand = mount.querySelector('[data-intent-chapter-band="N-a1b2c3d4"][data-intent-session-id="s-main"]')
   assert.ok(parentHandoffBand, 'expected parent intent chapter band for N-a1b2c3d4')
-  assert.equal(parentHandoffBand.getAttribute('data-intent-handoff-clipped'), '1', 'parent band handed off to child tool-call band must clip at spawn line')
+  assert.equal(parentHandoffBand.getAttribute('data-intent-handoff-clipped'), '1', 'parent band handed off to child tool-call band must clip at spawn line (ignoring later casual text mention)')
   assert.equal(parentHandoffBand.getAttribute('data-intent-has-endcap'), '0', 'handed-off parent band must not draw green completion dot')
   assert.equal(parentHandoffBand.querySelector('[data-intent-chapter-endcap]'), null, 'handed-off parent band must render zero green circle endcaps')
+  const handoffConnector = mount.querySelector('[data-intent-chapter-handoff="N-a1b2c3d4"][data-intent-handoff-child="s-sub"]')
+  assert.ok(handoffConnector, 'expected orthogonal blue connector plugging parent band down into child band along orange spawn line')
+  assert.ok(handoffConnector.getAttribute('d')?.includes('L'), `expected orthogonal L path for chapter handoff connector, got ${handoffConnector.getAttribute('d')}`)
 
   // 3. Switch to TokenHeight mode -> verify 2-layer Z-ordering (valbars behind base atoms; hovering sub promotes sub valbars to spotlight!)
   const tokBtn = mount.querySelector('[data-nt-viz-mode]')

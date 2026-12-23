@@ -10848,17 +10848,21 @@ window.__ModuleLoader__.load({
         }
 
         // Per-intent hit list on this session rail
-        const hitsByIntentId = new Map() // intentNodeId -> { meta, atoms: [], reasons: Set<string>, actions: Set<string> }
-        const recordHit = (atom, meta, reason, actionHint = '') => {
+        const hitsByIntentId = new Map() // intentNodeId -> { meta, atoms: [], strongAtoms: [], reasons: Set<string>, actions: Set<string> }
+        const recordHit = (atom, meta, reason, actionHint = '', isStrong = false) => {
           if (!atom || !meta) return
           let entry = hitsByIntentId.get(meta.nodeId)
           if (!entry) {
-            entry = { meta, atoms: [], atomIdSet: new Set(), reasons: new Set(), actions: new Set() }
+            entry = { meta, atoms: [], strongAtoms: [], atomIdSet: new Set(), strongAtomIdSet: new Set(), reasons: new Set(), actions: new Set() }
             hitsByIntentId.set(meta.nodeId, entry)
           }
           if (!entry.atomIdSet.has(atom.id)) {
             entry.atomIdSet.add(atom.id)
             entry.atoms.push(atom)
+          }
+          if (isStrong && !entry.strongAtomIdSet.has(atom.id)) {
+            entry.strongAtomIdSet.add(atom.id)
+            entry.strongAtoms.push(atom)
           }
           if (reason) entry.reasons.add(reason)
           if (actionHint) entry.actions.add(actionHint)
@@ -10922,7 +10926,7 @@ window.__ModuleLoader__.load({
               if (meta && !seenHit.has(meta.nodeId)) {
                 seenHit.add(meta.nodeId)
                 matchedDirect = true
-                recordHit(atom, meta, hasIntentToolCall ? 'intent_tree' : 'nodeId', actionHint)
+                recordHit(atom, meta, hasIntentToolCall ? 'intent_tree' : 'nodeId', actionHint, hasIntentToolCall)
               }
             }
             if (hasIntentToolCall) {
@@ -10933,11 +10937,11 @@ window.__ModuleLoader__.load({
                 if (combinedText.includes(kid) || (meta.title.length >= 4 && combinedText.includes(meta.title))) {
                   seenHit.add(kid)
                   matchedDirect = true
-                  recordHit(atom, meta, 'intent_tree', actionHint)
+                  recordHit(atom, meta, 'intent_tree', actionHint, true)
                 }
               }
               if (!matchedDirect && sessionActiveIntents.length === 1) {
-                recordHit(atom, sessionActiveIntents[0], 'intent_tree', actionHint)
+                recordHit(atom, sessionActiveIntents[0], 'intent_tree', actionHint, true)
               }
             }
           }
@@ -10961,7 +10965,7 @@ window.__ModuleLoader__.load({
                 const hitsChild = hints.some((h) => hay.includes(h.trim().toLowerCase()))
                 if (!hitsChild) continue
               }
-              recordHit(atom, cand.meta, `派生 ${cand.childTitle}`, 'assign')
+              recordHit(atom, cand.meta, `派生 ${cand.childTitle}`, 'assign', true)
             }
           }
         }
@@ -10978,6 +10982,7 @@ window.__ModuleLoader__.load({
         const fullSpanByIntentId = new Map() // intentNodeId -> { meta, firstIdx, lastIdx, totalHits, reasons, actions }
         let firstVisIdx = -1
         let lastVisIdx = -1
+        const placementIdxByPid = new Map()
         let totalPlacements = 0
         if (parentTree && Array.isArray(parentTree.placements) && parentTree.placements.length > 0) {
           totalPlacements = parentTree.placements.length
@@ -10988,21 +10993,25 @@ window.__ModuleLoader__.load({
           }
           for (let i = 0; i < totalPlacements; i++) {
             const pid = resolvePlacementId(parentTree.placements[i])
-            if (pid && visiblePidSet.has(pid)) {
-              if (firstVisIdx === -1) firstVisIdx = i
-              lastVisIdx = i
+            if (pid) {
+              placementIdxByPid.set(pid, i)
+              if (visiblePidSet.has(pid)) {
+                if (firstVisIdx === -1) firstVisIdx = i
+                lastVisIdx = i
+              }
             }
           }
 
-          const recordFullHit = (idx, meta, reason, actionHint = '') => {
+          const recordFullHit = (idx, meta, reason, actionHint = '', isStrong = false) => {
             if (!meta) return
             let sp = fullSpanByIntentId.get(meta.nodeId)
             if (!sp) {
-              sp = { meta, firstIdx: idx, lastIdx: idx, totalHits: 0, reasons: new Set(), actions: new Set() }
+              sp = { meta, firstIdx: idx, lastIdx: idx, lastStrongIdx: -1, totalHits: 0, reasons: new Set(), actions: new Set() }
               fullSpanByIntentId.set(meta.nodeId, sp)
             }
             if (idx < sp.firstIdx) sp.firstIdx = idx
             if (idx > sp.lastIdx) sp.lastIdx = idx
+            if (isStrong && idx > sp.lastStrongIdx) sp.lastStrongIdx = idx
             sp.totalHits += 1
             if (reason) sp.reasons.add(reason)
             if (actionHint) sp.actions.add(actionHint)
@@ -11014,7 +11023,7 @@ window.__ModuleLoader__.load({
             const pid = resolvePlacementId(p)
             if (pid && spawnIntentsByPlacementId.has(pid)) {
               for (const cand of spawnIntentsByPlacementId.get(pid)) {
-                recordFullHit(i, cand.meta, `派生 ${cand.childTitle}`, 'assign')
+                recordFullHit(i, cand.meta, `派生 ${cand.childTitle}`, 'assign', true)
               }
             }
             const parts = []
@@ -11044,7 +11053,7 @@ window.__ModuleLoader__.load({
               if (meta && !seenP.has(meta.nodeId)) {
                 seenP.add(meta.nodeId)
                 matchedP = true
-                recordFullHit(i, meta, hasTool ? 'intent_tree' : 'nodeId', act)
+                recordFullHit(i, meta, hasTool ? 'intent_tree' : 'nodeId', act, hasTool)
               }
             }
             if (hasTool) {
@@ -11055,11 +11064,11 @@ window.__ModuleLoader__.load({
                 if (txt.includes(kid) || (meta.title.length >= 4 && txt.includes(meta.title))) {
                   seenP.add(kid)
                   matchedP = true
-                  recordFullHit(i, meta, 'intent_tree', act)
+                  recordFullHit(i, meta, 'intent_tree', act, true)
                 }
               }
               if (!matchedP && sessionActiveIntents.length === 1) {
-                recordFullHit(i, sessionActiveIntents[0], 'intent_tree', act)
+                recordFullHit(i, sessionActiveIntents[0], 'intent_tree', act, true)
               }
             }
           }
@@ -11080,13 +11089,27 @@ window.__ModuleLoader__.load({
 
           const isCompleted = !isActiveSessionIntentStatus(meta.status)
           const isRunning = !isCompleted && (meta.isRunning || String(meta.status || '').toLowerCase() === 'running')
+          const strongCapIdx = (isCompleted && fullSpan && fullSpan.lastStrongIdx >= 0) ? fullSpan.lastStrongIdx : -1
           const effectiveFirstIdx = fullSpan ? fullSpan.firstIdx : firstVisIdx
           const effectiveLastIdx = fullSpan
-            ? (isRunning ? Math.max(fullSpan.lastIdx, totalPlacements - 1) : fullSpan.lastIdx)
+            ? (isRunning
+              ? Math.max(fullSpan.lastIdx, totalPlacements - 1)
+              : (strongCapIdx >= 0 ? strongCapIdx : fullSpan.lastIdx))
             : lastVisIdx
 
+          // For completed intents with strong (intent_tree / spawn) hits, ignore trailing casual text mentions
+          // (e.g. later chat/shell quoting an old N-xxxx ID) so finished/handed-off bars don't stretch artificially.
+          let hitAtoms = visEntry?.atoms || []
+          if (strongCapIdx >= 0 && hitAtoms.length > 0) {
+            hitAtoms = hitAtoms.filter((a) => {
+              const pid = a.kind === 'context' ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || '')
+              const pIdx = pid ? placementIdxByPid.get(pid) : undefined
+              return pIdx === undefined || pIdx <= strongCapIdx
+            })
+          }
+
           // If there is no direct hit inside the visible window, keep only when the full interval truly intersects [firstVisIdx, lastVisIdx]
-          if (!visEntry || visEntry.atoms.length === 0) {
+          if (hitAtoms.length === 0) {
             if (firstVisIdx < 0 || lastVisIdx < 0) continue
             if (effectiveLastIdx < firstVisIdx || effectiveFirstIdx > lastVisIdx) continue
           }
@@ -11094,7 +11117,6 @@ window.__ModuleLoader__.load({
           const openLead = firstVisIdx > 0 && fullSpan != null && effectiveFirstIdx < firstVisIdx
           const continuesAfterWindow = lastVisIdx >= 0 && fullSpan != null && effectiveLastIdx > lastVisIdx
 
-          const hitAtoms = visEntry?.atoms || []
           const first = hitAtoms[0] || atoms[0]
           const last = hitAtoms[hitAtoms.length - 1] || atoms[atoms.length - 1]
           const baseRailCoord = hitAtoms.length > 0
@@ -20391,10 +20413,13 @@ window.__ModuleLoader__.load({
                 // Collect orange spawn-line handoff positions per (parentSessionId, intentId) from BOTH
                 // explicit `lnk.intentFlows` AND child sessions' own `intentChapterOverlays.bands` (e.g. intent_tree calls
                 // inside the subagent!) so handed-off parent intent bars stop cleanly at the orange dashed line
-                // WITHOUT a misleading green "completed" dot!
+                // WITHOUT a misleading green "completed" dot, AND draw crisp orthogonal blue handoff connectors
+                // plugging the parent bar straight down (LR) / across (TB) into the child bar!
                 const childBandsBySession = new Map()
+                const bandBySessionAndNode = new Map()
                 for (const b of intentChapterOverlays.bands) {
                   if (!b || !b.sessionId || !b.nodeId) continue
+                  bandBySessionAndNode.set(`${b.sessionId}::${b.nodeId}`, b)
                   if (!childBandsBySession.has(b.sessionId)) childBandsBySession.set(b.sessionId, [])
                   childBandsBySession.get(b.sessionId).push(b)
                 }
@@ -20405,6 +20430,8 @@ window.__ModuleLoader__.load({
                   if (!handoffAnchorsByKey.has(k)) handoffAnchorsByKey.set(k, [])
                   handoffAnchorsByKey.get(k).push(coord)
                 }
+                const chapterHandoffConnectors = []
+                const seenConnKey = new Set()
                 for (const lnk of (layout.mountedSubagentLinks || [])) {
                   if (!lnk || !lnk.parentSessionId) continue
                   const anchorCoord = layoutDir === 'tb' ? lnk.fromY : lnk.fromX
@@ -20418,15 +20445,61 @@ window.__ModuleLoader__.load({
                     const cid = String(cb.nodeId)
                     addHandoffAnchor(lnk.parentSessionId, cid, anchorCoord)
                     const meta = intentHierarchyState?.nodesById?.[cid] || null
-                    if (meta?.parentId) addHandoffAnchor(lnk.parentSessionId, String(meta.parentId), anchorCoord)
-                    const rootId = intentHierarchyState?.nodeToRootId?.[cid] || null
-                    if (rootId) addHandoffAnchor(lnk.parentSessionId, String(rootId), anchorCoord)
+                    const pIntentId = meta?.parentId ? String(meta.parentId) : null
+                    if (pIntentId) addHandoffAnchor(lnk.parentSessionId, pIntentId, anchorCoord)
+                    const rootId = intentHierarchyState?.nodeToRootId?.[cid] ? String(intentHierarchyState.nodeToRootId[cid]) : null
+                    if (rootId) addHandoffAnchor(lnk.parentSessionId, rootId, anchorCoord)
+
+                    // Find the matching parent chapter band that spans/meets anchorCoord to physically plug them together!
+                    const pb = bandBySessionAndNode.get(`${lnk.parentSessionId}::${cid}`)
+                      || (pIntentId ? bandBySessionAndNode.get(`${lnk.parentSessionId}::${pIntentId}`) : null)
+                      || (rootId ? bandBySessionAndNode.get(`${lnk.parentSessionId}::${rootId}`) : null)
+                    if (!pb) continue
+                    const pbStart = layoutDir === 'tb' ? pb.y : pb.x
+                    const pbEnd = layoutDir === 'tb' ? pb.endY : pb.endX
+                    if (anchorCoord < pbStart - 14 || anchorCoord > pbEnd + 14) continue
+                    const cKey = `${lnk.parentSessionId}::${lnk.childSessionId}::${cid}`
+                    if (seenConnKey.has(cKey)) continue
+                    seenConnKey.add(cKey)
+                    chapterHandoffConnectors.push({
+                      key: cKey,
+                      parentBand: pb,
+                      childBand: cb,
+                      childSessionId: lnk.childSessionId,
+                      anchorCoord,
+                    })
                   }
                 }
+                const barBlueGlobal = dark ? '#60a5fa' : '#2563eb'
                 return h('g', {
                   className: 'nt-layer-intent-chapters',
                   'data-nt-intent-chapters': '1',
                 },
+                  chapterHandoffConnectors.map((conn) => {
+                    const isTB = layoutDir === 'tb'
+                    const { parentBand: pb, childBand: cb, anchorCoord } = conn
+                    const isConnHov =
+                      (hoveredIntentChapter?.nodeId === cb.nodeId || hoveredIntentChapter?.nodeId === pb.nodeId) ||
+                      hovSubIntentIds.has(cb.nodeId) || hovSubIntentIds.has(pb.nodeId) ||
+                      hoveredId === conn.childSessionId || (Array.isArray(selectedIds) ? selectedIds.includes(conn.childSessionId) : Boolean(selectedIds?.has?.(conn.childSessionId)))
+                    const d = isTB
+                      ? `M ${pb.x.toFixed(1)} ${anchorCoord.toFixed(1)} L ${cb.x.toFixed(1)} ${anchorCoord.toFixed(1)} L ${cb.x.toFixed(1)} ${(cb.y + (cb.y <= anchorCoord + 2 ? 1.3 : 0)).toFixed(1)}`
+                      : `M ${anchorCoord.toFixed(1)} ${pb.y.toFixed(1)} L ${anchorCoord.toFixed(1)} ${cb.y.toFixed(1)} L ${(cb.x + (cb.x <= anchorCoord + 2 ? 1.3 : 0)).toFixed(1)} ${cb.y.toFixed(1)}`
+                    return h('path', {
+                      key: `ic-handoff::${conn.key}`,
+                      d,
+                      fill: 'none',
+                      stroke: barBlueGlobal,
+                      strokeWidth: isConnHov ? 2.6 : 2.1,
+                      strokeLinecap: 'round',
+                      strokeLinejoin: 'round',
+                      opacity: isConnHov ? 1 : 0.78,
+                      'data-intent-chapter-handoff': cb.nodeId,
+                      'data-intent-handoff-parent': pb.nodeId,
+                      'data-intent-handoff-child': conn.childSessionId,
+                      pointerEvents: 'none',
+                    })
+                  }),
                   intentChapterOverlays.bands.map((band) => {
                     const isTB = layoutDir === 'tb'
                     const isHov = (hoveredIntentChapter?.nodeId === band.nodeId && hoveredIntentChapter?.sessionId === band.sessionId) ||
