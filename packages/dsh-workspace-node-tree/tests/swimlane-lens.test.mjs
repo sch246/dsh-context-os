@@ -600,7 +600,7 @@ test('8. React UI: mounted subagents hide default white pills (float on hover), 
       parentId: n > 1 ? `p_${n - 1}` : null,
       childIds: n < 4 ? [`p_${n + 1}`] : [],
       kind: n % 2 === 1 ? 'user' : 'assistant',
-      title: `Main ${n}`,
+      title: n <= 2 ? `Main ${n} intent_tree N-a1b2c3d4` : `Main ${n}`,
       effectiveTokens: 4000,
       totalTokens: 4000,
       isOnActivePath: true,
@@ -621,7 +621,7 @@ test('8. React UI: mounted subagents hide default white pills (float on hover), 
       parentId: n > 1 ? `sp_${n - 1}` : null,
       childIds: n < 2 ? [`sp_${n + 1}`] : [],
       kind: 'assistant',
-      title: `Sub ${n}`,
+      title: n === 1 ? `Sub ${n} intent_tree N-a1b2c3d4` : `Sub ${n}`,
       effectiveTokens: 6000,
       totalTokens: 6000,
       isOnActivePath: true,
@@ -633,7 +633,10 @@ test('8. React UI: mounted subagents hide default white pills (float on hover), 
 
   w.__DSH_INTENT_TREE_LINKS__ = {
     [workspace]: {
-      's-main': [{ nodeId: 'N-1', title: 'Goal 1', status: 'running', parentId: null }],
+      's-main': [
+        { nodeId: 'N-1', title: 'Goal 1', status: 'running', parentId: null },
+        { nodeId: 'N-a1b2c3d4', title: 'Handed Off Subtask', status: 'accepted', parentId: 'N-1' },
+      ],
       's-sub': [{ nodeId: 'N-1', title: 'Goal 1', status: 'running', parentId: null }],
     },
   }
@@ -720,6 +723,13 @@ test('8. React UI: mounted subagents hide default white pills (float on hover), 
   assert.ok(retPath, 'expected orthogonal return path')
   assert.ok(!retPath.getAttribute('d').includes('C'), `expected orthogonal L return path without Bezier C, got ${retPath.getAttribute('d')}`)
   assert.ok(mountLink.querySelector('[data-intent-handoff="N-1"][data-intent-handoff-mode="same"]'), 'expected same-intent handoff stream')
+
+  // 2b. Child tool-call-derived intent chapter band clips parent band at orange spawn line WITHOUT green dot (and must NOT crash on intentHierarchyState)
+  const parentHandoffBand = mount.querySelector('[data-intent-chapter-band="N-a1b2c3d4"][data-intent-session-id="s-main"]')
+  assert.ok(parentHandoffBand, 'expected parent intent chapter band for N-a1b2c3d4')
+  assert.equal(parentHandoffBand.getAttribute('data-intent-handoff-clipped'), '1', 'parent band handed off to child tool-call band must clip at spawn line')
+  assert.equal(parentHandoffBand.getAttribute('data-intent-has-endcap'), '0', 'handed-off parent band must not draw green completion dot')
+  assert.equal(parentHandoffBand.querySelector('[data-intent-chapter-endcap]'), null, 'handed-off parent band must render zero green circle endcaps')
 
   // 3. Switch to TokenHeight mode -> verify 2-layer Z-ordering (valbars behind base atoms; hovering sub promotes sub valbars to spotlight!)
   const tokBtn = mount.querySelector('[data-nt-viz-mode]')

@@ -20417,9 +20417,9 @@ window.__ModuleLoader__.load({
                   for (const cb of childBands) {
                     const cid = String(cb.nodeId)
                     addHandoffAnchor(lnk.parentSessionId, cid, anchorCoord)
-                    const meta = intentHierarchy?.nodesById?.[cid] || null
+                    const meta = intentHierarchyState?.nodesById?.[cid] || null
                     if (meta?.parentId) addHandoffAnchor(lnk.parentSessionId, String(meta.parentId), anchorCoord)
-                    const rootId = intentHierarchy?.nodeToRootId?.[cid] || null
+                    const rootId = intentHierarchyState?.nodeToRootId?.[cid] || null
                     if (rootId) addHandoffAnchor(lnk.parentSessionId, String(rootId), anchorCoord)
                   }
                 }
