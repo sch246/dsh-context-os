@@ -5,26 +5,12 @@ import { createHandleVisibilityPreference } from './HandleVisibilitySetting.tsx'
 import { createContextOsChatExtension } from './context-os/ContextOsChatExtension.tsx'
 import type { ChatViewExtension } from './context-os/host-kit.tsx'
 import type { ComponentType } from 'react'
-import {
-  ContextTreePanelIcon,
-  type ContextTreePanelIconProps,
-} from './ContextTreePanelIcon.tsx'
-import {
-  GlobalContextTreePanel,
-  type GlobalContextTreePanelProps,
-} from './GlobalContextTreePanel.tsx'
-import type {
-  GlobalTreeBridge,
-  PendingContextJump,
-  WorkspaceSessionHint,
-} from './types.ts'
+import type { PendingContextJump, WorkspaceSessionHint } from './types.ts'
 
 export const name = '@dsh-external/dsh-context-os'
 export const inject = ['slots', 'sessions', 'locale', 'configForms']
 
 export const PANEL_ID = 'context-tree'
-const PANEL_ORDER = 20
-const PANEL_LABEL = '上下文树'
 
 export interface ContextOsClientService {
   openGlobalTree: () => void
@@ -462,97 +448,11 @@ export function apply(ctx: ClientContextLike): void {
     'dsh-context-os: window-client-bridge',
   )
 
-  const createGlobalTreeBridge = (fallbackSessionId?: string): GlobalTreeBridge => ({
-    getActiveSessionId: () => getActiveSessionId(ctx, fallbackSessionId),
-    listWorkspaceSessions: () => listWorkspaceSessionHints(ctx, fallbackSessionId),
-    subscribe: (listener: () => void) => {
-      const unsubs: Array<() => void> = []
-      const unsubSessions = ctx.sessions?.list?.subscribe?.(listener)
-      if (unsubSessions) unsubs.push(unsubSessions)
-
-      try {
-        const workspaces = getService<WorkspacesServiceLike>(ctx, 'workspaces')
-        const unsubWorkspaces = workspaces?.list?.subscribe?.(listener)
-        if (unsubWorkspaces) unsubs.push(unsubWorkspaces)
-      } catch {
-        // Ignore optional service error
-      }
-
-      return () => {
-        for (const u of unsubs) u()
-      }
-    },
-    openSession: (targetSessionId: string, jumpToPlacementId?: string, targetRevision?: number) => {
-      const jumpPayload: PendingContextJump | undefined = jumpToPlacementId
-        ? {
-            sessionId: targetSessionId,
-            placementId: jumpToPlacementId,
-            ...(targetRevision !== undefined ? { targetRevision } : {}),
-            ts: Date.now(),
-          }
-        : undefined
-
-      // Persist pending jump BEFORE switching session / returning to the conversation main panel
-      // so newly-mounted native ui-chat consumes it deterministically once targetRevision arrives.
-      if (jumpPayload && typeof window !== 'undefined') {
-        ;(window as ContextOsWindow).__DSH_CONTEXT_OS_PENDING_JUMP__ = jumpPayload
-      }
-
-      try {
-        const uiWorkspace = getService<UiWorkspaceLike>(ctx, 'uiWorkspace')
-        uiWorkspace?.openSession?.(targetSessionId)
-      } catch {
-        // Ignore if uiWorkspace is unavailable
-      }
-
-      // Ensure the central main slot returns to the `conversation` panel (activePanelId === null)
-      // even if uiWorkspace was unavailable or skipped panel switching.
-      try {
-        const layout = getService<LayoutLike>(ctx, 'layout')
-        const activePanelId = layout?.panelInfo?.getSnapshot?.()?.activePanelId
-        if (activePanelId !== null) {
-          layout?.selectPanel?.(null)
-        }
-      } catch {
-        // Ignore if layout is unavailable
-      }
-
-      if (jumpPayload && typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('dsh-context-os:jump', {
-            detail: jumpPayload,
-          }),
-        )
-      }
-    },
-  })
-
-  const globalTreeBridge = createGlobalTreeBridge()
-
-  // Register workspace-level Global Context Tree into official root slots:
-  // `main` (keyed, root) + `sidebar.panellist` (list, root), matching ui-schedule / ui-plugin-manager.
-  ctx.slots.inject('main', () =>
-    ctx.slots.register<GlobalContextTreePanelProps>(
-      {
-        name: 'main',
-        key: PANEL_ID,
-        inject: () => ({
-          bridge: globalTreeBridge,
-        }),
-      },
-      GlobalContextTreePanel,
-    ),
-  )
-
-  ctx.slots.inject('sidebar.panellist', () =>
-    ctx.slots.register<ContextTreePanelIconProps>(
-      {
-        name: 'sidebar.panellist',
-        id: PANEL_ID,
-        order: PANEL_ORDER,
-        label: () => PANEL_LABEL,
-      },
-      ContextTreePanelIcon,
-    ),
-  )
+  // Legacy workspace-level Global Context Tree (`main` + `sidebar.panellist` "上下文树")
+  // has been retired: global navigation is consolidated into the federated IntentTree,
+  // while session-level NodeTree lives in the right pane (`dsh-workspace-node-tree`).
+  void getActiveSessionId
+  void listWorkspaceSessionHints
+  void (undefined as PendingContextJump | undefined)
+  void (undefined as WorkspaceSessionHint | undefined)
 }
