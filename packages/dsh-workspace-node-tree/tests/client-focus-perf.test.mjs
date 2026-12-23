@@ -202,3 +202,94 @@ test('86 sessions: cull offscreen SVG atoms and cards, reuse projection while sc
   }
   t.diagnostic(`layout ${layoutMs.toFixed(2)}ms; atom/card roots ${layout.nodes.length} -> ${scene.atoms.length + scene.cards.length}; edges ${layout.edges.length} -> ${scene.edges.length}; 120 culls ${ms.toFixed(2)}ms; 120 projection checks ${(performance.now() - sampleStart).toFixed(2)}ms`)
 })
+
+test('P0 perf guards: streaming characterData & empty mousemove cause 0 commits, wheel zoom avoids double-commit, compositor-only lamp', async t => {
+  // CSS compositor-only lamp & zero backdrop-filter over transforming canvas
+  assert.equal(source.includes('backdrop-filter:'), false, 'must not apply backdrop-filter blur over transforming canvas')
+  assert.ok(source.includes('.dsh-nt-lamp-running::after'), 'running lamp breathing must animate compositor-only ::after pseudo-element')
+  assert.equal(source.includes('characterData: true'), false, 'MutationObserver must not observe characterData during LLM streaming')
+
+  const dom = new JSDOM('<main data-conversation-scroll></main><aside></aside>', { pretendToBeVisual: true, url: 'https://fixture.invalid' })
+  const w = dom.window
+  const { graph, trees } = fixture(40, 1)
+  const frames = new Map()
+  let frame = 0
+  let efpCount = 0
+  let bcrCount = 0
+  const globals = {
+    window: w, document: w.document, localStorage: w.localStorage, MutationObserver: w.MutationObserver,
+    MouseEvent: w.MouseEvent, WheelEvent: w.WheelEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: fn => (frames.set(++frame, fn), frame),
+    cancelAnimationFrame: id => frames.delete(id),
+    fetch: async url => new Response(JSON.stringify(url.includes('session-tree') ? trees.s0 : graph)),
+  }
+  const saved = new Map(Object.keys(globals).map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
+  Object.assign(globalThis, globals)
+  const mount = w.document.querySelector('aside')
+  const scroll = w.document.querySelector('main')
+  const root = createRoot(mount)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    w.close()
+    for (const [key, desc] of saved) if (desc) Object.defineProperty(globalThis, key, desc); else delete globalThis[key]
+  })
+  const rect = (x, y, width, height) => ({ left: x, top: y, width, height, right: x + width, bottom: y + height })
+  w.HTMLElement.prototype.getBoundingClientRect = function () {
+    bcrCount++
+    if (this === scroll) return rect(0, 0, 500, 300)
+    if (this.dataset.placementId) return rect(0, Number(this.dataset.placementId.slice(2)) * 40, 480, 36)
+    return rect(500, 0, 420, 320)
+  }
+  w.document.elementFromPoint = () => {
+    efpCount++
+    return mount.querySelector('.nt-canvas')
+  }
+  scroll.innerHTML = trees.s0.placements.map((p, i) => `<div data-context-block="block-${i}" data-placement-id="${p.id}" data-chat-turn="${p.turn}">${p.title}</div>`).join('')
+  const flush = async (n = 3) => {
+    for (let i = 0; i < n; i++) await act(async () => {
+      const batch = [...frames.values()]; frames.clear()
+      for (const cb of batch) cb(performance.now())
+    })
+  }
+  let commits = 0
+  const { NodeTreeApp } = load()
+  await act(async () => root.render(
+    React.createElement(React.Profiler, { id: 'p0', onRender: () => { commits++ } },
+      React.createElement(NodeTreeApp, { ctx: {}, sessionId: 's0',
+        useSessions: sel => sel({ byId: { s0: { id: 's0', cwd: 'fixture', retainedBy: { mainView: 1 } } } }) }),
+    ),
+  ))
+  await flush(5)
+
+  // 1. 30 streaming characterData mutations -> 0 commits, 0 reflows, 0 elementFromPoint
+  commits = 0; bcrCount = 0; efpCount = 0
+  const textNode = scroll.lastElementChild.firstChild
+  for (let i = 0; i < 30; i++) {
+    await act(async () => { textNode.data += ' tok' })
+    await flush(1)
+  }
+  assert.equal(commits, 0, 'streaming characterData must trigger 0 React commits')
+  assert.equal(bcrCount, 0, 'streaming characterData must trigger 0 getBoundingClientRect calls')
+  assert.equal(efpCount, 0, 'streaming characterData must trigger 0 elementFromPoint calls')
+
+  // 2. 30 empty-canvas mousemove frames -> 0 commits, 0 reflows
+  const canvas = mount.querySelector('.nt-canvas')
+  commits = 0; bcrCount = 0; efpCount = 0
+  for (let i = 0; i < 30; i++) {
+    await act(async () => { canvas.dispatchEvent(new w.MouseEvent('mousemove', { bubbles: true, clientX: 520 + i * 2, clientY: 80 })) })
+    await flush(1)
+  }
+  assert.equal(commits, 0, 'empty-canvas mousemove must trigger 0 React commits')
+  assert.equal(bcrCount, 0, 'cached canvas rect must avoid getBoundingClientRect on mousemove')
+
+  // 3. 15 wheel zoom frames -> <= 15 commits (no double-commit), 0 mid-zoom elementFromPoint, 0 reflows
+  commits = 0; bcrCount = 0; efpCount = 0
+  for (let i = 0; i < 15; i++) {
+    await act(async () => { canvas.dispatchEvent(new w.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: i % 2 ? -30 : 30, clientX: 600, clientY: 160 })) })
+    await flush(1)
+  }
+  assert.ok(commits <= 15, `wheel zoom should commit at most 1x/frame, got ${commits}`)
+  assert.equal(efpCount, 0, 'wheel zoom must not fire elementFromPoint on every cam frame')
+  assert.equal(bcrCount, 0, 'wheel zoom must reuse cached canvas rect')
+})

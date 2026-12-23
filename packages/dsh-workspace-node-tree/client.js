@@ -8191,7 +8191,6 @@ window.__ModuleLoader__.load({
   padding: 7px 10px;
   background: var(--nt-bar-bg);
   border-bottom: 1px solid var(--nt-bar-border);
-  backdrop-filter: blur(10px);
   z-index: 6;
   flex-shrink: 0;
 }
@@ -8574,26 +8573,36 @@ window.__ModuleLoader__.load({
 
 @keyframes dsh-nt-lamp-breathe {
   0%, 100% {
-    background: #2563eb;
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.36), 0 0 7px rgba(37, 99, 235, 0.56);
     transform: scale(1);
+    opacity: 0.72;
   }
   50% {
-    background: #38bdf8;
-    box-shadow: 0 0 0 4.5px rgba(56, 189, 248, 0.18), 0 0 12px rgba(56, 189, 248, 0.78);
-    transform: scale(1.16);
+    transform: scale(2.05);
+    opacity: 0.14;
   }
 }
 
 .dsh-nt-lamp-running {
+  position: relative;
   background: #2563eb !important;
-  box-shadow: 0 0 0 2.5px rgba(56, 189, 248, 0.34), 0 0 8px rgba(37, 99, 235, 0.62);
+  box-shadow: 0 0 0 1.5px rgba(56, 189, 248, 0.36);
+}
+
+.dsh-nt-lamp-running::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.55);
+  pointer-events: none;
+  will-change: transform, opacity;
   animation: dsh-nt-lamp-breathe 2.2s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dsh-nt-lamp-running {
+  .dsh-nt-lamp-running::after {
     animation: none;
+    opacity: 0.4;
   }
 }
 
@@ -9097,7 +9106,6 @@ window.__ModuleLoader__.load({
   border: 1px solid var(--nt-card-border);
   border-radius: 12px;
   box-shadow: var(--nt-shadow);
-  backdrop-filter: blur(12px);
   z-index: 8;
   user-select: text;
 }
@@ -9233,7 +9241,6 @@ window.__ModuleLoader__.load({
   background: var(--nt-card-bg);
   border: 1px solid var(--nt-card-border);
   box-shadow: var(--nt-shadow);
-  backdrop-filter: blur(10px);
   z-index: 7;
 }
 
@@ -9431,7 +9438,8 @@ window.__ModuleLoader__.load({
 
       const browserRunningKey = useSessionsSafe((state) => extractRunningSessionIdsFromStore(state).join('\u0001')) || ''
 
-      const storeWorkspaces = useWorkspacesSafe((state) => (Array.isArray(state?.items) ? state.items : [])) || []
+      const emptyWorkspacesRef = useRef([])
+      const storeWorkspaces = useWorkspacesSafe((state) => (Array.isArray(state?.items) ? state.items : emptyWorkspacesRef.current)) || emptyWorkspacesRef.current
 
       const workspaceMatchBySession = useMemo(() => {
         if (!activeSid || !Array.isArray(storeWorkspaces)) return ''
@@ -9650,8 +9658,11 @@ window.__ModuleLoader__.load({
       const [domLivePlacements, setDomLivePlacements] = useState([])
       const [viewportState, setViewportState] = useState({ visibleItems: [], anchorItem: null, scrollSeq: 0 })
       const [chatHoverTarget, setChatHoverTarget] = useState(null)
-      const [canvasHoverWorld, setCanvasHoverWorld] = useState(null)
       const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 })
+      const canvasRectRef = useRef(null)
+      const canvasHoverWorldRef = useRef(null)
+      const hoverFocusBoxRef = useRef(null)
+      const hoverPtrElRef = useRef(null)
       const lastDocPointerRef = useRef({ x: 0, y: 0, active: false })
       const lastCanvasPointerRef = useRef({ clientX: 0, clientY: 0, inside: false })
       const canvasHoverRafRef = useRef(null)
@@ -10329,50 +10340,83 @@ window.__ModuleLoader__.load({
         }
         document.addEventListener('click', onChatClickCapture, true)
 
+        let mutationViewportTimer = null
+        const scheduleMutationViewportHighlight = (delay = 250) => {
+          if (mutationViewportTimer) return
+          mutationViewportTimer = setTimeout(() => {
+            mutationViewportTimer = null
+            scheduleViewportHighlight()
+          }, delay)
+        }
+
+        const isStructuralChatNode = (node) => {
+          if (!node || node.nodeType !== 1 || isInsideNodeTreePanel(node)) return false
+          return Boolean(
+            node.hasAttribute?.('data-placement-id') ||
+            node.hasAttribute?.('data-chat-turn') ||
+            node.hasAttribute?.('data-message-bubble') ||
+            node.hasAttribute?.('data-context-block') ||
+            node.hasAttribute?.('data-window-placeholder') ||
+            node.querySelector?.('[data-placement-id], [data-chat-turn], [data-message-bubble], [data-context-block], [data-window-placeholder]'),
+          )
+        }
+
         if (typeof MutationObserver !== 'undefined' && document.body) {
           observer = new MutationObserver((mutations) => {
             let relevant = false
+            let structuralRemoved = false
             let expandAttrChanged = false
             for (const m of mutations) {
               const host = m.target?.nodeType === 3 ? m.target.parentElement : m.target
               if (isInsideNodeTreePanel(host)) continue
-              if (host?.closest?.('[data-conversation-scroll]')) {
-                if (m.type !== 'characterData') cachedAnchors = null
-                scheduleViewportHighlight()
-              }
-              if (
-                m.type === 'attributes' &&
-                (m.attributeName === 'aria-expanded' ||
+              if (m.type === 'attributes') {
+                if (
+                  m.attributeName === 'aria-expanded' ||
                   m.attributeName === 'data-open' ||
                   m.attributeName === 'data-turn-process-hidden' ||
                   m.attributeName === 'data-group-expanded-mode' ||
-                  m.attributeName === 'hidden')
-              ) {
-                expandAttrChanged = true
+                  m.attributeName === 'hidden'
+                ) {
+                  expandAttrChanged = true
+                } else if (
+                  m.attributeName === 'data-context-block' ||
+                  m.attributeName === 'data-placement-id' ||
+                  m.attributeName === 'data-window-placeholder' ||
+                  m.attributeName === 'data-chat-turn'
+                ) {
+                  relevant = true
+                }
                 continue
               }
-              if (m.type === 'childList' && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
+              if (m.type === 'childList') {
                 for (const node of m.addedNodes) {
-                  if (!node || node.nodeType !== 1 || isInsideNodeTreePanel(node)) continue
-                  if (
-                    node.hasAttribute?.('data-placement-id') ||
-                    node.hasAttribute?.('data-chat-turn') ||
-                    node.hasAttribute?.('data-message-bubble') ||
-                    node.querySelector?.('[data-placement-id], [data-chat-turn], [data-message-bubble]')
-                  ) {
+                  if (isStructuralChatNode(node)) {
                     relevant = true
                     break
+                  }
+                }
+                if (!relevant && !structuralRemoved && m.removedNodes.length > 0) {
+                  for (const node of m.removedNodes) {
+                    if (isStructuralChatNode(node)) {
+                      structuralRemoved = true
+                      break
+                    }
                   }
                 }
               }
               if (relevant) break
             }
             if (expandAttrChanged) {
+              cachedAnchors = null
               scheduleExpandSync(80)
+              scheduleMutationViewportHighlight(250)
+            } else if (structuralRemoved) {
+              cachedAnchors = null
+              scheduleMutationViewportHighlight(250)
             }
             if (!relevant) return
             cachedAnchors = null
-            scheduleViewportHighlight()
+            scheduleMutationViewportHighlight(250)
             if (liveRefreshTimerRef.current) clearTimeout(liveRefreshTimerRef.current)
             liveRefreshTimerRef.current = setTimeout(() => {
               setDomLivePlacements(scanLiveChatDomPlacements(activeSid))
@@ -10385,7 +10429,6 @@ window.__ModuleLoader__.load({
             childList: true,
             subtree: true,
             attributes: true,
-            characterData: true,
             attributeFilter: ['data-context-block', 'data-placement-id', 'data-window-placeholder', 'data-chat-turn', 'aria-expanded', 'data-open', 'data-turn-process-hidden', 'data-group-expanded-mode', 'hidden'],
           })
         }
@@ -10408,6 +10451,7 @@ window.__ModuleLoader__.load({
           document.removeEventListener('click', onChatClickCapture, true)
           if (scrollRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(scrollRaf)
           if (hoverRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(hoverRaf)
+          if (mutationViewportTimer) clearTimeout(mutationViewportTimer)
           if (observer) observer.disconnect()
           clearTimeout(expandSettleTimer)
           if (expandSyncTimer) clearTimeout(expandSyncTimer)
@@ -10438,6 +10482,9 @@ window.__ModuleLoader__.load({
         if (!el) return
         const measure = () => {
           const r = el.getBoundingClientRect()
+          if (r && r.width > 0 && r.height > 0) {
+            canvasRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height }
+          }
           const w = Math.round(r.width)
           const h = Math.round(r.height)
           if (w > 20 && h > 20) {
@@ -10866,18 +10913,65 @@ window.__ModuleLoader__.load({
         setExpandedWindowGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }))
       }, [])
 
+      const getCachedCanvasRect = useCallback(() => {
+        const cached = canvasRectRef.current
+        if (cached && cached.width > 0 && cached.height > 0) return cached
+        const el = canvasRef.current
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        if (r && r.width > 0 && r.height > 0) {
+          canvasRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height }
+          return canvasRectRef.current
+        }
+        return r
+      }, [])
+
+      const computeViewportPointerAttrs = (left, top, w, bh, isTB, frac = 0.5) => {
+        const clampedFrac = Math.max(0, Math.min(1, Number.isFinite(Number(frac)) ? Number(frac) : 0.5))
+        if (isTB) {
+          const py = top + clampedFrac * bh
+          const tx = left - 4.5
+          return {
+            clampedFrac,
+            points: `${(tx - 4.5).toFixed(1)},${(py - 3.2).toFixed(1)} ${tx.toFixed(1)},${py.toFixed(1)} ${(tx - 4.5).toFixed(1)},${(py + 3.2).toFixed(1)}`,
+          }
+        }
+        const px = left + clampedFrac * w
+        const ty = top + bh + 4.5
+        return {
+          clampedFrac,
+          points: `${(px - 3.4).toFixed(1)},${(ty + 4.5).toFixed(1)} ${(px + 3.4).toFixed(1)},${(ty + 4.5).toFixed(1)} ${px.toFixed(1)},${ty.toFixed(1)}`,
+        }
+      }
+
+      const layoutDirRef = useRef(layoutDir)
+      layoutDirRef.current = layoutDir
+
       const syncCanvasHoverAtClientPoint = useCallback((clientX, clientY, updateHitTarget = false) => {
         const el = canvasRef.current
         if (!el || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return
-        const rect = el.getBoundingClientRect()
+        const rect = getCachedCanvasRect()
         const c = camRef.current
         const zoom = c.zoom || 1
         const wx = (clientX - (rect?.left || 0) - c.x) / zoom
         const wy = (clientY - (rect?.top || 0) - c.y) / zoom
-        setCanvasHoverWorld((prev) => {
-          if (prev && Math.abs(prev.x - wx) < 0.25 && Math.abs(prev.y - wy) < 0.25) return prev
-          return { x: wx, y: wy }
-        })
+        const prev = canvasHoverWorldRef.current
+        if (!prev || Math.abs(prev.x - wx) >= 0.25 || Math.abs(prev.y - wy) >= 0.25) {
+          canvasHoverWorldRef.current = { x: wx, y: wy }
+          // Update Layer-6 proportional triangle pointer directly on the SVG element (0 React commits!)
+          const ptrEl = hoverPtrElRef.current
+          const box = hoverFocusBoxRef.current
+          if (ptrEl && box) {
+            const isTB = layoutDirRef.current === 'tb'
+            const start = isTB ? box.top : box.left
+            const span = isTB ? box.h : box.w
+            const worldCoord = isTB ? wy : wx
+            const frac = span > 0 ? Math.max(0, Math.min(1, (worldCoord - start) / span)) : 0.5
+            const { clampedFrac, points } = computeViewportPointerAttrs(box.left, box.top, box.w, box.h, isTB, frac)
+            ptrEl.setAttribute('points', points)
+            ptrEl.setAttribute('data-vp-ptr-frac', clampedFrac.toFixed(4))
+          }
+        }
         if (updateHitTarget && typeof document !== 'undefined' && typeof document.elementFromPoint === 'function') {
           const hitEl = document.elementFromPoint(clientX, clientY)
           const spineHitEl = hitEl?.closest?.('[data-group-spine-hit]')
@@ -10886,6 +10980,15 @@ window.__ModuleLoader__.load({
           const atomNodeId = atomHitEl?.getAttribute?.('data-node-id') || null
           const nextHoverId = spineNodeId || atomNodeId || null
           setHoveredId((cur) => (cur === nextHoverId ? cur : nextHoverId))
+        }
+      }, [getCachedCanvasRect])
+
+      const onCanvasMouseEnter = useCallback(() => {
+        const el = canvasRef.current
+        if (!el) return
+        const r = el.getBoundingClientRect()
+        if (r && r.width > 0 && r.height > 0) {
+          canvasRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height }
         }
       }, [])
 
@@ -10912,22 +11015,20 @@ window.__ModuleLoader__.load({
           cancelAnimationFrame(canvasHoverRafRef.current)
           canvasHoverRafRef.current = null
         }
+        canvasHoverWorldRef.current = null
+        hoverFocusBoxRef.current = null
         setHoveredId(null)
-        setCanvasHoverWorld(null)
       }, [])
 
-      // Keep right-canvas hover target & proportional triangle synced if zoom/pan/auto-follow moves canvas under a stationary cursor
+      // Keep right-canvas hover target & proportional triangle synced AFTER zoom/pan/auto-follow settles
+      // under a stationary cursor (debounced so wheel zoom never triggers per-frame elementFromPoint double-commits!)
       useEffect(() => {
         if (grabbing || !lastCanvasPointerRef.current.inside) return
-        const sample = () => {
+        const timer = setTimeout(() => {
           const pt = lastCanvasPointerRef.current
           if (pt.inside && !dragRef.current) syncCanvasHoverAtClientPoint(pt.clientX, pt.clientY, true)
-        }
-        const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(sample) : null
-        if (raf == null) sample()
-        return () => {
-          if (raf != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
-        }
+        }, 120)
+        return () => clearTimeout(timer)
       }, [cam, layout, grabbing, syncCanvasHoverAtClientPoint])
 
       // Compose all wheel deltas (including changing anchors), but commit at most one camera
@@ -10980,7 +11081,7 @@ window.__ModuleLoader__.load({
           const rawDelta = e.deltaY || e.deltaX
           if (!rawDelta) return
           const pending = inputRef.current
-          const rect = pending.rect ||= el.getBoundingClientRect()
+          const rect = pending.rect ||= getCachedCanvasRect() || el.getBoundingClientRect()
           const mx = Number.isFinite(e.clientX) ? e.clientX - (rect?.left || 0) : 0
           const my = Number.isFinite(e.clientY) ? e.clientY - (rect?.top || 0) : 0
           const pixels = rawDelta * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1)
@@ -11705,24 +11806,42 @@ window.__ModuleLoader__.load({
         })
       }, [])
 
+      const lineageSetRef = useRef(null)
       const lineageSet = useMemo(() => {
-        if (!hoveredId) return null
-        // Expanded fold-groups have no cap node in parentMap/childrenMap; when hovering their gold spine,
-        // spotlight all visible member atoms + their ancestor session/workspace lineage instead of dimming them!
-        const grpGeom = layout.geometryIndex?.byGroupId?.get(hoveredId)
-        if (grpGeom && Array.isArray(grpGeom.visibleAtomIds) && grpGeom.visibleAtomIds.length > 0) {
-          const ids = new Set([hoveredId])
-          for (const aid of grpGeom.visibleAtomIds) ids.add(aid)
-          // Walk ONLY session-tree ancestors (session capsule -> parent sessions -> workspace root),
-          // NEVER preceding context atoms on the linear rail so BOTH left and right outside atoms dim symmetrically!
-          let cur = grpGeom.spine?.sessionId || grpGeom.semanticNode?.sessionId || null
-          while (cur && !ids.has(cur)) {
-            ids.add(cur)
-            cur = layout.parentMap.get(cur)
+        let next = null
+        if (hoveredId) {
+          // Expanded fold-groups have no cap node in parentMap/childrenMap; when hovering their gold spine,
+          // spotlight all visible member atoms + their ancestor session/workspace lineage instead of dimming them!
+          const grpGeom = layout.geometryIndex?.byGroupId?.get(hoveredId)
+          if (grpGeom && Array.isArray(grpGeom.visibleAtomIds) && grpGeom.visibleAtomIds.length > 0) {
+            const ids = new Set([hoveredId])
+            for (const aid of grpGeom.visibleAtomIds) ids.add(aid)
+            // Walk ONLY session-tree ancestors (session capsule -> parent sessions -> workspace root),
+            // NEVER preceding context atoms on the linear rail so BOTH left and right outside atoms dim symmetrically!
+            let cur = grpGeom.spine?.sessionId || grpGeom.semanticNode?.sessionId || null
+            while (cur && !ids.has(cur)) {
+              ids.add(cur)
+              cur = layout.parentMap.get(cur)
+            }
+            next = ids
+          } else {
+            next = computeLineageSet(hoveredId, layout.parentMap, layout.childrenMap)
           }
-          return ids
         }
-        return computeLineageSet(hoveredId, layout.parentMap, layout.childrenMap)
+        const prev = lineageSetRef.current
+        if (prev === next) return prev
+        if (prev && next && prev.size === next.size) {
+          let same = true
+          for (const v of next) {
+            if (!prev.has(v)) {
+              same = false
+              break
+            }
+          }
+          if (same) return prev
+        }
+        lineageSetRef.current = next
+        return next
       }, [hoveredId, layout.parentMap, layout.childrenMap, layout.geometryIndex])
 
       const selectedNode = detailOpenId
@@ -11786,34 +11905,30 @@ window.__ModuleLoader__.load({
       }
 
       const buildViewportPointer = (left, top, w, bh, isTB, frac = 0.5, source = 'chat') => {
-        const clampedFrac = Math.max(0, Math.min(1, Number.isFinite(Number(frac)) ? Number(frac) : 0.5))
+        const { clampedFrac, points } = computeViewportPointerAttrs(left, top, w, bh, isTB, frac)
         if (isTB) {
-          // TB dark base sits left of railX ([railX - baseH, railX]); keep pointer ▸ cleanly outside left edge
-          const py = top + clampedFrac * bh
-          const tx = left - 4.5
           return h('polygon', {
             key: 'vp-ptr',
+            ref: source === 'canvas' ? hoverPtrElRef : null,
             'data-vp-ptr': '1',
             'data-vp-ptr-dir': 'right',
             'data-vp-ptr-side': 'left',
             'data-vp-ptr-source': source,
             'data-vp-ptr-frac': clampedFrac.toFixed(4),
-            points: `${(tx - 4.5).toFixed(1)},${(py - 3.2).toFixed(1)} ${tx.toFixed(1)},${py.toFixed(1)} ${(tx - 4.5).toFixed(1)},${(py + 3.2).toFixed(1)}`,
+            points,
             fill: 'var(--nt-viewport-hi)',
             pointerEvents: 'none',
           })
         }
-        // LR dark base sits below railY ([railY, railY + baseH]); place pointer ▲ cleanly below dark base pointing up
-        const px = left + clampedFrac * w
-        const ty = top + bh + 4.5
         return h('polygon', {
           key: 'vp-ptr',
+          ref: source === 'canvas' ? hoverPtrElRef : null,
           'data-vp-ptr': '1',
           'data-vp-ptr-dir': 'up',
           'data-vp-ptr-side': 'below',
           'data-vp-ptr-source': source,
           'data-vp-ptr-frac': clampedFrac.toFixed(4),
-          points: `${(px - 3.4).toFixed(1)},${(ty + 4.5).toFixed(1)} ${(px + 3.4).toFixed(1)},${(ty + 4.5).toFixed(1)} ${px.toFixed(1)},${ty.toFixed(1)}`,
+          points,
           fill: 'var(--nt-viewport-hi)',
           pointerEvents: 'none',
         })
@@ -12361,13 +12476,23 @@ window.__ModuleLoader__.load({
         return parts
       }
 
+      // Only trigger atomLayer hover re-render when search dimming or frozen/omitted hover opacity applies;
+      // normal rail atoms use CSS :hover + Layer-6 top outline so scrubbing across atoms keeps atomLayer memoized!
+      const atomHoverOverrideId = useMemo(() => {
+        if (!hoveredId) return null
+        if (hasSearch) return hoveredId
+        const hn = layout.byId.get(hoveredId)
+        if (hn && (hn.isFrozen || hn.isOmitted)) return hoveredId
+        return null
+      }, [hoveredId, hasSearch, layout])
+
       /* ====================================================================
          UNIFIED SVG CONTEXT ATOM RENDERER (ALL CONTEXT BARS IN ONE <svg>)
          ==================================================================== */
       const renderContextAtom = (n) => {
         // Clicking bars in the right canvas must NOT leave a lingering selection outline/highlight.
         const isSelected = false
-        const isHovered = hoveredId === n.id
+        const isHovered = atomHoverOverrideId === n.id
         const isMatch = hasSearch && matchIdSet.has(n.id)
         const isViewportMatch = chatHoveredNodeId === n.id
         const isLineageHi = lineageSet ? lineageSet.has(n.id) : true
@@ -12943,9 +13068,9 @@ window.__ModuleLoader__.load({
           : null)
         if (!n || n.kind === 'window-anchor' || n.kind === 'rail-anchor') return null
 
-        const rect = canvasRef.current ? canvasRef.current.getBoundingClientRect() : null
-        const canvasW = rect?.width || 800
-        const canvasH = rect?.height || 520
+        const rect = canvasRectRef.current
+        const canvasW = rect?.width || canvasSize.width || 800
+        const canvasH = rect?.height || canvasSize.height || 520
         const tipW = 274
         const estTipH = 128
         const focusBox = resolveFocusBoxForId(hoveredId) || {
@@ -13297,7 +13422,7 @@ window.__ModuleLoader__.load({
         cam.zoom,
       ])
       const atomLayer = useMemo(() => h('g', { className: 'nt-layer-atoms' }, scene.atoms.map(renderContextAtom)), [
-        scene, layout, layoutDir, itemGap, dark, hoveredId, chatHoveredNodeId, pulsingNodeId, lineageSet, hasSearch, matchIdSet,
+        scene, layout, layoutDir, itemGap, dark, atomHoverOverrideId, chatHoveredNodeId, pulsingNodeId, lineageSet, hasSearch, matchIdSet,
         activeSid, viewportVisibleNodeIds, jumpToContainerChild, toggleContainerExpand, switchBranchAndJump, jumpToChatForPlacement,
       ])
       const currentWsVal = graph?.workspace || effectiveWorkspace || ''
@@ -13410,6 +13535,7 @@ window.__ModuleLoader__.load({
         h('div', {
           ref: canvasRef,
           className: 'nt-canvas' + (grabbing ? ' grabbing' : ''),
+          onMouseEnter: onCanvasMouseEnter,
           onMouseDown: onCanvasMouseDown,
           onMouseMove: onCanvasMouseMove,
           onMouseLeave: onCanvasMouseLeave,
@@ -13707,13 +13833,15 @@ window.__ModuleLoader__.load({
                 const chatHoverBox = !canvasHoverBox && chatHoveredNodeId ? resolveFocusBoxForId(chatHoveredNodeId) : null
                 const activeHoverBox = canvasHoverBox || chatHoverBox || (readingAnchorNodeId && resolveFocusBoxForId(readingAnchorNodeId))
                 const hoverSource = canvasHoverBox ? 'canvas' : (chatHoverBox ? 'chat' : 'reading')
+                hoverFocusBoxRef.current = hoverSource === 'canvas' ? activeHoverBox : null
                 if (!activeHoverBox) return null
 
                 let ptrFrac = viewportState.anchorItem?.pointerFrac ?? 0.5
-                if (hoverSource === 'canvas' && canvasHoverWorld) {
+                const curHoverWorld = canvasHoverWorldRef.current
+                if (hoverSource === 'canvas' && curHoverWorld) {
                   const start = isTB ? activeHoverBox.top : activeHoverBox.left
                   const span = isTB ? activeHoverBox.h : activeHoverBox.w
-                  const worldCoord = isTB ? canvasHoverWorld.y : canvasHoverWorld.x
+                  const worldCoord = isTB ? curHoverWorld.y : curHoverWorld.x
                   ptrFrac = span > 0 ? Math.max(0, Math.min(1, (worldCoord - start) / span)) : 0.5
                 } else if (hoverSource === 'chat' && chatHoverTarget && Number.isFinite(Number(chatHoverTarget.pointerFrac))) {
                   ptrFrac = Math.max(0, Math.min(1, Number(chatHoverTarget.pointerFrac)))
