@@ -3346,7 +3346,9 @@ window.__ModuleLoader__.load({
             ? buildSessionContextRoots(raw, expanded.placements, expanded.forkMeta || null, subRailBudget)
             : []
         const mountedStubSpan = isMountedSub
-          ? Math.max(28, Math.min(64, Math.round(22 + Math.log2(1 + Math.max(1, Number(raw.messageCount || raw.contextSummary?.placementCount || 4))) * 9)))
+          ? (expanded && ctxRoots.length === 0
+              ? 12
+              : Math.max(18, Math.min(48, Math.round(14 + Math.log2(1 + Math.max(1, Number(raw.messageCount || raw.contextSummary?.placementCount || 2))) * 7))))
           : 0
         const intentTags =
           !isRoot && intentLinksBySession && Array.isArray(intentLinksBySession[raw.id])
@@ -3802,7 +3804,7 @@ window.__ModuleLoader__.load({
                 if (rightEdge > maxAtomX) maxAtomX = rightEdge
               }
             }
-            const realW = Math.max(8, Math.round(maxAtomX - leftX))
+            const realW = Math.max(2, Math.round(maxAtomX - leftX))
             flat.w = realW
             flat.x = leftX + realW / 2
           }
@@ -3972,20 +3974,28 @@ window.__ModuleLoader__.load({
                 lanes[chosen].endX = Math.max(lanes[chosen].endX, item.reserveEndX)
               }
 
-              // Reserve clean vertical band for parent's blue intent chapter bars, then pack compact base-bar swimlanes (~30px/row!)
+              // Reserve clean vertical band for parent's blue intent chapter bars, then pack with 2D X-skyline contour
+              // so one tall subagent with recursive grandchildren NEVER pushes the entire next lane down across the canvas!
               const chapterReserve = hasAnyIntent ? 34 : 12
-              let laneCursorY = Math.max(railBaseBottomY + chapterReserve, bandTopY + s.ownTop + UNIFORM_BAR_HEIGHT + chapterReserve)
+              const baseLaneY = Math.max(railBaseBottomY + chapterReserve, bandTopY + s.ownTop + UNIFORM_BAR_HEIGHT + chapterReserve)
               const mountedBoxBySessionId = new Map()
               const laneGapV = 6
+              const placedRects = []
+              let maxRealizedBottomY = baseLaneY
 
               for (let l = 0; l < lanes.length; l++) {
-                let laneMaxH = 0
                 for (const item of lanes[l].items) {
+                  let itemTopY = baseLaneY
+                  for (const pr of placedRects) {
+                    if (item.childX < pr.end + 10 && item.reserveEndX > pr.start - 10) {
+                      if (pr.bottom + laneGapV > itemTopY) itemTopY = pr.bottom + laneGapV
+                    }
+                  }
                   const nodesBeforeChild = flatNodes.length
-                  const chBandH = assignSessionLR(item.ch, item.childX, laneCursorY, flat.id, depth + 1, { mountedOnParent: true })
-                  if (chBandH > laneMaxH) laneMaxH = chBandH
+                  const chBandH = assignSessionLR(item.ch, item.childX, itemTopY, flat.id, depth + 1, { mountedOnParent: true })
 
                   const childBox = byId.get(item.ch.id)
+                  let realizedEndX = item.reserveEndX
                   if (childBox) {
                     let tailX = childBox.x + childBox.w / 2
                     for (let k = nodesBeforeChild; k < flatNodes.length; k++) {
@@ -3994,6 +4004,7 @@ window.__ModuleLoader__.load({
                         tailX = kn.x + kn.w / 2
                       }
                     }
+                    if (tailX > realizedEndX) realizedEndX = tailX
                     mountedBoxBySessionId.set(item.ch.id, { box: childBox, tailX, item })
                     const fromX = item.spawnAtom ? Math.round(item.spawnAtom.x + item.spawnAtom.w / 2) : railMinX
                     const fromY = item.spawnAtom ? (item.spawnAtom.y + item.spawnAtom.h / 2) : railBaseBottomY
@@ -4040,9 +4051,12 @@ window.__ModuleLoader__.load({
                       intentFlows,
                     })
                   }
+                  const itemBottomY = itemTopY + chBandH
+                  placedRects.push({ start: item.childX, end: realizedEndX, bottom: itemBottomY })
+                  if (itemBottomY + laneGapV > maxRealizedBottomY) maxRealizedBottomY = itemBottomY + laneGapV
                 }
-                laneCursorY += laneMaxH + laneGapV
               }
+              const laneCursorY = maxRealizedBottomY
 
               // Inter-agent communication arcs (parent <-> mounted child & mounted sibling <-> sibling)
               const parentComms = Array.isArray(parentTree?.commEvents) ? parentTree.commEvents : []
@@ -4367,7 +4381,7 @@ window.__ModuleLoader__.load({
                 if (botEdge > maxAtomY) maxAtomY = botEdge
               }
             }
-            const realH = Math.max(8, Math.round(maxAtomY - topY))
+            const realH = Math.max(2, Math.round(maxAtomY - topY))
             flat.h = realH
             flat.y = topY + realH / 2
           }
@@ -4533,18 +4547,25 @@ window.__ModuleLoader__.load({
               }
 
               const chapterReserve = hasAnyIntent ? 34 : 12
-              let laneCursorX = Math.max(bandLeftX + s.ownLeft + chapterReserve, railBaseRightX + chapterReserve)
+              const baseLaneX = Math.max(bandLeftX + s.ownLeft + chapterReserve, railBaseRightX + chapterReserve)
               const mountedBoxBySessionId = new Map()
               const laneGapH = 8
+              const placedRects = []
+              let maxRealizedRightX = baseLaneX
 
               for (let l = 0; l < lanes.length; l++) {
-                let laneMaxW = 0
                 for (const item of lanes[l].items) {
+                  let itemLeftX = baseLaneX
+                  for (const pr of placedRects) {
+                    if (item.childY < pr.end + 10 && item.reserveEndY > pr.start - 10) {
+                      if (pr.right + laneGapH > itemLeftX) itemLeftX = pr.right + laneGapH
+                    }
+                  }
                   const nodesBeforeChild = flatNodes.length
-                  const chBandW = assignSessionTB(item.ch, laneCursorX, item.childY, flat.id, depth + 1, { mountedOnParent: true })
-                  if (chBandW > laneMaxW) laneMaxW = chBandW
+                  const chBandW = assignSessionTB(item.ch, itemLeftX, item.childY, flat.id, depth + 1, { mountedOnParent: true })
 
                   const childBox = byId.get(item.ch.id)
+                  let realizedEndY = item.reserveEndY
                   if (childBox) {
                     let tailY = childBox.y + childBox.h / 2
                     for (let k = nodesBeforeChild; k < flatNodes.length; k++) {
@@ -4553,6 +4574,7 @@ window.__ModuleLoader__.load({
                         tailY = kn.y + kn.h / 2
                       }
                     }
+                    if (tailY > realizedEndY) realizedEndY = tailY
                     mountedBoxBySessionId.set(item.ch.id, { box: childBox, tailY, item })
                     const fromX = item.spawnAtom ? (item.spawnAtom.x + item.spawnAtom.w / 2) : railBaseRightX
                     const fromY = item.spawnAtom ? Math.round(item.spawnAtom.y + item.spawnAtom.h / 2) : railMinY
@@ -4599,9 +4621,12 @@ window.__ModuleLoader__.load({
                       intentFlows,
                     })
                   }
+                  const itemRightX = itemLeftX + chBandW
+                  placedRects.push({ start: item.childY, end: realizedEndY, right: itemRightX })
+                  if (itemRightX + laneGapH > maxRealizedRightX) maxRealizedRightX = itemRightX + laneGapH
                 }
-                laneCursorX += laneMaxW + laneGapH
               }
+              const laneCursorX = maxRealizedRightX
 
               const parentComms = Array.isArray(parentTree?.commEvents) ? parentTree.commEvents : []
               const seenCommKey = new Set()
