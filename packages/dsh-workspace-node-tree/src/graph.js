@@ -1138,10 +1138,36 @@ function extractLineageFromToolCall({ name, argsRaw, resultText, placementId, tu
         targetSessionId: targetSessionId || null,
         preview: cleanSnippet(typeof msgRaw === 'string' ? msgRaw : extractToolResultText(msgRaw), 120),
       },
+      ret: null,
     }
   }
 
-  return { spawn: null, comm: null }
+  if (shortName === 'wait_agent') {
+    const targetRaw = argsObj?.agent || argsObj?.name || argsObj?.id || argsObj?.sessionId || null
+    const targetStr = targetRaw != null ? String(targetRaw).trim() : ''
+    let targetSessionId =
+      (typeof argsObj?.sessionId === 'string' && argsObj.sessionId.trim()) ||
+      (/^(?:session[-_]|[0-9a-f]{8}-[0-9a-f]{4}-)/i.test(targetStr) ? targetStr : null) ||
+      null
+    if (!targetSessionId && resultText) {
+      targetSessionId = extractSessionIdFromTextOrJson(resultText)
+    }
+    return {
+      spawn: null,
+      comm: null,
+      ret: {
+        placementId: placementId || null,
+        turn: Number(turn) || 0,
+        timeMs: Number(timeMs) || 0,
+        source: 'wait_agent',
+        childAgent: targetStr ? cleanSnippet(targetStr, 80) : null,
+        childSessionId: targetSessionId || null,
+        preview: cleanSnippet(typeof resultText === 'string' ? resultText : extractToolResultText(resultText), 120),
+      },
+    }
+  }
+
+  return { spawn: null, comm: null, ret: null }
 }
 
 function markInheritedChildren(children) {
@@ -1290,6 +1316,7 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
   const turnOrder = []
   const turns = new Map()
   const incomingCommRaw = []
+  const incomingReturnRaw = []
 
   const ensureTurn = (turnNum, timeMs = 0) => {
     const t = Number(turnNum) > 0 ? Number(turnNum) : Math.max(1, currentTurn || 1)
@@ -1360,6 +1387,34 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
         timeMs,
       }
       rec.users.push(userObj)
+      // Detect subagent return/message notifications carried inside user-turn delivery text
+      if (text) {
+        const bgFinishRe = /Background subagent\s+([^\s.,:;!?()]+)\s+(finished|failed|stopped|completed)/gi
+        let fm
+        while ((fm = bgFinishRe.exec(text)) !== null) {
+          incomingReturnRaw.push({
+            turn: t,
+            timeMs,
+            source: 'subagent-finish-notice',
+            childAgent: cleanSnippet(fm[1], 80),
+            childSessionId: extractSessionIdFromTextOrJson(text) || null,
+            preview: cleanSnippet(text.slice(fm.index, fm.index + 160), 120),
+          })
+        }
+        const agentMsgRe = /Agent\s+([^\s.,:;!?()]+)\s+sent a message:/gi
+        let am
+        while ((am = agentMsgRe.exec(text)) !== null) {
+          incomingCommRaw.push({
+            turn: t,
+            timeMs,
+            direction: 'in',
+            toolName: 'agent/message',
+            targetAgent: cleanSnippet(am[1], 80),
+            targetSessionId: extractSessionIdFromTextOrJson(text) || null,
+            preview: cleanSnippet(text.slice(am.index, am.index + 160), 120),
+          })
+        }
+      }
       // Start a new segment within the same turn whenever a direct steering user message arrives
       // after previous user/tool/assistant activity so multi-step ACP turns stay 1:1 with chat DOM!
       const curSeg = rec.segments.length ? rec.segments[rec.segments.length - 1] : null
@@ -1439,6 +1494,27 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
         rec.tools.push(resObj)
         getCurrentSegment(rec).tools.push(resObj)
       }
+      continue
+    }
+
+    if (type === 'subagent/end' || type === 'subagent/result' || type === 'agent/end') {
+      const t = Number(d.turn) || currentTurn || 1
+      const childAgent = d.agent || d.name || d.agentName || d.childName || d.from || null
+      const childSid =
+        d.childSessionId ||
+        d.subagentSessionId ||
+        d.fromSessionId ||
+        (typeof d.sessionId === 'string' && d.sessionId !== resolvedSid ? d.sessionId : null) ||
+        null
+      const resContent = d.result ?? d.message ?? d.summary ?? d.closingMessage ?? ''
+      incomingReturnRaw.push({
+        turn: t,
+        timeMs,
+        source: type,
+        childAgent: childAgent ? cleanSnippet(String(childAgent), 80) : null,
+        childSessionId: childSid ? String(childSid) : null,
+        preview: cleanSnippet(typeof resContent === 'string' ? resContent : extractMessageText(resContent), 120),
+      })
       continue
     }
 
@@ -1562,6 +1638,7 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
   const placements = []
   const spawnEvents = []
   const commEvents = []
+  const returnEvents = []
   let prevPlacementId = null
   let autoGroupCount = 0
   let effectiveTokensSum = 0
@@ -1708,6 +1785,7 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
             })
             if (lineage.spawn) spawnEvents.push(lineage.spawn)
             if (lineage.comm) commEvents.push(lineage.comm)
+            if (lineage.ret) returnEvents.push(lineage.ret)
 
             const callTok = toolBatchInput[idx].callTokens
             const callDurMs = allocatedCallDurs[idx]
@@ -2004,6 +2082,35 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
     })
   }
 
+  // Attach subagent return/completion events to nearest parent placement by time/turn
+  for (const ret of incomingReturnRaw) {
+    let matchedPid = null
+    if (placements.length > 0) {
+      if (ret.timeMs > 0) {
+        for (const p of placements) {
+          if (p.createdAt > 0 && p.createdAt <= ret.timeMs) matchedPid = p.id
+          else if (p.createdAt > ret.timeMs) break
+        }
+      }
+      if (!matchedPid && ret.turn > 0) {
+        const byTurn = placements.find((p) => p.turn === ret.turn)
+        if (byTurn) matchedPid = byTurn.id
+      }
+      if (!matchedPid) matchedPid = placements[placements.length - 1].id
+    }
+    returnEvents.push({
+      placementId: matchedPid,
+      turn: ret.turn,
+      timeMs: ret.timeMs,
+      source: ret.source,
+      status: ret.status || 'finished',
+      childName: ret.childAgent,
+      childAgent: ret.childAgent,
+      childSessionId: ret.childSessionId,
+      preview: ret.preview,
+    })
+  }
+
   const forkMeta = applyForkInheritedMetadata(placements, {
     isSeeded,
     createdAtMs,
@@ -2059,6 +2166,7 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
     forkMeta,
     spawnEvents,
     commEvents,
+    returnEvents,
     placements,
     summary,
   }
