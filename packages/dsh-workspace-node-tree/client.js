@@ -9255,7 +9255,6 @@ window.__ModuleLoader__.load({
       expandedTrees = {},
       intentLinks = {},
       direction = 'lr',
-      includeCompleted = false,
     }) {
       const empty = { bands: [], markers: [], atomIntentsByNodeId: new Map() }
       if (!layout || !Array.isArray(layout.nodes) || layout.nodes.length === 0) return empty
@@ -9470,20 +9469,72 @@ window.__ModuleLoader__.load({
 
         if (hitsByIntentId.size === 0) continue
 
-        // Build raw chapter items for this session rail and assign non-overlapping lanes (max 3 lanes)
-        // By default, hide completed/archived intents from persistent rail bands/markers so finished dots don't linger below the rail;
-        // completed intents remain preserved in atomIntentsByNodeId for node hover tooltips.
+        const railMinFlow = Math.min(...atoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
+        const railMaxFlow = Math.max(...atoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
+
+        // Detect intents that already started in earlier placements scrolled before the visible rail window
+        const startedBeforeWindowIds = new Set()
+        if (parentTree && Array.isArray(parentTree.placements) && parentTree.placements.length > 0) {
+          const visiblePidSet = new Set()
+          for (const a of atoms) {
+            const pid = a.kind === 'context' ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || '')
+            if (pid) visiblePidSet.add(pid)
+          }
+          let firstVisibleIdx = -1
+          for (let i = 0; i < parentTree.placements.length; i++) {
+            const pid = resolvePlacementId(parentTree.placements[i])
+            if (pid && visiblePidSet.has(pid)) {
+              firstVisibleIdx = i
+              break
+            }
+          }
+          if (firstVisibleIdx > 0) {
+            const hitIds = [...hitsByIntentId.keys()]
+            for (let i = 0; i < firstVisibleIdx; i++) {
+              const p = parentTree.placements[i]
+              if (!p) continue
+              const pid = resolvePlacementId(p)
+              if (pid && spawnIntentsByPlacementId.has(pid)) {
+                for (const cand of spawnIntentsByPlacementId.get(pid)) {
+                  if (hitsByIntentId.has(cand.meta.nodeId)) startedBeforeWindowIds.add(cand.meta.nodeId)
+                }
+              }
+              const parts = [p.toolName, p.title, p.summary, p.preview, p.compression?.summaryTitle, p.compression?.summaryPreview].filter(Boolean)
+              if (parts.length === 0) continue
+              const txt = parts.join('\n')
+              for (const nid of hitIds) {
+                if (startedBeforeWindowIds.has(nid)) continue
+                const meta = intentMetaById.get(nid)
+                if (txt.includes(nid) || (meta && meta.title.length >= 4 && txt.includes(meta.title))) {
+                  startedBeforeWindowIds.add(nid)
+                }
+              }
+            }
+          }
+        }
+
+        // Build chapter bars for ALL anchored intents (both completed and unfinished) with equal blue-bar presence:
+        // - Completed intents have a closed end cap at their completion step.
+        // - Unfinished intents have NO end cap and fade open (running intents extend to the live tail of the rail).
         const rawItems = []
         for (const entry of hitsByIntentId.values()) {
-          if (!includeCompleted && !isActiveSessionIntentStatus(entry.meta.status)) continue
           const hitAtoms = entry.atoms
           const first = hitAtoms[0]
           const last = hitAtoms[hitAtoms.length - 1]
           const baseRailCoord = isTB
             ? (first.railX ?? (first.x + first.w / 2))
             : (first.railY ?? (first.y - first.h / 2 + (first.valSpan || 0)))
-          const minFlow = Math.min(...hitAtoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
-          const maxFlow = Math.max(...hitAtoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
+          const rawMinFlow = Math.min(...hitAtoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
+          const rawMaxFlow = Math.max(...hitAtoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
+          const isCompleted = !isActiveSessionIntentStatus(entry.meta.status)
+          const isRunning = !isCompleted && (entry.meta.isRunning || String(entry.meta.status || '').toLowerCase() === 'running')
+          const openLead = startedBeforeWindowIds.has(entry.meta.nodeId) && rawMinFlow > railMinFlow + 1
+          const startFlow = openLead ? railMinFlow : rawMinFlow
+          const endFlow = isCompleted
+            ? Math.max(rawMaxFlow, startFlow + 8)
+            : (isRunning
+              ? Math.max(rawMaxFlow, railMaxFlow, startFlow + 14)
+              : Math.max(rawMaxFlow, startFlow + 14))
           const reasonParts = []
           const actions = [...entry.actions]
           const reasons = [...entry.reasons]
@@ -9492,17 +9543,21 @@ window.__ModuleLoader__.load({
           const anchorSummary = `锚定 ${hitAtoms.length} 步${reasonParts.length > 0 ? ` · ${reasonParts.join(' · ')}` : ''}`
 
           rawItems.push({
-            kind: hitAtoms.length >= 2 ? 'band' : 'marker',
+            kind: 'band',
             sessionId: sid,
             nodeId: entry.meta.nodeId,
             title: entry.meta.title,
             status: entry.meta.status,
-            isRunning: entry.meta.isRunning,
+            isRunning,
+            isCompleted,
+            hasEndCap: isCompleted,
+            openTail: !isCompleted,
+            openLead,
             hitCount: hitAtoms.length,
             anchorSummary,
-            minFlow,
-            maxFlow,
-            centerFlow: (minFlow + maxFlow) / 2,
+            minFlow: startFlow,
+            maxFlow: endFlow,
+            centerFlow: (startFlow + endFlow) / 2,
             baseRailCoord,
             atomIds: hitAtoms.map((a) => a.id),
             firstAtom: first,
@@ -9510,25 +9565,23 @@ window.__ModuleLoader__.load({
           })
         }
 
-        // Bands first (longer first), then markers; greedy interval lane packing (max 3 lanes: 0, 1, 2)
+        // Start coordinate ascending, longer spans first on ties; greedy interval lane packing (max 4 lanes)
         rawItems.sort((a, b) => {
-          if (a.kind !== b.kind) return a.kind === 'band' ? -1 : 1
           if (Math.abs(a.minFlow - b.minFlow) > 0.5) return a.minFlow - b.minFlow
           return (b.maxFlow - b.minFlow) - (a.maxFlow - a.minFlow)
         })
 
-        const MAX_LANES = 3
-        const laneEnds = [-Infinity, -Infinity, -Infinity]
+        const MAX_LANES = 4
+        const laneEnds = [-Infinity, -Infinity, -Infinity, -Infinity]
         for (const item of rawItems) {
           let chosenLane = -1
           for (let l = 0; l < MAX_LANES; l++) {
-            if (item.minFlow >= laneEnds[l] + 3) {
+            if (item.minFlow >= laneEnds[l] + 5) {
               chosenLane = l
               break
             }
           }
           if (chosenLane === -1) {
-            // Pick the lane with earliest end when > 3 overlap
             let bestEnd = Infinity
             chosenLane = 0
             for (let l = 0; l < MAX_LANES; l++) {
@@ -9538,25 +9591,27 @@ window.__ModuleLoader__.load({
               }
             }
           }
-          laneEnds[chosenLane] = Math.max(laneEnds[chosenLane], item.maxFlow + (item.kind === 'marker' ? 5 : 0))
+          laneEnds[chosenLane] = Math.max(laneEnds[chosenLane], item.maxFlow + (item.hasEndCap ? 5 : 0))
 
-          const trackOffset = UNIFORM_BAR_HEIGHT + 7.5 + chosenLane * 4.5
+          const trackOffset = UNIFORM_BAR_HEIGHT + 7.5 + chosenLane * 5.2
           const trackCoord = isTB
             ? (item.baseRailCoord - trackOffset)
             : (item.baseRailCoord + trackOffset)
 
+          const spanLen = Math.max(6, item.maxFlow - item.minFlow)
           const placed = {
             ...item,
             lane: chosenLane,
             x: isTB ? trackCoord : item.minFlow,
             y: isTB ? item.minFlow : trackCoord,
-            w: isTB ? 2.6 : Math.max(4, item.maxFlow - item.minFlow),
-            h: isTB ? Math.max(4, item.maxFlow - item.minFlow) : 2.6,
+            w: isTB ? 2.6 : spanLen,
+            h: isTB ? spanLen : 2.6,
             cx: isTB ? trackCoord : item.centerFlow,
             cy: isTB ? item.centerFlow : trackCoord,
+            endX: isTB ? trackCoord : (item.minFlow + spanLen),
+            endY: isTB ? (item.minFlow + spanLen) : trackCoord,
           }
-          if (item.kind === 'band') bands.push(placed)
-          else markers.push(placed)
+          bands.push(placed)
         }
       }
 
@@ -16749,8 +16804,12 @@ window.__ModuleLoader__.load({
 
       const renderIntentChapterTooltip = () => {
         if (!hoveredIntentChapter || grabbing) return null
-        const sx = hoveredIntentChapter.cx * cam.zoom + cam.x
-        const sy = hoveredIntentChapter.cy * cam.zoom + cam.y
+        const sx = Number.isFinite(hoveredIntentChapter.tipX)
+          ? hoveredIntentChapter.tipX
+          : (hoveredIntentChapter.cx * cam.zoom + cam.x)
+        const sy = Number.isFinite(hoveredIntentChapter.tipY)
+          ? hoveredIntentChapter.tipY
+          : (hoveredIntentChapter.cy * cam.zoom + cam.y)
         const canvasW = canvasRectRef.current?.width || canvasSize.width || 600
         const left = Math.max(10, Math.min(canvasW - 268, sx - 110))
         const top = Math.max(10, sy + 14)
@@ -17619,7 +17678,7 @@ window.__ModuleLoader__.load({
             // SINGLE UNIFIED WORLD-COORDINATE CANVAS <svg>:
             // Viewport bands + compression bays + 1px hairline baselines/edges + ALL context atoms + gold group spines
             h('svg', { className: 'nt-canvas-svg', 'data-nt-unified-svg': '1' },
-              scene.groupSpines.length > 0 && h('defs', null,
+              (scene.groupSpines.length > 0 || intentChapterOverlays.bands.length > 0) && h('defs', null,
                 scene.groupSpines.map((spine, idx) => {
                   const gradId = `nt-gold-spine-grad-${svgGradInstanceRef.current}-${idx}-${spine.nestDepth}`
                   const isSpineHi = hoveredId === spine.nodeId
@@ -17643,6 +17702,27 @@ window.__ModuleLoader__.load({
                     h('stop', { offset: '100%', stopColor: stops.end }),
                   )
                 }),
+                // Intent chapter bar gradients (uniform blue; open-ended fade for unfinished, lead-in fade when started off-window)
+                intentChapterOverlays.bands.length > 0 && (() => {
+                  const gid = svgGradInstanceRef.current
+                  const barBlue = dark ? '#60a5fa' : '#2563eb'
+                  const mkGrad = (suffix, x2, y2, stops) => h('linearGradient', {
+                    key: `ic-grad-${suffix}`,
+                    id: `nt-ic-${suffix}-${gid}`,
+                    x1: '0%',
+                    y1: '0%',
+                    x2,
+                    y2,
+                  }, stops.map(([offset, opacity], i) => h('stop', { key: i, offset, stopColor: barBlue, stopOpacity: opacity })))
+                  return [
+                    mkGrad('open-tail-lr', '100%', '0%', [['0%', 1], ['76%', 1], ['100%', 0]]),
+                    mkGrad('open-tail-tb', '0%', '100%', [['0%', 1], ['76%', 1], ['100%', 0]]),
+                    mkGrad('open-lead-lr', '100%', '0%', [['0%', 0], ['14%', 1], ['100%', 1]]),
+                    mkGrad('open-lead-tb', '0%', '100%', [['0%', 0], ['14%', 1], ['100%', 1]]),
+                    mkGrad('open-both-lr', '100%', '0%', [['0%', 0], ['12%', 1], ['78%', 1], ['100%', 0]]),
+                    mkGrad('open-both-tb', '0%', '100%', [['0%', 0], ['12%', 1], ['78%', 1], ['100%', 0]]),
+                  ]
+                })(),
               ),
 
               // Layer 1: Fixed full-lane-height viewport highlight bands (constant cross-axis envelope!)
@@ -17883,28 +17963,47 @@ window.__ModuleLoader__.load({
                 }),
               ),
 
-              // Layer 5.5: Quiet Context-Rail Intent Chapter Bands & Single-Point Markers (outside base band; zero text noise until hover)
-              (intentChapterOverlays.bands.length > 0 || intentChapterOverlays.markers.length > 0) && h('g', {
+              // Layer 5.5: Context-Rail Intent Chapter Bars (uniform blue bars across history; completed has closed end cap, unfinished fades open without end cap)
+              intentChapterOverlays.bands.length > 0 && h('g', {
                 className: 'nt-layer-intent-chapters',
                 'data-nt-intent-chapters': '1',
               },
                 intentChapterOverlays.bands.map((band) => {
                   const isTB = layoutDir === 'tb'
                   const isHov = hoveredIntentChapter?.nodeId === band.nodeId && hoveredIntentChapter?.sessionId === band.sessionId
-                  const color = intentStatusColor(band.status, dark)
+                  const barBlue = dark ? '#60a5fa' : '#2563eb'
+                  const endCapColor = dark ? '#4ade80' : '#16a34a'
+                  const gid = svgGradInstanceRef.current
+                  const dirKey = isTB ? 'tb' : 'lr'
+                  const barFill = band.openTail && band.openLead
+                    ? `url(#nt-ic-open-both-${dirKey}-${gid})`
+                    : (band.openTail
+                      ? `url(#nt-ic-open-tail-${dirKey}-${gid})`
+                      : (band.openLead ? `url(#nt-ic-open-lead-${dirKey}-${gid})` : barBlue))
                   const visX = isTB ? (band.x - 1.3) : band.x
                   const visY = isTB ? band.y : (band.y - 1.3)
                   const visW = isTB ? 2.6 : band.w
                   const visH = isTB ? band.h : 2.6
+                  const updateHoverFromEvent = (e) => {
+                    const rect = canvasRectRef.current
+                    const hasPtr = e && Number.isFinite(e.clientX) && Number.isFinite(e.clientY) && (e.clientX !== 0 || e.clientY !== 0) && rect && rect.width > 0
+                    setHoveredIntentChapter(hasPtr
+                      ? { ...band, tipX: e.clientX - rect.left, tipY: e.clientY - rect.top }
+                      : band)
+                  }
                   return h('g', {
                     key: `ic-band::${band.sessionId}::${band.nodeId}`,
                     className: 'nt-intent-chapter-hit',
                     'data-intent-chapter-band': band.nodeId,
                     'data-intent-session-id': band.sessionId,
                     'data-intent-status': band.status,
+                    'data-intent-completed': band.isCompleted ? '1' : '0',
+                    'data-intent-has-endcap': band.hasEndCap ? '1' : '0',
+                    'data-intent-open-tail': band.openTail ? '1' : '0',
                     'data-intent-lane': String(band.lane),
                     onMouseDown: (e) => e.stopPropagation(),
-                    onMouseEnter: () => setHoveredIntentChapter(band),
+                    onMouseEnter: updateHoverFromEvent,
+                    onMouseMove: updateHoverFromEvent,
                     onMouseLeave: () => setHoveredIntentChapter((cur) => (cur?.nodeId === band.nodeId && cur?.sessionId === band.sessionId ? null : cur)),
                     onClick: (e) => {
                       e.stopPropagation()
@@ -17912,10 +18011,10 @@ window.__ModuleLoader__.load({
                     },
                   },
                     h('rect', {
-                      x: isTB ? visX - 4 : visX,
-                      y: isTB ? visY : visY - 4,
-                      width: isTB ? visW + 8 : visW,
-                      height: isTB ? visH : visH + 8,
+                      x: isTB ? visX - 4.5 : visX - 2,
+                      y: isTB ? visY - 2 : visY - 4.5,
+                      width: isTB ? visW + 9 : visW + (band.hasEndCap ? 8 : 4),
+                      height: isTB ? visH + (band.hasEndCap ? 8 : 4) : visH + 9,
                       fill: 'transparent',
                       stroke: 'none',
                     }),
@@ -17925,45 +18024,19 @@ window.__ModuleLoader__.load({
                       width: visW,
                       height: visH,
                       rx: 1.3,
-                      fill: color,
-                      opacity: isHov ? 1 : 0.62,
+                      fill: barFill,
+                      opacity: isHov ? 1 : 0.78,
                       pointerEvents: 'none',
                     }),
-                  )
-                }),
-                intentChapterOverlays.markers.map((mk) => {
-                  const isHov = hoveredIntentChapter?.nodeId === mk.nodeId && hoveredIntentChapter?.sessionId === mk.sessionId
-                  const color = intentStatusColor(mk.status, dark)
-                  return h('g', {
-                    key: `ic-mk::${mk.sessionId}::${mk.nodeId}`,
-                    className: 'nt-intent-chapter-hit',
-                    'data-intent-chapter-marker': mk.nodeId,
-                    'data-intent-session-id': mk.sessionId,
-                    'data-intent-status': mk.status,
-                    'data-intent-lane': String(mk.lane),
-                    onMouseDown: (e) => e.stopPropagation(),
-                    onMouseEnter: () => setHoveredIntentChapter(mk),
-                    onMouseLeave: () => setHoveredIntentChapter((cur) => (cur?.nodeId === mk.nodeId && cur?.sessionId === mk.sessionId ? null : cur)),
-                    onClick: (e) => {
-                      e.stopPropagation()
-                      dispatchFocusIntentNode(mk.nodeId)
-                    },
-                  },
-                    h('circle', {
-                      cx: mk.cx,
-                      cy: mk.cy,
-                      r: 7,
-                      fill: 'transparent',
-                      stroke: 'none',
-                    }),
-                    h('circle', {
-                      cx: mk.cx,
-                      cy: mk.cy,
-                      r: isHov ? 3.2 : 2.5,
-                      fill: color,
+                    band.hasEndCap && h('circle', {
+                      cx: band.endX,
+                      cy: band.endY,
+                      r: isHov ? 3.2 : 2.6,
+                      fill: endCapColor,
                       stroke: 'var(--nt-bg)',
                       strokeWidth: 0.9,
-                      opacity: isHov ? 1 : 0.78,
+                      opacity: isHov ? 1 : 0.92,
+                      'data-intent-chapter-endcap': band.nodeId,
                       pointerEvents: 'none',
                     }),
                   )

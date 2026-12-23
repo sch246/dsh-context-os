@@ -1855,7 +1855,9 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
   const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   assert.match(clientSrc, /\.nt-intent-chapter-hit\s*\{[^}]*pointer-events:\s*all/s, '.nt-intent-chapter-hit must set pointer-events: all so hover & click work in real browser')
 
-  // Pure function check for both LR and TB directions
+  // Pure function check for both LR and TB directions:
+  // All anchored intents (active & completed) render as equal-presence blue chapter bands:
+  // completed has a closed end cap (hasEndCap=true, openTail=false); unfinished has NO end cap (hasEndCap=false, openTail=true).
   for (const dir of ['lr', 'tb']) {
     const lay = env.helpers.computeTidyTreeLayout(fixture.graphResp, fixture.trees, {}, { direction: dir })
     const chapters = env.helpers.computeIntentChapterOverlays({
@@ -1865,10 +1867,14 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
       intentLinks,
       direction: dir,
     })
-    assert.equal(chapters.bands.length, 1, `${dir}: N-1111aaaa hitting 2 steps must form 1 chapter band`)
-    assert.equal(chapters.bands[0].nodeId, 'N-1111aaaa')
-    assert.equal(chapters.markers.length, 1, `${dir}: spawned subagent intent N-2222bbbb hitting p_2 must form 1 chapter marker`)
-    assert.equal(chapters.markers[0].nodeId, 'N-2222bbbb')
+    assert.equal(chapters.bands.length, 3, `${dir}: all 3 anchored intents (2 active + 1 completed) must render as chapter bands`)
+    assert.equal(chapters.markers.length, 0, `${dir}: no orphan lone dots without bars`)
+    const b1 = chapters.bands.find((b) => b.nodeId === 'N-1111aaaa')
+    const b2 = chapters.bands.find((b) => b.nodeId === 'N-2222bbbb')
+    const b3 = chapters.bands.find((b) => b.nodeId === 'N-9999dddd')
+    assert.ok(b1 && !b1.hasEndCap && b1.openTail, `${dir}: active N-1111aaaa must be open-ended without end cap`)
+    assert.ok(b2 && !b2.hasEndCap && b2.openTail, `${dir}: active subagent N-2222bbbb must be open-ended without end cap`)
+    assert.ok(b3 && b3.isCompleted && b3.hasEndCap && !b3.openTail, `${dir}: completed N-9999dddd must render as a blue band with closed end cap`)
   }
 
   let root = null
@@ -1900,11 +1906,13 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
     })
 
     const bandEl = mount.querySelector('[data-intent-chapter-band="N-1111aaaa"]')
-    const markerEl = mount.querySelector('[data-intent-chapter-marker="N-2222bbbb"]')
-    assert.ok(bandEl, 'chapter band for N-1111aaaa must render on context rail')
-    assert.ok(markerEl, 'chapter marker for subagent-inferred N-2222bbbb must render on parent spawn step')
-    assert.equal(mount.querySelector('[data-intent-chapter-marker="N-9999dddd"]'), null, 'completed accepted intent must NOT linger as persistent rail marker')
-    assert.equal(mount.querySelector('[data-intent-chapter-band="N-9999dddd"]'), null, 'completed accepted intent must NOT linger as persistent rail band')
+    const subBandEl = mount.querySelector('[data-intent-chapter-band="N-2222bbbb"]')
+    const doneBandEl = mount.querySelector('[data-intent-chapter-band="N-9999dddd"]')
+    assert.ok(bandEl && bandEl.getAttribute('data-intent-has-endcap') === '0' && bandEl.getAttribute('data-intent-open-tail') === '1', 'active N-1111aaaa must render open-ended without end cap')
+    assert.ok(subBandEl && subBandEl.getAttribute('data-intent-has-endcap') === '0' && subBandEl.getAttribute('data-intent-open-tail') === '1', 'active N-2222bbbb must render open-ended without end cap')
+    assert.ok(doneBandEl && doneBandEl.getAttribute('data-intent-has-endcap') === '1' && doneBandEl.getAttribute('data-intent-open-tail') === '0', 'completed N-9999dddd must render with closed end cap')
+    assert.ok(mount.querySelector('[data-intent-chapter-endcap="N-9999dddd"]'), 'completed N-9999dddd must render visible end cap')
+    assert.equal(mount.querySelector('[data-intent-chapter-endcap="N-1111aaaa"]'), null, 'active N-1111aaaa must NOT have an end cap')
 
     // Hover chapter band -> shows compact tooltip with title & status
     await ReactMod.act(async () => {
@@ -1914,15 +1922,15 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
     const chapterTip = mount.querySelector('[data-intent-chapter-tooltip="N-1111aaaa"]')
     assert.ok(chapterTip && chapterTip.textContent.includes('核心章节重构') && chapterTip.textContent.includes('点击跳至意图树'))
 
-    // Click chapter band & marker -> dispatches dsh:intent-tree:focus-node
+    // Click chapter bands -> dispatches dsh:intent-tree:focus-node
     await ReactMod.act(async () => {
       bandEl.dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
-      markerEl.dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
+      doneBandEl.dispatchEvent(new env.w.MouseEvent('click', { bubbles: true }))
       await new Promise((r) => setTimeout(r, 20))
     })
     assert.equal(focusEvents.length, 2)
     assert.deepEqual(focusEvents[0], { workspace: fixture.ws, nodeId: 'N-1111aaaa', source: 'node-tree' })
-    assert.deepEqual(focusEvents[1], { workspace: fixture.ws, nodeId: 'N-2222bbbb', source: 'node-tree' })
+    assert.deepEqual(focusEvents[1], { workspace: fixture.ws, nodeId: 'N-9999dddd', source: 'node-tree' })
 
     // Hovering parent spawn atom p_2 itself shows compact intent tag in tooltip footer
     const p2El = mount.querySelector('[data-node-id="ctx::s-main::p_2"]')
