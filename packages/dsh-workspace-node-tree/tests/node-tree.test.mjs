@@ -4846,15 +4846,21 @@ test('25. Turn-58 fixes: expanded fold-group spine focus never throws ReferenceE
       await new Promise((r) => setTimeout(r, 60))
     })
 
-    // Click the collapsed fold group block -> expands into gold spine AND sets selectedId = spine.nodeId!
+    // Single-click selects the collapsed fold group block without expanding; double-click expands into gold spine!
     const foldEl = mountEl.querySelector('[data-group-block="1"]')
     assert.ok(foldEl, 'collapsed 24-item fold group block must render')
     await ReactMod.act(async () => {
       foldEl.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    assert.equal(mountEl.querySelector('[data-group-spine-hit]'), null, 'single-click on fold block must select only without expanding')
+    assert.ok(mountEl.querySelector('[data-selection-frame="1"]'), 'single-click on fold block must render crisp selection frame')
+    await ReactMod.act(async () => {
+      foldEl.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }))
       await new Promise((r) => setTimeout(r, 40))
     })
     const spineHit = mountEl.querySelector('[data-group-spine-hit]')
-    assert.ok(spineHit, 'clicking in-viewport fold block must expand into gold spine without crashing!')
+    assert.ok(spineHit, 'double-clicking in-viewport fold block must expand into gold spine without crashing!')
 
     // Hover the expanded gold spine -> triggers resolveFocusBoxForId(spine.nodeId) + Layer 6 frame & triangle!
     await ReactMod.act(async () => {
@@ -4862,7 +4868,7 @@ test('25. Turn-58 fixes: expanded fold-group spine focus never throws ReferenceE
       await new Promise((r) => setTimeout(r, 20))
     })
     assert.ok(mountEl.querySelector('[data-hover-frame="1"]'), 'expanded spine focus frame must render cleanly without ReferenceError')
-    assert.equal(mountEl.querySelector('[data-selected-ring="1"]'), null, 'clicking must never leave a persistent data-selected-ring behind')
+    assert.equal(mountEl.querySelector('[data-selected-ring="1"]'), null, 'must never leave legacy blue data-selected-ring behind')
 
     // Switch to TB mode -> session capsule becomes vertical (CJK upright + English rotated)!
     const dirBtn = Array.from(mountEl.querySelectorAll('button')).find((b) => b.title === '切换布局方向')

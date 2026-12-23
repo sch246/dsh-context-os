@@ -1414,6 +1414,8 @@ window.__ModuleLoader__.load({
         ancestorChain = [],
         slotPath = [],
         isOwnerOnBranchPath = true,
+        childPath = [],
+        fallbackIndex = 0,
       ) {
         const key = ch.key || `${parentTreeId}/${ch.slotId || ch.position || 0}`
         const cid = `cchild::${sessionId}::${key}`
@@ -1425,6 +1427,10 @@ window.__ModuleLoader__.load({
         const isFrozen = Boolean(isFrozenContext || ch.frozen || ch.slotRole === 'frozen')
         const isMat = Boolean(isParentMaterialized && !isFrozen)
         const curSlotPath = ch.slotId ? [...slotPath, String(ch.slotId)] : [...slotPath]
+        const stepIndex = Number.isInteger(Number(ch.position)) ? Number(ch.position) : fallbackIndex
+        const stepNodeId = ch.nodeId != null ? String(ch.nodeId) : ''
+        const childStepRef = stepNodeId ? { index: stepIndex, expectedNodeId: stepNodeId } : null
+        const curChildPath = childStepRef ? [...childPath, childStepRef] : [...childPath]
         const ownerPlacementId = ownerPlacement ? resolvePlacementId(ownerPlacement) : ''
         const occurrenceKey =
           ch.occurrenceKey ||
@@ -1461,7 +1467,8 @@ window.__ModuleLoader__.load({
                 needsFrozenReveal: false,
               },
             ]
-            for (const sub of ch.children) {
+            for (let subIdx = 0; subIdx < ch.children.length; subIdx++) {
+              const sub = ch.children[subIdx]
               if (!sub) continue
               if (sub.frozen || sub.slotRole === 'frozen') {
                 frozenChildren.push(
@@ -1477,6 +1484,8 @@ window.__ModuleLoader__.load({
                     frozenAncestor,
                     curSlotPath,
                     isOwnerOnBranchPath,
+                    curChildPath,
+                    subIdx,
                   ),
                 )
               } else if (sub.slotRole !== 'summary') {
@@ -1493,6 +1502,8 @@ window.__ModuleLoader__.load({
                     retainedAncestor,
                     curSlotPath,
                     isOwnerOnBranchPath,
+                    curChildPath,
+                    subIdx,
                   ),
                 )
               }
@@ -1509,7 +1520,8 @@ window.__ModuleLoader__.load({
                 needsFrozenReveal: false,
               },
             ]
-            for (const sub of ch.children) {
+            for (let subIdx = 0; subIdx < ch.children.length; subIdx++) {
+              const sub = ch.children[subIdx]
               if (!sub) continue
               semanticChildren.push(
                 buildContainerChildUnit(
@@ -1524,6 +1536,8 @@ window.__ModuleLoader__.load({
                   groupAncestor,
                   curSlotPath,
                   isOwnerOnBranchPath,
+                  curChildPath,
+                  subIdx,
                 ),
               )
             }
@@ -1540,6 +1554,10 @@ window.__ModuleLoader__.load({
           ownerPlacementId,
           ownerPlacement,
           slotPath: curSlotPath,
+          parentSlotPath: [...slotPath],
+          childStepRef,
+          childPath: curChildPath,
+          parentChildPath: [...childPath],
           ancestorChain,
           isOnBranchPath: isOwnerOnBranchPath,
           title: ch.title || ch.kind || ch.nodeId || cid,
@@ -1691,7 +1709,8 @@ window.__ModuleLoader__.load({
                   needsFrozenReveal: false,
                 },
               ]
-              for (const ch of p.containerChildren) {
+              for (let chIdx = 0; chIdx < p.containerChildren.length; chIdx++) {
+                const ch = p.containerChildren[chIdx]
                 if (!ch) continue
                 if (ch.frozen || ch.slotRole === 'frozen') {
                   frozenChildren.push(
@@ -1707,6 +1726,8 @@ window.__ModuleLoader__.load({
                       rootFrozenAnc,
                       [],
                       isOnBranch,
+                      [],
+                      chIdx,
                     ),
                   )
                 } else if (ch.slotRole !== 'summary') {
@@ -1723,6 +1744,8 @@ window.__ModuleLoader__.load({
                       rootRetainedAnc,
                       [],
                       isOnBranch,
+                      [],
+                      chIdx,
                     ),
                   )
                 }
@@ -1738,7 +1761,8 @@ window.__ModuleLoader__.load({
                   needsFrozenReveal: false,
                 },
               ]
-              for (const ch of p.containerChildren) {
+              for (let chIdx = 0; chIdx < p.containerChildren.length; chIdx++) {
+                const ch = p.containerChildren[chIdx]
                 if (!ch) continue
                 semanticChildren.push(
                   buildContainerChildUnit(
@@ -1753,6 +1777,8 @@ window.__ModuleLoader__.load({
                     rootGroupAnc,
                     [],
                     isOnBranch,
+                    [],
+                    chIdx,
                   ),
                 )
               }
@@ -7660,6 +7686,7 @@ window.__ModuleLoader__.load({
 
     function computeHoverLineageOverlay({
       hoveredSessionId,
+      locked = false,
       layout,
       graph,
       treeCache = {},
@@ -7695,6 +7722,12 @@ window.__ModuleLoader__.load({
       const viewportPortals = []
       const seenViewportPortalIds = new Set()
 
+      const findPlacementInTree = (tree, pid) => {
+        if (!tree || !pid || !Array.isArray(tree.placements)) return null
+        const target = String(pid)
+        return tree.placements.find((p) => p && resolvePlacementId(p) === target) || null
+      }
+
       const maybeAddViewportPortal = (peerNode, relation, label) => {
         if (!peerNode || !sceneView || seenViewportPortalIds.has(`${relation}:${peerNode.id}`)) return
         const offTop = peerNode.y + peerNode.h / 2 < sceneView.minY + 12
@@ -7723,6 +7756,7 @@ window.__ModuleLoader__.load({
       if ((isSpawn || isFork) && parentNode) {
         let matchedPlacementId = null
         let matchedTurn = null
+        let matchedEvent = null
         const spawnEvents = Array.isArray(parentTree?.spawnEvents) ? parentTree.spawnEvents : []
         const parentPlacements = Array.isArray(parentTree?.placements) ? parentTree.placements : []
 
@@ -7734,6 +7768,7 @@ window.__ModuleLoader__.load({
           if (chosenEv?.placementId) {
             matchedPlacementId = chosenEv.placementId
             matchedTurn = chosenEv.turn || null
+            matchedEvent = chosenEv
           } else if (parentPlacements.length > 0 && childCreatedMs > 0) {
             let best = null
             for (const p of parentPlacements) {
@@ -7760,6 +7795,7 @@ window.__ModuleLoader__.load({
           if (chosenEv?.placementId) {
             matchedPlacementId = chosenEv.placementId
             matchedTurn = chosenEv.turn || null
+            matchedEvent = chosenEv
           } else if (parentPlacements.length > 0 && childCreatedMs > 0) {
             let best = null
             for (const p of parentPlacements) {
@@ -7772,6 +7808,9 @@ window.__ModuleLoader__.load({
             }
           }
         }
+
+        const anchorPlacement = matchedPlacementId ? findPlacementInTree(parentTree, matchedPlacementId) : null
+        if (matchedTurn == null && anchorPlacement?.turn != null) matchedTurn = anchorPlacement.turn
 
         const resolvedParentPt = matchedPlacementId
           ? resolvePlacementPointOnLayout(parentId, matchedPlacementId, layout, direction)
@@ -7801,6 +7840,7 @@ window.__ModuleLoader__.load({
             parentSessionId: parentId,
             childSessionId: hoveredNode.id,
             targetPlacementId: matchedPlacementId,
+            targetPlacement: anchorPlacement,
             groupKey: resolvedParentPt.plan.groupKey,
             targetAtomIndex: resolvedParentPt.atomIndex,
             revealOffset: computeRevealOffsetForAtomIndex(resolvedParentPt.plan, resolvedParentPt.atomIndex),
@@ -7860,12 +7900,33 @@ window.__ModuleLoader__.load({
           }
         }
 
+        const anchorTitle =
+          anchorPlacement?.title ||
+          matchedEvent?.description ||
+          matchedEvent?.childName ||
+          (matchedTurn ? `第 ${matchedTurn} 轮` : (parentNode.title || parentId))
+        const anchorKind = anchorPlacement?.kind || anchorPlacement?.containerKind || (isFork ? 'fork' : 'spawn')
+        const anchorTimeMs = Number(anchorPlacement?.createdAt || matchedEvent?.timeMs || childCreatedMs || 0) || 0
+        const anchorPreview = anchorPlacement?.summary || matchedEvent?.description || ''
+        const stepTag = matchedTurn
+          ? `T${matchedTurn}`
+          : (matchedPlacementId ? shortText(String(matchedPlacementId), 10) : '')
+
         lineageConnector = {
           kind: isFork ? 'fork' : 'spawn',
           parentSessionId: parentId,
+          parentTitle: parentNode.agentName || parentNode.title || parentId,
           childSessionId: hoveredNode.id,
           placementId: matchedPlacementId,
+          turn: matchedTurn,
+          stepTag,
           anchorType,
+          anchorTitle,
+          anchorKind,
+          anchorTimeMs,
+          anchorPreview,
+          anchorPlacement,
+          railPortal,
           fromX,
           fromY,
           toX,
@@ -7893,7 +7954,7 @@ window.__ModuleLoader__.load({
       const commArcs = []
       const seenCommKeys = new Set()
 
-      const pushCommArc = ({ dir, fromSid, fromPid, toSid, toPid, peerNode, preview }) => {
+      const pushCommArc = ({ dir, fromSid, fromPid, toSid, toPid, peerNode, preview, timeMs }) => {
         if (!peerNode) return
         const dedupeKey = `${dir}:${fromSid}:${fromPid || ''}:${toSid}:${toPid || ''}`
         if (seenCommKeys.has(dedupeKey)) return
@@ -7920,13 +7981,42 @@ window.__ModuleLoader__.load({
 
         const peerLabel = shortText(peerNode.agentName || peerNode.label || peerNode.title || peerNode.id, 14)
         const badgeText = dir === 'out' ? `↗ 发给 ${peerLabel}` : `↙ 来自 ${peerLabel}`
+        const anchorSessionId = fromPid ? fromSid : (toPid ? toSid : peerNode.id)
+        const anchorPlacementId = fromPid || toPid || null
+        const anchorTree = treeCache?.[anchorSessionId] || null
+        const anchorPlacement = anchorPlacementId ? findPlacementInTree(anchorTree, anchorPlacementId) : null
+        const anchorPt = fromPid ? fromPt : toPt
+        const anchorX = fromPid ? x1 : (toPid ? x2 : mx)
+        const anchorY = fromPid ? y1 : (toPid ? y2 : my)
+        const hiddenPortal = anchorPt?.found === 'hidden' && anchorPt.plan
+          ? {
+              parentSessionId: anchorSessionId,
+              targetPlacementId: anchorPlacementId,
+              groupKey: anchorPt.plan.groupKey,
+              targetAtomIndex: anchorPt.atomIndex,
+              revealOffset: computeRevealOffsetForAtomIndex(anchorPt.plan, anchorPt.atomIndex),
+              maxOffset: anchorPt.plan.maxOffset,
+            }
+          : null
 
         commArcs.push({
           id: `comm::${dedupeKey}`,
           direction: dir,
           fromSessionId: fromSid,
+          fromPlacementId: fromPid || null,
           toSessionId: toSid,
+          toPlacementId: toPid || null,
           peerSessionId: peerNode.id,
+          peerLabel,
+          anchorSessionId,
+          anchorPlacementId,
+          anchorPlacement,
+          anchorX,
+          anchorY,
+          anchorTitle: anchorPlacement?.title || badgeText,
+          anchorKind: anchorPlacement?.kind || 'tool-call',
+          anchorTimeMs: Number(anchorPlacement?.createdAt || timeMs || 0) || 0,
+          hiddenPortal,
           fromX: x1,
           fromY: y1,
           toX: x2,
@@ -7935,7 +8025,7 @@ window.__ModuleLoader__.load({
           badgeY: (y1 + 2 * ctrlY + y2) / 4,
           pathD: `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`,
           badgeText,
-          preview: preview || '',
+          preview: preview || anchorPlacement?.summary || '',
         })
 
         const peerInLayout = layout.byId.get(peerNode.id)
@@ -7962,6 +8052,7 @@ window.__ModuleLoader__.load({
             toPid: ev.placementId,
             peerNode: peer,
             preview: ev.preview,
+            timeMs: ev.timeMs,
           })
         } else {
           pushCommArc({
@@ -7972,6 +8063,7 @@ window.__ModuleLoader__.load({
             toPid: null,
             peerNode: peer,
             preview: ev.preview,
+            timeMs: ev.timeMs,
           })
         }
       }
@@ -7996,6 +8088,7 @@ window.__ModuleLoader__.load({
               toPid: null,
               peerNode: otherNode,
               preview: ev.preview,
+              timeMs: ev.timeMs,
             })
           }
         }
@@ -8007,10 +8100,338 @@ window.__ModuleLoader__.load({
 
       return {
         hoveredSessionId,
+        locked: Boolean(locked),
         lineageConnector,
         railPortal,
         commArcs,
         viewportPortals,
+      }
+    }
+
+    function isSessionContextEditable(tree, sessionNode = null) {
+      if (!tree || typeof tree !== 'object') return false
+      if (sessionNode?.isAcp === true || sessionNode?.readOnly === true || sessionNode?.driver === 'acp') {
+        return false
+      }
+      if (tree.readOnly === true || tree.isAcp === true || tree.driver === 'acp') return false
+      return tree.source === 'context-sqlite' || tree.editable === true
+    }
+
+    function resolveSelectableNodeById(layout, id) {
+      if (!layout || !id) return null
+      return layout.byId?.get(id) || layout.semanticById?.get(id) || null
+    }
+
+    function computeLinearSelectableRange(layout, expandedTrees, anchorId, targetId, direction = 'lr') {
+      if (!targetId) return []
+      if (!anchorId || anchorId === targetId) return [targetId]
+      const anchor = resolveSelectableNodeById(layout, anchorId)
+      const target = resolveSelectableNodeById(layout, targetId)
+      if (!anchor || !target) return [targetId]
+      const isCtxLike = (n) => n && (n.kind === 'context' || n.kind === 'container-child')
+      if (!isCtxLike(anchor) || !isCtxLike(target)) return [targetId]
+      if (!anchor.sessionId || anchor.sessionId !== target.sessionId) return [targetId]
+
+      const sid = anchor.sessionId
+      // Case 1: Both are top-level placements on the same session rail (crosses expanded groups/compressions cleanly)
+      if (anchor.kind === 'context' && target.kind === 'context') {
+        const mat = layout.materializationsBySession?.[sid]
+        const tree = expandedTrees?.[sid]
+        const placements = Array.isArray(tree?.placements) ? tree.placements : []
+        let orderedTopIds = []
+        if (Array.isArray(mat?.branchPathIds) && mat.branchPathIds.length > 0) {
+          orderedTopIds = mat.branchPathIds.map((pid) => `ctx::${sid}::${pid}`)
+        } else if (placements.length > 0) {
+          orderedTopIds = placements.map((p) => `ctx::${sid}::${resolvePlacementId(p)}`)
+        }
+        const iA = orderedTopIds.indexOf(anchorId)
+        const iT = orderedTopIds.indexOf(targetId)
+        if (iA >= 0 && iT >= 0) {
+          const lo = Math.min(iA, iT)
+          const hi = Math.max(iA, iT)
+          return orderedTopIds.slice(lo, hi + 1)
+        }
+      }
+
+      // Case 2: Both are direct siblings inside the exact same container (enables nested group/delete ops)
+      if (anchor.kind === 'container-child' && target.kind === 'container-child') {
+        const sameOwner = anchor.ownerPlacementId && anchor.ownerPlacementId === target.ownerPlacementId
+        const pSlotA = Array.isArray(anchor.parentSlotPath) ? anchor.parentSlotPath.join('/') : ''
+        const pSlotT = Array.isArray(target.parentSlotPath) ? target.parentSlotPath.join('/') : ''
+        if (sameOwner && pSlotA === pSlotT) {
+          const isTB = direction === 'tb'
+          const sibs = []
+          const seen = new Set()
+          const pushSib = (n) => {
+            if (!n || seen.has(n.id) || n.kind !== 'container-child' || n.sessionId !== sid) return
+            if (n.ownerPlacementId !== anchor.ownerPlacementId) return
+            const ps = Array.isArray(n.parentSlotPath) ? n.parentSlotPath.join('/') : ''
+            if (ps !== pSlotA) return
+            seen.add(n.id)
+            sibs.push(n)
+          }
+          for (const n of (layout.nodes || [])) pushSib(n)
+          if (layout.semanticById) {
+            for (const n of layout.semanticById.values()) pushSib(n)
+          }
+          sibs.sort((a, b) => {
+            const pa = Number(a.item?.position)
+            const pb = Number(b.item?.position)
+            if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) return pa - pb
+            const ca = isTB ? (a.y || 0) : (a.x || 0)
+            const cb = isTB ? (b.y || 0) : (b.x || 0)
+            return ca - cb
+          })
+          const ids = sibs.map((s) => s.id)
+          const iA = ids.indexOf(anchorId)
+          const iT = ids.indexOf(targetId)
+          if (iA >= 0 && iT >= 0) {
+            const lo = Math.min(iA, iT)
+            const hi = Math.max(iA, iT)
+            return ids.slice(lo, hi + 1)
+          }
+        }
+      }
+
+      // Case 3: Cross-group / cross-compression visual flow selection along the same session rail
+      const isTB = direction === 'tb'
+      const visibleAtoms = (layout.nodes || [])
+        .filter((n) => n && n.sessionId === sid && (n.kind === 'context' || n.kind === 'container-child'))
+        .sort((a, b) => {
+          const ca = isTB ? (a.y || 0) : (a.x || 0)
+          const cb = isTB ? (b.y || 0) : (b.x || 0)
+          if (ca !== cb) return ca - cb
+          return String(a.id).localeCompare(String(b.id))
+        })
+      const visibleIds = visibleAtoms.map((n) => n.id)
+      const resolveSpan = (id) => {
+        const directIdx = visibleIds.indexOf(id)
+        if (directIdx >= 0) return [directIdx, directIdx]
+        const geom = layout.geometryIndex?.byGroupId?.get(id)
+        if (geom && Array.isArray(geom.visibleAtomIds) && geom.visibleAtomIds.length > 0) {
+          let lo = Infinity
+          let hi = -1
+          for (const aid of geom.visibleAtomIds) {
+            const idx = visibleIds.indexOf(aid)
+            if (idx >= 0) {
+              if (idx < lo) lo = idx
+              if (idx > hi) hi = idx
+            }
+          }
+          if (lo <= hi) return [lo, hi]
+        }
+        return null
+      }
+      const spanA = resolveSpan(anchorId)
+      const spanT = resolveSpan(targetId)
+      if (!spanA || !spanT) return [targetId]
+      const lo = Math.min(spanA[0], spanT[0])
+      const hi = Math.max(spanA[1], spanT[1])
+      return visibleIds.slice(lo, hi + 1)
+    }
+
+    function analyzeNodeSelection(selectedIds, layout, expandedTrees, graph) {
+      if (!Array.isArray(selectedIds) || selectedIds.length === 0 || !layout) {
+        return { mode: 'none', count: 0, items: [] }
+      }
+      const resolved = []
+      const seen = new Set()
+      for (const id of selectedIds) {
+        if (!id || seen.has(id)) continue
+        const n = resolveSelectableNodeById(layout, id)
+        if (!n) continue
+        seen.add(id)
+        resolved.push(n)
+      }
+      if (resolved.length === 0) return { mode: 'none', count: 0, items: [] }
+
+      if (resolved.length === 1 && resolved[0].kind === 'session') {
+        const sess = resolved[0]
+        const tree = expandedTrees?.[sess.id] || null
+        return {
+          mode: 'session',
+          count: 1,
+          sessionId: sess.id,
+          sessionNode: sess,
+          tree,
+          editable: tree ? isSessionContextEditable(tree, sess) : !(sess.isAcp || sess.readOnly || sess.driver === 'acp'),
+          items: resolved,
+        }
+      }
+
+      if (resolved.length === 1 && resolved[0].kind === 'workspace') {
+        return { mode: 'workspace', count: 1, items: resolved }
+      }
+
+      const ctxItems = resolved.filter((n) => n.kind === 'context' || n.kind === 'container-child')
+      if (ctxItems.length === 0) return { mode: 'none', count: 0, items: [] }
+
+      const sessionId = ctxItems[0].sessionId
+      const sameSessionItems = ctxItems.filter((n) => n.sessionId === sessionId)
+      const tree = expandedTrees?.[sessionId] || null
+      const sessionNode = layout.byId?.get(sessionId) || (graph?.nodes || []).find((n) => n && n.id === sessionId) || null
+      const sessionEditable = isSessionContextEditable(tree, sessionNode)
+
+      const mat = layout.materializationsBySession?.[sessionId]
+      const branchOrder = Array.isArray(mat?.branchPathIds) ? mat.branchPathIds : []
+      const branchPos = new Map(branchOrder.map((pid, idx) => [String(pid), idx]))
+
+      const allTopLevel = sameSessionItems.every((n) => n.kind === 'context' && isRealContextOsPlacementId(resolvePlacementId(n.placement)))
+      let orderedTopItems = []
+      let topPlacementIds = []
+      let topContiguous = false
+      if (allTopLevel) {
+        orderedTopItems = [...sameSessionItems].sort((a, b) => {
+          const pa = branchPos.get(resolvePlacementId(a.placement))
+          const pb = branchPos.get(resolvePlacementId(b.placement))
+          if (pa != null && pb != null && pa !== pb) return pa - pb
+          return (a.x || 0) - (b.x || 0)
+        })
+        topPlacementIds = orderedTopItems.map((n) => resolvePlacementId(n.placement))
+        if (topPlacementIds.length >= 2 && topPlacementIds.every((pid) => branchPos.has(pid))) {
+          const indices = topPlacementIds.map((pid) => branchPos.get(pid))
+          topContiguous = indices[indices.length - 1] - indices[0] === indices.length - 1
+        } else if (topPlacementIds.length === 1) {
+          topContiguous = true
+        }
+      }
+
+      const allNested = sameSessionItems.every(
+        (n) =>
+          n.kind === 'container-child' &&
+          isRealContextOsPlacementId(n.ownerPlacementId) &&
+          n.childStepRef &&
+          n.childStepRef.expectedNodeId,
+      )
+      let sameContainerGroup = false
+      let nestedOwnerPlacementId = ''
+      let nestedContainerPath = []
+      let nestedChildSteps = []
+      let nestedContiguous = false
+      if (allNested) {
+        const firstOwner = sameSessionItems[0].ownerPlacementId
+        const firstParentKey = JSON.stringify(sameSessionItems[0].parentChildPath || [])
+        sameContainerGroup = sameSessionItems.every(
+          (n) => n.ownerPlacementId === firstOwner && JSON.stringify(n.parentChildPath || []) === firstParentKey,
+        )
+        if (sameContainerGroup) {
+          nestedOwnerPlacementId = firstOwner
+          nestedContainerPath = sameSessionItems[0].parentChildPath || []
+          const sortedNested = [...sameSessionItems].sort((a, b) => (a.childStepRef.index - b.childStepRef.index))
+          nestedChildSteps = sortedNested.map((n) => n.childStepRef)
+          if (nestedChildSteps.length >= 2) {
+            nestedContiguous = nestedChildSteps[nestedChildSteps.length - 1].index - nestedChildSteps[0].index === nestedChildSteps.length - 1
+          } else if (nestedChildSteps.length === 1) {
+            nestedContiguous = true
+          }
+        }
+      }
+
+      const hasRealIds = sameSessionItems.every((n) =>
+        n.kind === 'context'
+          ? isRealContextOsPlacementId(resolvePlacementId(n.placement))
+          : isRealContextOsPlacementId(n.ownerPlacementId),
+      )
+      const editable = sessionEditable && hasRealIds
+
+      const single = sameSessionItems.length === 1 ? sameSessionItems[0] : null
+      const singleP = single?.kind === 'context' ? single.placement : null
+      const singleIt = single?.kind === 'container-child' ? single.item : null
+      const singleHasKids = Boolean(
+        single &&
+        ((single.kind === 'context' && Array.isArray(singleP?.containerChildren) && singleP.containerChildren.length > 0) ||
+          (single.kind === 'container-child' && Array.isArray(singleIt?.children) && singleIt.children.length > 0)),
+      )
+
+      let label = `已选 ${sameSessionItems.length} 项`
+      if (single) {
+        if (single.isCompression) {
+          const cnt = singleP?.frozenCount || singleP?.memberCount || singleIt?.frozenCount || singleIt?.memberCount || 0
+          label = cnt > 0 ? `压缩组 · ${cnt} 项` : '压缩组'
+        } else if (single.isGroup) {
+          const cnt = singleP?.memberCount || singleIt?.memberCount || (singleP?.containerChildren?.length || singleIt?.children?.length || 0)
+          label = cnt > 0 ? `折叠组 · ${cnt} 项` : '折叠组'
+        } else {
+          label = '已选 1 项'
+        }
+      }
+
+      const pinNodeIds = []
+      const seenPinNodes = new Set()
+      let allPinned = true
+      for (const n of sameSessionItems) {
+        const nid = n.kind === 'context' ? n.placement?.nodeId : n.item?.nodeId
+        const isPinned = Boolean(n.kind === 'context' ? n.placement?.pinned : n.item?.pinned)
+        if (!isPinned) allPinned = false
+        if (nid && !seenPinNodes.has(String(nid))) {
+          seenPinNodes.add(String(nid))
+          pinNodeIds.push(String(nid))
+        }
+      }
+      if (pinNodeIds.length === 0) allPinned = false
+
+      const canViewOriginal = Boolean(single && single.isCompression && singleHasKids)
+      const canDecompress = Boolean(
+        editable &&
+        single &&
+        single.isCompression &&
+        (single.kind === 'context' || (single.kind === 'container-child' && Array.isArray(single.slotPath))),
+      )
+      const canUngroup = Boolean(
+        editable &&
+        single &&
+        single.isGroup &&
+        !single.isCompression &&
+        (single.kind === 'context' || (single.kind === 'container-child' && Array.isArray(single.childPath) && single.childPath.length > 0)),
+      )
+      const canGroup = Boolean(
+        editable &&
+        sameSessionItems.length >= 2 &&
+        ((allTopLevel && topContiguous) || (sameContainerGroup && nestedContiguous)),
+      )
+      const canPin = Boolean(editable && pinNodeIds.length > 0)
+      const deleteScope = !editable
+        ? null
+        : allTopLevel
+          ? { kind: 'top', placementIds: topPlacementIds }
+          : sameContainerGroup
+            ? {
+                kind: 'nested',
+                ownerPlacementId: nestedOwnerPlacementId,
+                containerPath: nestedContainerPath,
+                childSteps: nestedChildSteps,
+              }
+            : null
+
+      return {
+        mode: 'context',
+        sessionId,
+        tree,
+        sessionNode,
+        editable,
+        readOnly: !sessionEditable,
+        count: sameSessionItems.length,
+        label,
+        items: sameSessionItems,
+        singleItem: single,
+        firstItem: allTopLevel ? orderedTopItems[0] : sameSessionItems[0],
+        allTopLevel,
+        topPlacementIds,
+        topContiguous,
+        sameContainerGroup,
+        nestedOwnerPlacementId,
+        nestedContainerPath,
+        nestedChildSteps,
+        nestedContiguous,
+        canViewOriginal,
+        canDecompress,
+        canUngroup,
+        canGroup,
+        canPin,
+        pinNodeIds,
+        allPinned,
+        deleteScope,
+        canDelete: Boolean(deleteScope),
       }
     }
 
@@ -9308,6 +9729,287 @@ window.__ModuleLoader__.load({
   animation: nt-chat-jump-breathe 1.2s ease-out 1;
   border-radius: 10px;
 }
+
+/* Interactive Lineage & Communication Anchors (Locked / Hover) */
+.nt-lineage-anchor-btn {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 9;
+}
+
+.nt-lineage-anchor-btn::before {
+  content: '';
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: #d97706;
+  border: 1.5px solid var(--nt-bg);
+  box-shadow: 0 0 0 2.5px rgba(217, 119, 6, 0.28);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.nt-lineage-anchor-btn.fork::before {
+  background: #2563eb;
+  box-shadow: 0 0 0 2.5px rgba(37, 99, 235, 0.28);
+}
+
+.nt-lineage-anchor-btn.comm::before {
+  background: #9333ea;
+  box-shadow: 0 0 0 2.5px rgba(147, 51, 234, 0.25);
+}
+
+.nt-root.dark .nt-lineage-anchor-btn::before {
+  background: #fbbf24;
+  box-shadow: 0 0 0 2.5px rgba(251, 191, 36, 0.30);
+}
+
+.nt-root.dark .nt-lineage-anchor-btn.fork::before {
+  background: #60a5fa;
+  box-shadow: 0 0 0 2.5px rgba(96, 165, 250, 0.32);
+}
+
+.nt-root.dark .nt-lineage-anchor-btn.comm::before {
+  background: #c084fc;
+  box-shadow: 0 0 0 2.5px rgba(192, 132, 252, 0.30);
+}
+
+.nt-lineage-anchor-btn:hover::before,
+.nt-lineage-anchor-btn:focus-visible::before {
+  transform: scale(1.28);
+  box-shadow: 0 0 0 4px rgba(217, 119, 6, 0.34);
+}
+
+.nt-lineage-anchor-btn.fork:hover::before,
+.nt-lineage-anchor-btn.fork:focus-visible::before {
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.34);
+}
+
+.nt-lineage-anchor-btn.comm:hover::before,
+.nt-lineage-anchor-btn.comm:focus-visible::before {
+  box-shadow: 0 0 0 4px rgba(147, 51, 234, 0.32);
+}
+
+.nt-comm-badge.clickable {
+  pointer-events: auto;
+  cursor: pointer;
+  border: 1px solid rgba(147, 51, 234, 0.28);
+}
+
+.nt-comm-badge.clickable:hover {
+  border-color: rgba(147, 51, 234, 0.65);
+  color: var(--nt-text);
+}
+
+.nt-anchor-bubble {
+  position: absolute;
+  z-index: 12;
+  max-width: 248px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--nt-tip-bg);
+  border: 1px solid var(--nt-tip-border);
+  box-shadow: var(--nt-tip-shadow);
+  pointer-events: none;
+  color: var(--nt-tip-title);
+  font-size: 11px;
+  line-height: 1.38;
+}
+
+.nt-anchor-bubble-title {
+  font-weight: 600;
+  color: var(--nt-tip-title);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nt-anchor-bubble-meta {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--nt-tip-meta);
+  font-size: 10px;
+}
+
+.nt-anchor-bubble-preview {
+  margin-top: 3px;
+  color: var(--nt-tip-body);
+  font-size: 10.5px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Compact Floating Selection Action Bar (Context Nodes & Selected Sessions) */
+.nt-selection-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 50px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  z-index: 9;
+  pointer-events: none;
+}
+
+.nt-selection-bar {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: center;
+  padding: 5px 8px;
+  border-radius: 10px;
+  background: var(--nt-bar-bg);
+  border: 1px solid var(--nt-card-border);
+  box-shadow: var(--nt-shadow);
+  font-size: 11px;
+  color: var(--nt-text);
+}
+
+.nt-selection-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 5px 0 3px;
+  font-weight: 600;
+  color: var(--nt-text);
+  white-space: nowrap;
+}
+
+.nt-selection-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--nt-bar-border);
+  margin: 0 2px;
+}
+
+.nt-selection-bar .nt-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+.nt-selection-bar .nt-btn.danger {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+.nt-selection-bar .nt-btn.danger:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.10);
+  border-color: #dc2626;
+}
+
+.nt-root.dark .nt-selection-bar .nt-btn.danger {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.38);
+}
+
+.nt-readonly-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--nt-pill-bg);
+  color: var(--nt-text-muted);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.nt-selection-confirm {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--nt-card-bg);
+  border: 1px solid rgba(220, 38, 38, 0.42);
+  box-shadow: var(--nt-shadow);
+  font-size: 11px;
+  color: var(--nt-text);
+}
+
+.nt-selection-confirm-text {
+  color: var(--nt-text-sub);
+  max-width: 340px;
+}
+
+.nt-comm-popover {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 200px;
+  max-width: 300px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 9px;
+  background: var(--nt-card-bg);
+  border: 1px solid var(--nt-card-border);
+  box-shadow: var(--nt-shadow);
+}
+
+.nt-comm-popover-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: var(--nt-text);
+  padding: 4px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.nt-comm-popover-item:hover {
+  background: var(--nt-btn-hover);
+}
+
+.nt-action-toast {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: var(--nt-card-bg);
+  border: 1px solid var(--nt-card-border);
+  box-shadow: var(--nt-shadow);
+  font-size: 11px;
+  color: var(--nt-text);
+}
+
+.nt-action-toast.error {
+  border-color: rgba(220, 38, 38, 0.45);
+  color: #dc2626;
+}
+
+.nt-root.dark .nt-action-toast.error {
+  color: #f87171;
+}
 `
 
     /* ======================================================================
@@ -9461,7 +10163,41 @@ window.__ModuleLoader__.load({
       const graph = graphSnapshot?.view === view ? graphSnapshot.data : view.initialGraph
       const [loading, setLoading] = useState(false)
       const [error, setError] = useState('')
-      const [selectedId, setSelectedId] = useState(null)
+      const [selectedIds, setSelectedIds] = useState([])
+      const [selectionAnchorId, setSelectionAnchorId] = useState(null)
+      const selectionAnchorIdRef = useRef(null)
+      selectionAnchorIdRef.current = selectionAnchorId
+      const [hoveredAnchorInfo, setHoveredAnchorInfo] = useState(null)
+      const [editBusy, setEditBusy] = useState(false)
+      const [deleteConfirmState, setDeleteConfirmState] = useState(null)
+      const [actionToast, setActionToast] = useState(null)
+      const [commPopoverOpen, setCommPopoverOpen] = useState(false)
+      const actionToastTimerRef = useRef(null)
+      const selectedId = selectedIds.length > 0 ? selectedIds[selectedIds.length - 1] : null
+      const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
+      const setSelectedId = useCallback((id) => {
+        setDeleteConfirmState(null)
+        setCommPopoverOpen(false)
+        setHoveredAnchorInfo(null)
+        if (!id) {
+          selectionAnchorIdRef.current = null
+          setSelectedIds([])
+          setSelectionAnchorId(null)
+        } else {
+          selectionAnchorIdRef.current = id
+          setSelectedIds([id])
+          setSelectionAnchorId(id)
+        }
+      }, [])
+      const clearSelection = useCallback(() => {
+        selectionAnchorIdRef.current = null
+        setSelectedIds([])
+        setSelectionAnchorId(null)
+        setDetailOpenId(null)
+        setDeleteConfirmState(null)
+        setCommPopoverOpen(false)
+        setHoveredAnchorInfo(null)
+      }, [])
       const [detailOpenId, setDetailOpenId] = useState(null)
       const [hoveredId, setHoveredId] = useState(null)
       const [portalHoverSessionId, setPortalHoverSessionId] = useState(null)
@@ -9481,6 +10217,7 @@ window.__ModuleLoader__.load({
       useEffect(() => () => {
         if (hoverLeaveGraceRef.current) clearTimeout(hoverLeaveGraceRef.current)
         if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current)
+        if (actionToastTimerRef.current) clearTimeout(actionToastTimerRef.current)
       }, [])
 
       const runningSessionIdSet = useMemo(() => {
@@ -10669,7 +11406,14 @@ window.__ModuleLoader__.load({
         flyToNode(target, 1.0)
       }, [layout, flyToNode])
 
+      const lockedSessionId = useMemo(() => {
+        if (selectedIds.length !== 1) return null
+        const sid = selectedIds[0]
+        return sid && layout.byId.get(sid)?.kind === 'session' ? sid : null
+      }, [selectedIds, layout])
+
       const activeHoverSessionId = useMemo(() => {
+        if (lockedSessionId) return lockedSessionId
         if (portalHoverSessionId && layout.byId.get(portalHoverSessionId)?.kind === 'session') {
           return portalHoverSessionId
         }
@@ -10677,9 +11421,11 @@ window.__ModuleLoader__.load({
           return hoveredId
         }
         return null
-      }, [portalHoverSessionId, hoveredId, layout])
+      }, [lockedSessionId, portalHoverSessionId, hoveredId, layout])
 
-      // On session hover, opportunistically warm parent timeline (deduped & ETag-cached) for exact spawn/fork placement
+      const isLineageLocked = Boolean(lockedSessionId && activeHoverSessionId === lockedSessionId)
+
+      // On session lock or hover, opportunistically warm parent & self timelines (deduped & ETag-cached) for exact spawn/fork placement
       useEffect(() => {
         if (!activeHoverSessionId || !view.visible) return
         const n = layout.byId.get(activeHoverSessionId)
@@ -10693,25 +11439,96 @@ window.__ModuleLoader__.load({
         }
       }, [activeHoverSessionId, layout, treeCache, view.visible, fetchSessionTreeData])
 
-      const handleRevealRailPortal = useCallback((portal) => {
-        if (!portal || !portal.groupKey) return
-        setExpandedWindowGroups((prev) => {
-          if (!prev[portal.groupKey]) return prev
-          const next = { ...prev }
-          delete next[portal.groupKey]
-          return next
-        })
-        setWindowOffsets((prev) => ({
-          ...prev,
-          [portal.groupKey]: portal.revealOffset,
-        }))
-        const targetCtxId = `ctx::${portal.parentSessionId}::${portal.targetPlacementId}`
+      const revealPlacementOnSessionRail = useCallback((targetSessionId, targetPlacementId, portalHint = null) => {
+        if (!targetSessionId || !targetPlacementId) return false
+        let portal = portalHint
+        if (!portal) {
+          const plans = Array.isArray(layout.projectionPlans) ? layout.projectionPlans : []
+          for (const plan of plans) {
+            if (!plan || plan.sessionId !== targetSessionId || !plan.isWindowed || plan.isExpandedAll) continue
+            const atomIdx = plan.placementIndexById?.get(String(targetPlacementId))
+            if (atomIdx == null) continue
+            if (atomIdx < plan.windowStart || atomIdx >= plan.windowEnd) {
+              portal = {
+                parentSessionId: targetSessionId,
+                targetPlacementId,
+                groupKey: plan.groupKey,
+                revealOffset: computeRevealOffsetForAtomIndex(plan, atomIdx),
+              }
+              break
+            }
+          }
+        }
+        if (portal && portal.groupKey) {
+          setExpandedWindowGroups((prev) => {
+            if (!prev[portal.groupKey]) return prev
+            const next = { ...prev }
+            delete next[portal.groupKey]
+            return next
+          })
+          setWindowOffsets((prev) => ({
+            ...prev,
+            [portal.groupKey]: portal.revealOffset,
+          }))
+        }
+        const targetCtxId = `ctx::${targetSessionId}::${targetPlacementId}`
         setPulsingNodeId(targetCtxId)
         if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current)
         pulseTimerRef.current = setTimeout(() => {
           setPulsingNodeId((cur) => (cur === targetCtxId ? null : cur))
         }, 1700)
-      }, [])
+        return Boolean(portal)
+      }, [layout.projectionPlans])
+
+      const handleRevealRailPortal = useCallback((portal) => {
+        if (!portal || !portal.groupKey) return
+        revealPlacementOnSessionRail(portal.parentSessionId, portal.targetPlacementId, portal)
+      }, [revealPlacementOnSessionRail])
+
+      const selectContextNodeWithModifiers = useCallback((nodeId, e) => {
+        if (!nodeId) return
+        setDeleteConfirmState(null)
+        setCommPopoverOpen(false)
+        setHoveredAnchorInfo(null)
+        const isShift = Boolean(e?.shiftKey)
+        const isToggle = Boolean(e?.ctrlKey || e?.metaKey)
+        const targetNode = resolveSelectableNodeById(layout, nodeId)
+        if (!targetNode) return
+
+        const curAnchorId = selectionAnchorIdRef.current
+        if (isShift && curAnchorId) {
+          const range = computeLinearSelectableRange(layout, expandedTreesForLayout, curAnchorId, nodeId, layoutDir)
+          if (range.length > 0) {
+            setSelectedIds(range)
+            return
+          }
+        }
+
+        if (isToggle) {
+          setSelectedIds((prev) => {
+            const prevCtx = prev.filter((id) => {
+              const n = resolveSelectableNodeById(layout, id)
+              return n && (n.kind === 'context' || n.kind === 'container-child') && n.sessionId === targetNode.sessionId
+            })
+            if (prevCtx.includes(nodeId)) {
+              const next = prevCtx.filter((id) => id !== nodeId)
+              if (next.length === 0) {
+                selectionAnchorIdRef.current = null
+                setSelectionAnchorId(null)
+              }
+              return next
+            }
+            selectionAnchorIdRef.current = nodeId
+            setSelectionAnchorId(nodeId)
+            return [...prevCtx, nodeId]
+          })
+          return
+        }
+
+        selectionAnchorIdRef.current = nodeId
+        setSelectedIds([nodeId])
+        setSelectionAnchorId(nodeId)
+      }, [layout, expandedTreesForLayout, layoutDir])
 
       const handleSessionMouseEnter = useCallback((sid) => {
         if (hoverLeaveGraceRef.current) {
@@ -10836,13 +11653,12 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const onKey = (e) => {
           if (e.key === 'Escape') {
-            setSelectedId(null)
-            setDetailOpenId(null)
+            clearSelection()
           }
         }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
-      }, [])
+      }, [clearSelection])
 
       const toggleSessionContext = useCallback(async (sessionId) => {
         if (!sessionId) return
@@ -11145,6 +11961,9 @@ window.__ModuleLoader__.load({
           e.target.closest('.nt-detail') ||
           e.target.closest('.nt-controls') ||
           e.target.closest('.nt-legend') ||
+          e.target.closest('.nt-selection-dock') ||
+          e.target.closest('.nt-lineage-anchor-btn') ||
+          e.target.closest('.nt-comm-badge') ||
           e.target.closest('.nt-rail-collapse-pill') ||
           e.target.closest('.nt-rail-anchor') ||
           e.target.closest('.nt-win-anchor') ||
@@ -11255,10 +12074,9 @@ window.__ModuleLoader__.load({
           return
         }
         if (d.mode === 'pan') {
-          setSelectedId(null)
-          setDetailOpenId(null)
+          clearSelection()
         }
-      }, [flushInput])
+      }, [flushInput, clearSelection])
 
       useEffect(() => {
         if (typeof window === 'undefined') return
@@ -11277,13 +12095,23 @@ window.__ModuleLoader__.load({
           const withinSuppressWindow = Date.now() < suppressClickUntilRef.current
           suppressClickRef.current = false
           suppressClickUntilRef.current = 0
-          if (e.target?.closest?.('.nt-controls, .nt-detail, .nt-legend')) {
+          if (e.target?.closest?.('.nt-controls, .nt-detail, .nt-legend, .nt-selection-dock')) {
             return
           }
           if (withinSuppressWindow) {
             e.stopPropagation()
             e.preventDefault()
           }
+        }
+      }
+
+      const onCanvasDoubleClickCapture = (e) => {
+        if (suppressClickRef.current || Date.now() < suppressClickUntilRef.current) {
+          if (e.target?.closest?.('.nt-controls, .nt-detail, .nt-legend, .nt-selection-dock')) {
+            return
+          }
+          e.stopPropagation()
+          e.preventDefault()
         }
       }
 
@@ -11805,6 +12633,338 @@ window.__ModuleLoader__.load({
           return next
         })
       }, [])
+
+      const showActionToast = useCallback((toast) => {
+        if (actionToastTimerRef.current) clearTimeout(actionToastTimerRef.current)
+        setActionToast(toast)
+        if (toast) {
+          actionToastTimerRef.current = setTimeout(() => {
+            setActionToast((cur) => (cur === toast ? null : cur))
+          }, toast.canUndo ? 8000 : 4000)
+        }
+      }, [])
+
+      const jumpToLineageAnchor = useCallback(async ({
+        sessionId: targetSid,
+        placementId: targetPid,
+        placement: placementHint = null,
+        railPortal: portalHint = null,
+      } = {}) => {
+        if (!targetSid) return
+        setCommPopoverOpen(false)
+        setHoveredAnchorInfo(null)
+
+        if (targetPid) {
+          revealPlacementOnSessionRail(targetSid, targetPid, portalHint)
+        }
+        if (!expandedSessionIds[targetSid]) {
+          setExpandedSessionIds((prev) => ({ ...prev, [targetSid]: true }))
+        }
+        let targetTree = treeCache[targetSid] || expandedTreesRef.current?.[targetSid] || null
+        if (!targetTree || !Array.isArray(targetTree.placements)) {
+          targetTree = await fetchSessionTreeData(targetSid, { silent: true })
+        }
+
+        if (targetPid) {
+          const targetCtxId = `ctx::${targetSid}::${targetPid}`
+          const flat = layout.byId.get(targetCtxId)
+          if (flat) flyToNode(flat, Math.max(0.85, camRef.current.zoom || 1))
+          const matchedPlacement =
+            placementHint ||
+            (Array.isArray(targetTree?.placements)
+              ? targetTree.placements.find((p) => p && resolvePlacementId(p) === String(targetPid))
+              : null) ||
+            { id: String(targetPid) }
+          await jumpToChatForPlacement(matchedPlacement, targetSid, { align: 'start' })
+        } else {
+          const sessNode = layout.byId.get(targetSid)
+          if (sessNode) flyToNode(sessNode, 1.0)
+          openSession(targetSid)
+        }
+      }, [
+        expandedSessionIds,
+        treeCache,
+        fetchSessionTreeData,
+        revealPlacementOnSessionRail,
+        layout.byId,
+        flyToNode,
+        jumpToChatForPlacement,
+      ])
+
+      const selectionAnalysis = useMemo(
+        () => analyzeNodeSelection(selectedIds, layout, expandedTreesForLayout, graph),
+        [selectedIds, layout, expandedTreesForLayout, graph],
+      )
+
+      const runContextEditOp = useCallback(async (sessionId, bodyPayload, successLabel, { clearAfter = false } = {}) => {
+        if (!sessionId || !selectionAnalysis.editable) return null
+        setEditBusy(true)
+        setDeleteConfirmState(null)
+        try {
+          const expectedRevision = typeof selectionAnalysis.tree?.revision === 'number'
+            ? selectionAnalysis.tree.revision
+            : undefined
+          const resp = await fetch('/api/context-os.op', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId,
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+              ...bodyPayload,
+            }),
+          })
+          const data = await resp.json().catch(() => null)
+          if (!resp.ok || !data || data.ok === false) {
+            showActionToast({
+              text: data?.error || `操作失败 (HTTP ${resp.status})`,
+              error: true,
+              canUndo: false,
+            })
+            return null
+          }
+          if (clearAfter) {
+            setSelectedIds([])
+            setSelectionAnchorId(null)
+          }
+          emitContextOsChanged(sessionId)
+          void fetchSessionTreeData(sessionId, { silent: true, refresh: true, invalidate: true })
+          showActionToast({
+            text: successLabel,
+            error: false,
+            canUndo: true,
+            sessionId,
+          })
+          return data
+        } catch (err) {
+          showActionToast({
+            text: err instanceof Error ? err.message : '操作请求失败',
+            error: true,
+            canUndo: false,
+          })
+          return null
+        } finally {
+          setEditBusy(false)
+        }
+      }, [selectionAnalysis, emitContextOsChanged, fetchSessionTreeData, showActionToast])
+
+      const handleUndoLastEdit = useCallback(async (targetSid) => {
+        const sid = targetSid || actionToast?.sessionId || selectionAnalysis.sessionId
+        if (!sid) return
+        setEditBusy(true)
+        try {
+          const resp = await fetch('/api/context-os.undo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: sid }),
+          })
+          const data = await resp.json().catch(() => null)
+          if (!resp.ok || !data || data.ok === false) {
+            showActionToast({
+              text: data?.error || '无可撤销操作',
+              error: true,
+              canUndo: false,
+            })
+            return
+          }
+          emitContextOsChanged(sid)
+          void fetchSessionTreeData(sid, { silent: true, refresh: true, invalidate: true })
+          showActionToast({ text: '已撤销上一步编辑', error: false, canUndo: false })
+        } catch (err) {
+          showActionToast({
+            text: err instanceof Error ? err.message : '撤销失败',
+            error: true,
+            canUndo: false,
+          })
+        } finally {
+          setEditBusy(false)
+        }
+      }, [actionToast, selectionAnalysis.sessionId, emitContextOsChanged, fetchSessionTreeData, showActionToast])
+
+      const handleDecompressSelected = useCallback((dissolve = false) => {
+        if (!selectionAnalysis.canDecompress || !selectionAnalysis.singleItem) return
+        const item = selectionAnalysis.singleItem
+        const op = item.kind === 'context'
+          ? {
+              type: 'group.decompress',
+              placementId: resolvePlacementId(item.placement),
+              dissolve: Boolean(dissolve),
+            }
+          : {
+              type: 'group.decompress',
+              placementId: item.ownerPlacementId,
+              childSlotPath: item.slotPath || [],
+              dissolve: Boolean(dissolve),
+            }
+        void runContextEditOp(
+          selectionAnalysis.sessionId,
+          { op },
+          dissolve ? '已解压并解散压缩组' : '已解压并保留组',
+          { clearAfter: dissolve },
+        )
+      }, [selectionAnalysis, runContextEditOp])
+
+      const handleUngroupSelected = useCallback(() => {
+        if (!selectionAnalysis.canUngroup || !selectionAnalysis.singleItem) return
+        const item = selectionAnalysis.singleItem
+        const op = item.kind === 'context'
+          ? { type: 'group.ungroup', placementId: resolvePlacementId(item.placement) }
+          : {
+              type: 'group.ungroup',
+              ownerPlacementId: item.ownerPlacementId,
+              path: item.childPath || [],
+            }
+        void runContextEditOp(selectionAnalysis.sessionId, { op }, '已解散组', { clearAfter: true })
+      }, [selectionAnalysis, runContextEditOp])
+
+      const handleGroupSelected = useCallback(() => {
+        if (!selectionAnalysis.canGroup) return
+        const op = selectionAnalysis.allTopLevel
+          ? {
+              type: 'group.create',
+              placementIds: selectionAnalysis.topPlacementIds,
+              title: '分组',
+            }
+          : {
+              type: 'group.create',
+              ownerPlacementId: selectionAnalysis.nestedOwnerPlacementId,
+              containerPath: selectionAnalysis.nestedContainerPath,
+              childSteps: selectionAnalysis.nestedChildSteps,
+              title: '子组',
+            }
+        void runContextEditOp(selectionAnalysis.sessionId, { op }, '已编为组', { clearAfter: true })
+      }, [selectionAnalysis, runContextEditOp])
+
+      const handleTogglePinSelected = useCallback(() => {
+        if (!selectionAnalysis.canPin) return
+        const targetPinned = !selectionAnalysis.allPinned
+        const ops = selectionAnalysis.pinNodeIds.map((nodeId) => ({
+          type: 'node.setPinned',
+          nodeId,
+          pinned: targetPinned,
+        }))
+        void runContextEditOp(
+          selectionAnalysis.sessionId,
+          ops.length === 1 ? { op: ops[0] } : { ops },
+          targetPinned ? `已钉住 ${ops.length} 项` : `已取消钉住 ${ops.length} 项`,
+        )
+      }, [selectionAnalysis, runContextEditOp])
+
+      const handleRequestDeleteSelected = useCallback(async () => {
+        if (!selectionAnalysis.canDelete || !selectionAnalysis.deleteScope) return
+        const scope = selectionAnalysis.deleteScope
+        const sid = selectionAnalysis.sessionId
+        if (scope.kind === 'top') {
+          setEditBusy(true)
+          try {
+            const resp = await fetch('/api/context-os.plan-remove', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                sessionId: sid,
+                placementIds: scope.placementIds,
+              }),
+            })
+            const data = await resp.json().catch(() => null)
+            if (!resp.ok || !data || data.ok === false) {
+              showActionToast({
+                text: data?.error || `删除预览失败 (HTTP ${resp.status})`,
+                error: true,
+                canUndo: false,
+              })
+              return
+            }
+            const plan = data.plan || data
+            setDeleteConfirmState({
+              sessionId: sid,
+              scope,
+              plan,
+            })
+          } catch (err) {
+            showActionToast({
+              text: err instanceof Error ? err.message : '删除预览请求失败',
+              error: true,
+              canUndo: false,
+            })
+          } finally {
+            setEditBusy(false)
+          }
+          return
+        }
+        // Nested container child deletion preview (count pinned vs removable locally before confirming)
+        const pinnedCount = selectionAnalysis.items.filter((n) => Boolean(n.item?.pinned)).length
+        setDeleteConfirmState({
+          sessionId: sid,
+          scope,
+          plan: {
+            removablePlacementIds: selectionAnalysis.items.filter((n) => !n.item?.pinned).map((n) => n.id),
+            skippedPinnedPlacementIds: selectionAnalysis.items.filter((n) => Boolean(n.item?.pinned)).map((n) => n.id),
+            crossesBranchPoint: false,
+            affectedExternalBranches: 0,
+            nestedCount: scope.childSteps.length,
+            pinnedCount,
+          },
+        })
+      }, [selectionAnalysis, showActionToast])
+
+      const handleConfirmDeleteSelected = useCallback(() => {
+        if (!deleteConfirmState || !selectionAnalysis.editable) return
+        const { sessionId: sid, scope, plan } = deleteConfirmState
+        if (scope.kind === 'top') {
+          const removableCount = Array.isArray(plan?.removablePlacementIds) ? plan.removablePlacementIds.length : scope.placementIds.length
+          if (removableCount === 0) {
+            setDeleteConfirmState(null)
+            showActionToast({ text: '所选项均已钉住，未删除任何内容', error: false, canUndo: false })
+            return
+          }
+          const op = {
+            type: 'placement.removeRange',
+            placementIds: scope.placementIds,
+            crossBranchStrategy: plan?.crossesBranchPoint ? 'branchAndDelete' : 'forceDelete',
+          }
+          void runContextEditOp(
+            sid,
+            {
+              op,
+              ...(typeof plan?.baseRevision === 'number' ? { expectedRevision: plan.baseRevision } : {}),
+            },
+            `已移除 ${removableCount} 项`,
+            { clearAfter: true },
+          )
+          return
+        }
+        const op = scope.childSteps.length === 1
+          ? {
+              type: 'group.removeChild',
+              ownerPlacementId: scope.ownerPlacementId,
+              path: [...scope.containerPath, scope.childSteps[0]],
+            }
+          : {
+              type: 'group.removeChildren',
+              ownerPlacementId: scope.ownerPlacementId,
+              containerPath: scope.containerPath,
+              childSteps: scope.childSteps,
+            }
+        void runContextEditOp(sid, { op }, `已移除 ${scope.childSteps.length} 个组内成员`, { clearAfter: true })
+      }, [deleteConfirmState, selectionAnalysis.editable, runContextEditOp, showActionToast])
+
+      const handleJumpSelected = useCallback(() => {
+        const target = selectionAnalysis.firstItem
+        if (!target) return
+        if (target.kind === 'container-child') {
+          const it = target.item || {}
+          const hasKids = Boolean((target.isCompression || target.isGroup) && Array.isArray(it.children) && it.children.length > 0)
+          void jumpToContainerChild(target, hasKids ? { align: 'start' } : {})
+          return
+        }
+        const p = target.placement
+        if (!p) return
+        const hasKids = Array.isArray(p.containerChildren) && p.containerChildren.length > 0
+        if (target.isOnBranchPath === false) {
+          void switchBranchAndJump(target.sessionId, p, hasKids ? { align: 'start' } : {})
+        } else {
+          void jumpToChatForPlacement(p, target.sessionId, hasKids ? { align: 'start' } : {})
+        }
+      }, [selectionAnalysis.firstItem, jumpToContainerChild, switchBranchAndJump, jumpToChatForPlacement])
 
       const lineageSetRef = useRef(null)
       const lineageSet = useMemo(() => {
@@ -12526,7 +13686,7 @@ window.__ModuleLoader__.load({
           const hasKids = Boolean((n.isCompression || n.isGroup) && Array.isArray(it.children) && it.children.length > 0)
           const cls = atomCls + (!n.isMaterialized && !n.isFrozen ? ' inactive-branch' : '')
 
-          const handleNestedContainerClick = (e) => {
+          const handleNestedContainerDoubleClick = (e) => {
             e.stopPropagation()
             if (!hasKids) {
               void jumpToContainerChild(n, { align: 'start' })
@@ -12607,8 +13767,12 @@ window.__ModuleLoader__.load({
             'data-rail-window-key': n.railWindowGroupKey || undefined,
             onMouseEnter: () => setHoveredId(n.id),
             onMouseLeave: () => setHoveredId((cur) => (cur === n.id ? null : cur)),
-            onClick: hasKids
-              ? handleNestedContainerClick
+            onClick: (e) => {
+              e.stopPropagation()
+              selectContextNodeWithModifiers(n.id, e)
+            },
+            onDoubleClick: hasKids
+              ? handleNestedContainerDoubleClick
               : (e) => {
                   e.stopPropagation()
                   void jumpToContainerChild(n)
@@ -12623,7 +13787,7 @@ window.__ModuleLoader__.load({
         const hasContainerKids = Array.isArray(p.containerChildren) && p.containerChildren.length > 0
         const cls = atomCls + (!n.isMaterialized && !n.isOmitted ? ' inactive-branch' : '')
 
-        const handleContextClick = (e) => {
+        const handleContextDoubleClick = (e) => {
           e.stopPropagation()
           const isContainer = (n.isCompression || n.isGroup) && hasContainerKids
           if (!n.isOnBranchPath) {
@@ -12745,7 +13909,11 @@ window.__ModuleLoader__.load({
           'data-rail-window-key': n.railWindowGroupKey || undefined,
           onMouseEnter: () => setHoveredId(n.id),
           onMouseLeave: () => setHoveredId((cur) => (cur === n.id ? null : cur)),
-          onClick: handleContextClick,
+          onClick: (e) => {
+            e.stopPropagation()
+            selectContextNodeWithModifiers(n.id, e)
+          },
+          onDoubleClick: handleContextDoubleClick,
           onContextMenu: handleOpenContextMenu,
         }, parts)
       }
@@ -12950,9 +14118,12 @@ window.__ModuleLoader__.load({
             onClick: (e) => {
               e.stopPropagation()
               setSelectedId(n.id)
-              if (!isActive) openSession(n.id)
             },
-            onDoubleClick: (e) => { e.stopPropagation(); openSession(n.id) },
+            onDoubleClick: (e) => {
+              e.stopPropagation()
+              setSelectedId(n.id)
+              openSession(n.id)
+            },
             onContextMenu: handleOpenContextMenu,
           },
             h('div', {
@@ -13398,6 +14569,7 @@ window.__ModuleLoader__.load({
       ])
       const hoverLineageOverlay = useMemo(() => computeHoverLineageOverlay({
         hoveredSessionId: activeHoverSessionId,
+        locked: isLineageLocked,
         layout,
         graph,
         treeCache,
@@ -13407,6 +14579,7 @@ window.__ModuleLoader__.load({
         cam,
       }), [
         activeHoverSessionId,
+        isLineageLocked,
         layout,
         graph,
         treeCache,
@@ -13423,8 +14596,272 @@ window.__ModuleLoader__.load({
       ])
       const atomLayer = useMemo(() => h('g', { className: 'nt-layer-atoms' }, scene.atoms.map(renderContextAtom)), [
         scene, layout, layoutDir, itemGap, dark, atomHoverOverrideId, chatHoveredNodeId, pulsingNodeId, lineageSet, hasSearch, matchIdSet,
-        activeSid, viewportVisibleNodeIds, jumpToContainerChild, toggleContainerExpand, switchBranchAndJump, jumpToChatForPlacement,
+        activeSid, viewportVisibleNodeIds, selectContextNodeWithModifiers, jumpToContainerChild, toggleContainerExpand, switchBranchAndJump, jumpToChatForPlacement,
       ])
+
+      const renderAnchorBubble = () => {
+        if (!hoveredAnchorInfo || grabbing) return null
+        const sx = hoveredAnchorInfo.x * cam.zoom + cam.x
+        const sy = hoveredAnchorInfo.y * cam.zoom + cam.y
+        const canvasW = canvasRectRef.current?.width || canvasSize.width || 600
+        const left = Math.max(10, Math.min(canvasW - 258, sx + 12))
+        const top = Math.max(10, sy - 44)
+        const roleMeta = contextKindMeta(hoveredAnchorInfo.kind, null, null, false)
+        return h('div', {
+          className: 'nt-anchor-bubble',
+          'data-anchor-bubble': '1',
+          style: { left, top },
+        },
+          h('div', { className: 'nt-anchor-bubble-title' }, hoveredAnchorInfo.title),
+          h('div', { className: 'nt-anchor-bubble-meta' },
+            h('span', { className: 'nt-tip-dot', style: { background: dark ? roleMeta.darkAccent : roleMeta.accent } }),
+            h('span', null, hoveredAnchorInfo.tag || roleMeta.label),
+            hoveredAnchorInfo.timeMs > 0 && h('span', null, `· ${fmtTimeSec(hoveredAnchorInfo.timeMs)}`),
+            h('span', null, '· 点击跳转'),
+          ),
+          hoveredAnchorInfo.preview && h('div', { className: 'nt-anchor-bubble-preview' }, hoveredAnchorInfo.preview),
+        )
+      }
+
+      const renderSelectionDock = () => {
+        const showBar = selectionAnalysis.mode === 'context' || selectionAnalysis.mode === 'session'
+        if (!showBar && !actionToast) return null
+
+        const lc = hoverLineageOverlay?.lineageConnector || null
+        const commArcs = hoverLineageOverlay?.commArcs || []
+        const isSessionMode = selectionAnalysis.mode === 'session'
+        const isContextMode = selectionAnalysis.mode === 'context'
+        const confirmPlan = deleteConfirmState?.plan || null
+
+        return h('div', {
+          className: 'nt-selection-dock',
+          'data-nt-selection-dock': '1',
+          onMouseDown: (e) => e.stopPropagation(),
+          onClick: (e) => e.stopPropagation(),
+        },
+          actionToast && h('div', {
+            className: 'nt-action-toast' + (actionToast.error ? ' error' : ''),
+            'data-nt-action-toast': '1',
+          },
+            h('span', null, actionToast.text),
+            actionToast.canUndo && h('button', {
+              type: 'button',
+              className: 'nt-btn',
+              'data-nt-action': 'undo',
+              disabled: editBusy,
+              onClick: () => { void handleUndoLastEdit(actionToast.sessionId) },
+            }, '撤销'),
+            h('button', {
+              type: 'button',
+              className: 'nt-close',
+              onClick: () => showActionToast(null),
+              title: '关闭提示',
+            }, '×'),
+          ),
+
+          deleteConfirmState && confirmPlan && h('div', {
+            className: 'nt-selection-confirm',
+            'data-nt-delete-confirm': '1',
+          },
+            h('span', { className: 'nt-selection-confirm-text' }, (() => {
+              const rem = Array.isArray(confirmPlan.removablePlacementIds)
+                ? confirmPlan.removablePlacementIds.length
+                : (confirmPlan.nestedCount || 0)
+              const skip = Array.isArray(confirmPlan.skippedPinnedPlacementIds)
+                ? confirmPlan.skippedPinnedPlacementIds.length
+                : (confirmPlan.pinnedCount || 0)
+              const parts = [`将移除 ${rem} 项`]
+              if (skip > 0) parts.push(`跳过 ${skip} 个钉住项`)
+              if (confirmPlan.crossesBranchPoint) {
+                parts.push(`跨分叉点（影响 ${confirmPlan.affectedExternalBranches || 1} 条外部分支，将自动分支后删除）`)
+              }
+              return parts.join(' · ')
+            })()),
+            h('button', {
+              type: 'button',
+              className: 'nt-btn danger',
+              'data-nt-action': 'confirm-delete',
+              disabled: editBusy,
+              onClick: handleConfirmDeleteSelected,
+            }, '确认删除'),
+            h('button', {
+              type: 'button',
+              className: 'nt-btn',
+              'data-nt-action': 'cancel-delete',
+              onClick: () => setDeleteConfirmState(null),
+            }, '取消'),
+          ),
+
+          isSessionMode && commPopoverOpen && commArcs.length > 0 && h('div', {
+            className: 'nt-comm-popover',
+            'data-nt-comm-popover': '1',
+          },
+            commArcs.map((arc) =>
+              h('button', {
+                key: arc.id,
+                type: 'button',
+                className: 'nt-comm-popover-item',
+                'data-nt-comm-jump': arc.peerSessionId,
+                onClick: () => {
+                  void jumpToLineageAnchor({
+                    sessionId: arc.anchorSessionId,
+                    placementId: arc.anchorPlacementId,
+                    placement: arc.anchorPlacement,
+                    railPortal: arc.hiddenPortal,
+                  })
+                },
+              },
+                h('span', null, arc.badgeText),
+                arc.anchorTimeMs > 0 && h('span', { style: { color: 'var(--nt-text-muted)', fontSize: 10 } }, fmtTimeSec(arc.anchorTimeMs)),
+              ),
+            ),
+          ),
+
+          showBar && h('div', {
+            className: 'nt-selection-bar',
+            'data-nt-selection-bar': selectionAnalysis.mode,
+            'data-nt-selected-count': String(selectionAnalysis.count),
+          },
+            isSessionMode && [
+              h('span', { key: 'sum', className: 'nt-selection-summary' },
+                shortText(selectionAnalysis.sessionNode.title || selectionAnalysis.sessionId, 18),
+                !selectionAnalysis.editable && h('span', { className: 'nt-readonly-pill', 'data-nt-readonly-badge': '1' }, '只读'),
+              ),
+              h('span', { key: 'sep1', className: 'nt-selection-sep' }),
+              h('button', {
+                key: 'open',
+                type: 'button',
+                className: 'nt-btn nt-btn-primary',
+                'data-nt-action': 'open-session',
+                onClick: () => openSession(selectionAnalysis.sessionId),
+              }, '打开会话'),
+              lc && h('button', {
+                key: 'lineage',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'jump-lineage',
+                onClick: () => {
+                  void jumpToLineageAnchor({
+                    sessionId: lc.parentSessionId,
+                    placementId: lc.placementId,
+                    placement: lc.anchorPlacement,
+                    railPortal: lc.railPortal,
+                  })
+                },
+                title: `定位到父会话 ${lc.parentTitle} 的${lc.kind === 'fork' ? '分叉' : '派生'}步骤`,
+              }, `${lc.kind === 'fork' ? '跳至分叉点' : '跳至派生点'}${lc.stepTag ? ` · ${lc.stepTag}` : ''}`),
+              commArcs.length === 1 && h('button', {
+                key: 'comm-one',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'jump-comm',
+                onClick: () => {
+                  const arc = commArcs[0]
+                  void jumpToLineageAnchor({
+                    sessionId: arc.anchorSessionId,
+                    placementId: arc.anchorPlacementId,
+                    placement: arc.anchorPlacement,
+                    railPortal: arc.hiddenPortal,
+                  })
+                },
+              }, `通信 · ${commArcs[0].badgeText}`),
+              commArcs.length > 1 && h('button', {
+                key: 'comm-many',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'toggle-comm-list',
+                onClick: () => setCommPopoverOpen((v) => !v),
+              }, `通信 (${commArcs.length}) ▾`),
+              h('button', {
+                key: 'clr',
+                type: 'button',
+                className: 'nt-close',
+                'data-nt-action': 'clear-selection',
+                onClick: clearSelection,
+                title: '取消选中 (Esc)',
+              }, '×'),
+            ],
+
+            isContextMode && [
+              h('span', { key: 'sum', className: 'nt-selection-summary', 'data-nt-selection-label': '1' },
+                selectionAnalysis.label,
+                selectionAnalysis.readOnly && h('span', { className: 'nt-readonly-pill', 'data-nt-readonly-badge': '1' }, '只读'),
+              ),
+              h('span', { key: 'sep1', className: 'nt-selection-sep' }),
+              h('button', {
+                key: 'jump',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'jump-selected',
+                onClick: handleJumpSelected,
+              }, '跳转定位'),
+              selectionAnalysis.canViewOriginal && h('button', {
+                key: 'view-orig',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'view-original',
+                onClick: () => toggleContainerExpand(selectionAnalysis.singleItem.id, selectionAnalysis.singleItem),
+              }, selectionAnalysis.singleItem.isExpanded ? '收起原文' : '查看原文'),
+              selectionAnalysis.canDecompress && h('button', {
+                key: 'decomp-keep',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'decompress-keep',
+                disabled: editBusy,
+                onClick: () => handleDecompressSelected(false),
+              }, '解压保留组'),
+              selectionAnalysis.canDecompress && h('button', {
+                key: 'decomp-dissolve',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'decompress-dissolve',
+                disabled: editBusy,
+                onClick: () => handleDecompressSelected(true),
+              }, '解压并解散'),
+              selectionAnalysis.canUngroup && h('button', {
+                key: 'ungroup',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'ungroup',
+                disabled: editBusy,
+                onClick: handleUngroupSelected,
+              }, '解散组'),
+              selectionAnalysis.canGroup && h('button', {
+                key: 'group',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'group',
+                disabled: editBusy,
+                onClick: handleGroupSelected,
+              }, '编为组'),
+              selectionAnalysis.canPin && h('button', {
+                key: 'pin',
+                type: 'button',
+                className: 'nt-btn',
+                'data-nt-action': 'toggle-pin',
+                disabled: editBusy,
+                onClick: handleTogglePinSelected,
+              }, selectionAnalysis.allPinned ? '取消钉住' : '钉住'),
+              selectionAnalysis.canDelete && h('button', {
+                key: 'del',
+                type: 'button',
+                className: 'nt-btn danger',
+                'data-nt-action': 'delete',
+                disabled: editBusy,
+                onClick: () => { void handleRequestDeleteSelected() },
+              }, '删除'),
+              h('button', {
+                key: 'clr',
+                type: 'button',
+                className: 'nt-close',
+                'data-nt-action': 'clear-selection',
+                onClick: clearSelection,
+                title: '取消选中 (Esc)',
+              }, '×'),
+            ],
+          ),
+        )
+      }
       const currentWsVal = graph?.workspace || effectiveWorkspace || ''
       const wsDisplayName = graph?.root?.title || (currentWsVal ? currentWsVal.split('/').filter(Boolean).pop() : '') || '当前工作区'
       const st = graph?.stats || {}
@@ -13540,6 +14977,7 @@ window.__ModuleLoader__.load({
           onMouseMove: onCanvasMouseMove,
           onMouseLeave: onCanvasMouseLeave,
           onClickCapture: onCanvasClickCapture,
+          onDoubleClickCapture: onCanvasDoubleClickCapture,
         },
           loading && layout.nodes.length === 0 && h('div', { className: 'nt-empty' },
             h('div', null, '加载中…'),
@@ -13751,7 +15189,7 @@ window.__ModuleLoader__.load({
                     ? { x: spine.x1 - hitW / 2, y: yMin, width: hitW, height: Math.max(2, Math.abs(spine.y2 - spine.y1)) }
                     : { x: xMin, y: spine.y1 - hitW / 2, width: Math.max(2, Math.abs(spine.x2 - spine.x1)), height: hitW }
 
-                  const handleGroupSpineClick = (e) => {
+                  const handleGroupSpineDoubleClick = (e) => {
                     e.stopPropagation()
                     const semNode = layout.semanticById?.get(spine.nodeId)
                     if (!semNode) {
@@ -13788,14 +15226,14 @@ window.__ModuleLoader__.load({
 
                   return h('g', {
                     key: spine.id,
-                    className: 'nt-group-spine' + (isSpineHi ? ' hi' : ''),
+                    className: 'nt-group-spine' + (isSpineHi || selectedIdSet.has(spine.nodeId) ? ' hi' : ''),
                     'data-group-spine-id': spine.nodeId,
                     'data-nest-depth': String(spine.nestDepth),
                     'data-spine-side': 'baseline',
                     'data-clipped-start': spine.clippedStart ? '1' : '0',
                     'data-clipped-end': spine.clippedEnd ? '1' : '0',
                     'data-rail-window-key': spine.railWindowGroupKey || undefined,
-                    opacity: isSpineHi ? 1 : (spine.isMaterialized ? 0.98 : 0.68),
+                    opacity: isSpineHi || selectedIdSet.has(spine.nodeId) ? 1 : (spine.isMaterialized ? 0.98 : 0.68),
                   },
                     h('rect', {
                       className: 'nt-group-spine-vis',
@@ -13817,38 +15255,65 @@ window.__ModuleLoader__.load({
                       stroke: 'none',
                       onMouseEnter: () => setHoveredId(spine.nodeId),
                       onMouseLeave: () => setHoveredId((cur) => (cur === spine.nodeId ? null : cur)),
-                      onClick: handleGroupSpineClick,
+                      onClick: (e) => {
+                        e.stopPropagation()
+                        selectContextNodeWithModifiers(spine.nodeId, e)
+                      },
+                      onDoubleClick: handleGroupSpineDoubleClick,
                       onContextMenu: handleGroupSpineContextMenu,
                     }),
                   )
                 }),
               ),
 
-              // Layer 6: Crisp Top-Layer Hover Outline Frame & Exact Proportional Triangle Pointer
-              // Rendered above all atoms & spines so zero-gap neighbors NEVER clip the charcoal frame!
-              // Clicking a node in the right canvas NEVER leaves a persistent selection ring behind.
+              // Layer 6: Crisp Top-Layer Selection Frames + Hover Outline Frame & Exact Proportional Triangle Pointer
+              // Preserves semantic block fill colors (never turns blocks blue) while keeping atomLayer 100% memoized!
               (() => {
                 const isTB = layoutDir === 'tb'
+                const selectedBoxes = []
+                if (selectionAnalysis.mode === 'context') {
+                  for (const selId of selectedIds) {
+                    const box = resolveFocusBoxForId(selId)
+                    if (box) selectedBoxes.push(box)
+                  }
+                }
                 const canvasHoverBox = hoveredId ? resolveFocusBoxForId(hoveredId) : null
                 const chatHoverBox = !canvasHoverBox && chatHoveredNodeId ? resolveFocusBoxForId(chatHoveredNodeId) : null
                 const activeHoverBox = canvasHoverBox || chatHoverBox || (readingAnchorNodeId && resolveFocusBoxForId(readingAnchorNodeId))
                 const hoverSource = canvasHoverBox ? 'canvas' : (chatHoverBox ? 'chat' : 'reading')
                 hoverFocusBoxRef.current = hoverSource === 'canvas' ? activeHoverBox : null
-                if (!activeHoverBox) return null
+                if (!activeHoverBox && selectedBoxes.length === 0) return null
 
                 let ptrFrac = viewportState.anchorItem?.pointerFrac ?? 0.5
                 const curHoverWorld = canvasHoverWorldRef.current
-                if (hoverSource === 'canvas' && curHoverWorld) {
-                  const start = isTB ? activeHoverBox.top : activeHoverBox.left
-                  const span = isTB ? activeHoverBox.h : activeHoverBox.w
-                  const worldCoord = isTB ? curHoverWorld.y : curHoverWorld.x
-                  ptrFrac = span > 0 ? Math.max(0, Math.min(1, (worldCoord - start) / span)) : 0.5
-                } else if (hoverSource === 'chat' && chatHoverTarget && Number.isFinite(Number(chatHoverTarget.pointerFrac))) {
-                  ptrFrac = Math.max(0, Math.min(1, Number(chatHoverTarget.pointerFrac)))
+                if (activeHoverBox) {
+                  if (hoverSource === 'canvas' && curHoverWorld) {
+                    const start = isTB ? activeHoverBox.top : activeHoverBox.left
+                    const span = isTB ? activeHoverBox.h : activeHoverBox.w
+                    const worldCoord = isTB ? curHoverWorld.y : curHoverWorld.x
+                    ptrFrac = span > 0 ? Math.max(0, Math.min(1, (worldCoord - start) / span)) : 0.5
+                  } else if (hoverSource === 'chat' && chatHoverTarget && Number.isFinite(Number(chatHoverTarget.pointerFrac))) {
+                    ptrFrac = Math.max(0, Math.min(1, Number(chatHoverTarget.pointerFrac)))
+                  }
                 }
 
                 return h('g', { className: 'nt-layer-focus-overlay', pointerEvents: 'none' },
-                  h('rect', {
+                  selectedBoxes.map((sBox) =>
+                    h('rect', {
+                      key: `sel-frame::${sBox.id}`,
+                      'data-selection-frame': '1',
+                      'data-selected-node-id': sBox.id,
+                      x: sBox.left - 1.1,
+                      y: sBox.top - 1.1,
+                      width: sBox.w + 2.2,
+                      height: sBox.h + 2.2,
+                      rx: 1.8,
+                      fill: dark ? 'rgba(248, 250, 252, 0.10)' : 'rgba(24, 24, 27, 0.08)',
+                      stroke: 'var(--nt-tick-hover)',
+                      strokeWidth: 1.8,
+                    }),
+                  ),
+                  activeHoverBox && h('rect', {
                     key: `hover-frame::${activeHoverBox.id}`,
                     'data-hover-frame': '1',
                     'data-hover-source': hoverSource,
@@ -13862,7 +15327,7 @@ window.__ModuleLoader__.load({
                     stroke: 'var(--nt-tick-hover)',
                     strokeWidth: 1.8,
                   }),
-                  buildViewportPointer(
+                  activeHoverBox && buildViewportPointer(
                     activeHoverBox.left,
                     activeHoverBox.top,
                     activeHoverBox.w,
@@ -13876,10 +15341,11 @@ window.__ModuleLoader__.load({
             ),
             // HTML DOM layer: ONLY workspace / session capsules & anchor controls (zero context ticks!)
             scene.cards.map(renderHtmlNodeCard),
-            // Package B: Hover-revealed top-layer SVG lineage & inter-agent comm overlay (zero spaghetti when idle!)
+            // Package B + Locked Selection: Top-layer SVG lineage & inter-agent comm overlay (persists when session selected!)
             hoverLineageOverlay && h('svg', {
               className: 'dsh-nt-lineage-overlay',
               'data-nt-lineage-overlay': hoverLineageOverlay.hoveredSessionId,
+              'data-lineage-locked': hoverLineageOverlay.locked ? '1' : '0',
             },
               h('defs', null,
                 h('marker', {
@@ -13917,7 +15383,7 @@ window.__ModuleLoader__.load({
                     strokeDasharray: isForkLine ? undefined : '4.5 3',
                     strokeLinecap: 'round',
                     strokeLinejoin: 'round',
-                    opacity: 0.92,
+                    opacity: hoverLineageOverlay.locked ? 0.96 : 0.9,
                   }),
                   h('circle', {
                     cx: lc.fromX,
@@ -13956,14 +15422,112 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
-            // Concise hover badges on inter-agent comm arcs
+            // Interactive clickable lineage anchor dot on parent rail (stays clickable when session is selected!)
+            hoverLineageOverlay?.lineageConnector && (() => {
+              const lc = hoverLineageOverlay.lineageConnector
+              return h('button', {
+                key: `lineage-anchor::${lc.parentSessionId}::${lc.placementId || 'capsule'}`,
+                type: 'button',
+                className: 'nt-lineage-anchor-btn' + (lc.kind === 'fork' ? ' fork' : ''),
+                'data-lineage-anchor': lc.kind,
+                'data-lineage-target-session': lc.parentSessionId,
+                'data-lineage-target-placement': lc.placementId || '',
+                style: { left: lc.fromX, top: lc.fromY },
+                title: `${lc.kind === 'fork' ? '分叉点' : '派生点'} · ${lc.anchorTitle}（点击跳转）`,
+                onMouseDown: (e) => e.stopPropagation(),
+                onMouseEnter: () => {
+                  if (hoverLeaveGraceRef.current) {
+                    clearTimeout(hoverLeaveGraceRef.current)
+                    hoverLeaveGraceRef.current = null
+                  }
+                  if (!hoverLineageOverlay.locked) setPortalHoverSessionId(hoverLineageOverlay.hoveredSessionId)
+                  setHoveredAnchorInfo({
+                    x: lc.fromX,
+                    y: lc.fromY,
+                    title: lc.anchorTitle,
+                    kind: lc.anchorKind,
+                    tag: `${lc.kind === 'fork' ? '分叉点' : '派生点'}${lc.stepTag ? ` · ${lc.stepTag}` : ''}`,
+                    timeMs: lc.anchorTimeMs,
+                    preview: lc.anchorPreview,
+                  })
+                },
+                onMouseLeave: () => {
+                  setHoveredAnchorInfo(null)
+                  if (!hoverLineageOverlay.locked) handleSessionMouseLeave(hoverLineageOverlay.hoveredSessionId)
+                },
+                onClick: (e) => {
+                  e.stopPropagation()
+                  void jumpToLineageAnchor({
+                    sessionId: lc.parentSessionId,
+                    placementId: lc.placementId,
+                    placement: lc.anchorPlacement,
+                    railPortal: lc.railPortal,
+                  })
+                },
+              })
+            })(),
+            // Interactive clickable communication anchor dots
             hoverLineageOverlay && (hoverLineageOverlay.commArcs || []).map((arc) =>
-              h('div', {
+              h('button', {
+                key: `comm-anchor::${arc.id}`,
+                type: 'button',
+                className: 'nt-lineage-anchor-btn comm',
+                'data-comm-anchor': arc.direction,
+                'data-comm-target-session': arc.anchorSessionId,
+                'data-comm-target-placement': arc.anchorPlacementId || '',
+                style: { left: arc.anchorX, top: arc.anchorY },
+                title: `${arc.badgeText}（点击跳转）`,
+                onMouseDown: (e) => e.stopPropagation(),
+                onMouseEnter: () => {
+                  if (hoverLeaveGraceRef.current) {
+                    clearTimeout(hoverLeaveGraceRef.current)
+                    hoverLeaveGraceRef.current = null
+                  }
+                  if (!hoverLineageOverlay.locked) setPortalHoverSessionId(hoverLineageOverlay.hoveredSessionId)
+                  setHoveredAnchorInfo({
+                    x: arc.anchorX,
+                    y: arc.anchorY,
+                    title: arc.anchorTitle,
+                    kind: arc.anchorKind,
+                    tag: arc.badgeText,
+                    timeMs: arc.anchorTimeMs,
+                    preview: arc.preview,
+                  })
+                },
+                onMouseLeave: () => {
+                  setHoveredAnchorInfo(null)
+                  if (!hoverLineageOverlay.locked) handleSessionMouseLeave(hoverLineageOverlay.hoveredSessionId)
+                },
+                onClick: (e) => {
+                  e.stopPropagation()
+                  void jumpToLineageAnchor({
+                    sessionId: arc.anchorSessionId,
+                    placementId: arc.anchorPlacementId,
+                    placement: arc.anchorPlacement,
+                    railPortal: arc.hiddenPortal,
+                  })
+                },
+              }),
+            ),
+            // Concise clickable badges on inter-agent comm arcs
+            hoverLineageOverlay && (hoverLineageOverlay.commArcs || []).map((arc) =>
+              h('button', {
                 key: `badge::${arc.id}`,
-                className: 'nt-comm-badge',
+                type: 'button',
+                className: 'nt-comm-badge clickable',
                 'data-comm-badge': arc.peerSessionId,
                 style: { left: arc.badgeX, top: arc.badgeY },
                 title: arc.preview || arc.badgeText,
+                onMouseDown: (e) => e.stopPropagation(),
+                onClick: (e) => {
+                  e.stopPropagation()
+                  void jumpToLineageAnchor({
+                    sessionId: arc.anchorSessionId,
+                    placementId: arc.anchorPlacementId,
+                    placement: arc.anchorPlacement,
+                    railPortal: arc.hiddenPortal,
+                  })
+                },
               }, arc.badgeText),
             ),
             // Case A: Clickable Rail Edge Portal chip docked at parent rail's faded edge
@@ -13983,14 +15547,21 @@ window.__ModuleLoader__.load({
                     clearTimeout(hoverLeaveGraceRef.current)
                     hoverLeaveGraceRef.current = null
                   }
-                  setPortalHoverSessionId(hoverLineageOverlay.hoveredSessionId)
+                  if (!hoverLineageOverlay.locked) setPortalHoverSessionId(hoverLineageOverlay.hoveredSessionId)
                 },
-                onMouseLeave: () => handleSessionMouseLeave(hoverLineageOverlay.hoveredSessionId),
+                onMouseLeave: () => {
+                  if (!hoverLineageOverlay.locked) handleSessionMouseLeave(hoverLineageOverlay.hoveredSessionId)
+                },
                 onClick: (e) => {
                   e.stopPropagation()
-                  handleRevealRailPortal(rp)
+                  void jumpToLineageAnchor({
+                    sessionId: rp.parentSessionId,
+                    placementId: rp.targetPlacementId,
+                    placement: rp.targetPlacement,
+                    railPortal: rp,
+                  })
                 },
-                title: '点击滑动父轨以显示确切派生/分叉节点',
+                title: '点击展开父轨并跳转到该派生/分叉节点',
               }, rp.label)
             })(),
             // Floating collapse pills for expanded rails — clear of rail bars, baseline & ▲/▸ pointer
@@ -14019,8 +15590,10 @@ window.__ModuleLoader__.load({
             }),
           ),
 
+          renderAnchorBubble(),
           renderHoverTooltip(),
           renderDetailCard(),
+          renderSelectionDock(),
           // Case B: Viewport-Edge Directional Portals for off-viewport communicating peers / parents
           hoverLineageOverlay && (hoverLineageOverlay.viewportPortals || []).map((vp, idx) => {
             const style = {}
@@ -14343,6 +15916,9 @@ window.__ModuleLoader__.load({
         createIntentLinksFetcher,
         computeRevealOffsetForAtomIndex,
         computeHoverLineageOverlay,
+        isSessionContextEditable,
+        computeLinearSelectableRange,
+        analyzeNodeSelection,
         NodeTreeApp,
       },
       apply(ctx) {
