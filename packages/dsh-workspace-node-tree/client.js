@@ -9255,6 +9255,7 @@ window.__ModuleLoader__.load({
       expandedTrees = {},
       intentLinks = {},
       direction = 'lr',
+      includeCompleted = false,
     }) {
       const empty = { bands: [], markers: [], atomIntentsByNodeId: new Map() }
       if (!layout || !Array.isArray(layout.nodes) || layout.nodes.length === 0) return empty
@@ -9470,8 +9471,11 @@ window.__ModuleLoader__.load({
         if (hitsByIntentId.size === 0) continue
 
         // Build raw chapter items for this session rail and assign non-overlapping lanes (max 3 lanes)
+        // By default, hide completed/archived intents from persistent rail bands/markers so finished dots don't linger below the rail;
+        // completed intents remain preserved in atomIntentsByNodeId for node hover tooltips.
         const rawItems = []
         for (const entry of hitsByIntentId.values()) {
+          if (!includeCompleted && !isActiveSessionIntentStatus(entry.meta.status)) continue
           const hitAtoms = entry.atoms
           const first = hitAtoms[0]
           const last = hitAtoms[hitAtoms.length - 1]
@@ -11324,6 +11328,7 @@ window.__ModuleLoader__.load({
 }
 
 .nt-intent-chapter-hit {
+  pointer-events: all;
   cursor: pointer;
 }
 
@@ -17907,10 +17912,10 @@ window.__ModuleLoader__.load({
                     },
                   },
                     h('rect', {
-                      x: isTB ? visX - 2.5 : visX,
-                      y: isTB ? visY : visY - 2.5,
-                      width: isTB ? visW + 5 : visW,
-                      height: isTB ? visH : visH + 5,
+                      x: isTB ? visX - 4 : visX,
+                      y: isTB ? visY : visY - 4,
+                      width: isTB ? visW + 8 : visW,
+                      height: isTB ? visH : visH + 8,
                       fill: 'transparent',
                       stroke: 'none',
                     }),
@@ -17947,7 +17952,7 @@ window.__ModuleLoader__.load({
                     h('circle', {
                       cx: mk.cx,
                       cy: mk.cy,
-                      r: 5.5,
+                      r: 7,
                       fill: 'transparent',
                       stroke: 'none',
                     }),

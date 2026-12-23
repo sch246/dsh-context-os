@@ -1835,18 +1835,25 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
   // while s-sub is linked to N-2222bbbb (inferred onto parent spawn step p_2 -> single-point marker)
   fixture.trees[fixture.mainSid].placements[0].title = 'intent_tree create N-1111aaaa'
   fixture.trees[fixture.mainSid].placements[0].summary = '新建意图 N-1111aaaa 开始推进'
+  fixture.trees[fixture.mainSid].placements[2].title = 'intent_tree finish N-9999dddd'
+  fixture.trees[fixture.mainSid].placements[2].summary = '已完工历史意图 N-9999dddd'
   fixture.trees[fixture.mainSid].placements[4].title = 'intent_tree finish N-1111aaaa'
   fixture.trees[fixture.mainSid].placements[4].summary = '完成验收 N-1111aaaa'
 
   const intentLinks = {
     [fixture.mainSid]: [
       { nodeId: 'N-1111aaaa', title: '核心章节重构', status: 'running' },
+      { nodeId: 'N-9999dddd', title: '已完工旧任务', status: 'accepted' },
     ],
     [fixture.subSid]: [
       { nodeId: 'N-2222bbbb', title: '子代理专项核查', status: 'needs_decision' },
     ],
   }
   env.w.__DSH_INTENT_TREE_LINKS__ = { [fixture.ws]: intentLinks }
+
+  // Guard: CSS .nt-intent-chapter-hit MUST set pointer-events: all (since outer .nt-canvas-svg has pointer-events: none)
+  const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(clientSrc, /\.nt-intent-chapter-hit\s*\{[^}]*pointer-events:\s*all/s, '.nt-intent-chapter-hit must set pointer-events: all so hover & click work in real browser')
 
   // Pure function check for both LR and TB directions
   for (const dir of ['lr', 'tb']) {
@@ -1896,6 +1903,8 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
     const markerEl = mount.querySelector('[data-intent-chapter-marker="N-2222bbbb"]')
     assert.ok(bandEl, 'chapter band for N-1111aaaa must render on context rail')
     assert.ok(markerEl, 'chapter marker for subagent-inferred N-2222bbbb must render on parent spawn step')
+    assert.equal(mount.querySelector('[data-intent-chapter-marker="N-9999dddd"]'), null, 'completed accepted intent must NOT linger as persistent rail marker')
+    assert.equal(mount.querySelector('[data-intent-chapter-band="N-9999dddd"]'), null, 'completed accepted intent must NOT linger as persistent rail band')
 
     // Hover chapter band -> shows compact tooltip with title & status
     await ReactMod.act(async () => {
