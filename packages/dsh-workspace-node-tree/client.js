@@ -9213,6 +9213,18 @@ window.__ModuleLoader__.load({
       const viewportPortals = []
       const seenPortalIds = new Set()
 
+      const winTopAnchor = layout.byId.get(`win_top::${parentSid}`) || null
+      const winBotAnchor = layout.byId.get(`win_bot::${parentSid}`) || null
+      let firstVisibleChildTs = null
+      if (winTopAnchor && winBotAnchor) {
+        for (const gn of childSessions) {
+          if (layout.byId.has(gn.id)) {
+            const ts = Number(gn.updatedAtMs || gn.createdAtMs || 0) || 0
+            if (firstVisibleChildTs === null || ts > firstVisibleChildTs) firstVisibleChildTs = ts
+          }
+        }
+      }
+
       for (const { childSess, resolved } of matchedChildren) {
         const childLayoutNode = layout.byId.get(childSess.id) || null
         const label = shortText(childSess.agentName || childSess.label || childSess.title || childSess.id, 18)
@@ -9220,40 +9232,56 @@ window.__ModuleLoader__.load({
         let targetType = 'capsule'
         let toX = 0
         let toY = 0
+        let targetAnchorNode = null
 
         if (childLayoutNode) {
           toX = isTB ? childLayoutNode.x : (childLayoutNode.x - childLayoutNode.w / 2)
           toY = isTB ? (childLayoutNode.y - childLayoutNode.h / 2) : childLayoutNode.y
-          if (sceneView && !seenPortalIds.has(childSess.id)) {
-            const offTop = childLayoutNode.y + childLayoutNode.h / 2 < sceneView.minY + 12
-            const offBottom = childLayoutNode.y - childLayoutNode.h / 2 > sceneView.maxY - 12
-            const offLeft = childLayoutNode.x + childLayoutNode.w / 2 < sceneView.minX + 12
-            const offRight = childLayoutNode.x - childLayoutNode.w / 2 > sceneView.maxX - 12
-            if (offTop || offBottom || offLeft || offRight) {
-              seenPortalIds.add(childSess.id)
-              const edge = offTop ? 'top' : (offBottom ? 'bottom' : (offLeft ? 'left' : 'right'))
-              const arrow = edge === 'top' ? '↑' : (edge === 'bottom' ? '↓' : (edge === 'left' ? '←' : '→'))
-              const screenX = cam && canvasSize?.width
-                ? Math.max(68, Math.min(canvasSize.width - 68, childLayoutNode.x * cam.zoom + cam.x))
-                : null
-              viewportPortals.push({
-                id: `vp-portal::reverse-spawn::${childSess.id}`,
-                targetSessionId: childSess.id,
-                relation: 'spawn-child',
-                edge,
-                arrow,
-                label: `${arrow} 子代理 · ${label}`,
-                screenX,
-                node: childLayoutNode,
-              })
-            }
+          targetAnchorNode = childLayoutNode
+        } else if (winTopAnchor || winBotAnchor) {
+          // Child subagent is hidden inside a virtual-window anchor (↑ N · 全部 / ↓ N · 全部) — point to THAT anchor, not parent capsule!
+          let chosenAnchor = winBotAnchor || winTopAnchor
+          if (winTopAnchor && winBotAnchor && firstVisibleChildTs !== null) {
+            const childTs = Number(childSess.updatedAtMs || childSess.createdAtMs || 0) || 0
+            chosenAnchor = childTs > firstVisibleChildTs ? winTopAnchor : winBotAnchor
           }
+          targetType = 'window-anchor'
+          targetAnchorNode = chosenAnchor
+          toX = isTB ? chosenAnchor.x : (chosenAnchor.x + chosenAnchor.w / 2)
+          toY = isTB ? (chosenAnchor.y - chosenAnchor.h / 2) : chosenAnchor.y
         } else if (parentLayoutNode) {
+          // Entire child list is folded into parent's subagent-count badge (e.g. `46 ▾`)
           targetType = 'collapsed-badge'
-          toX = isTB ? (parentLayoutNode.x + parentLayoutNode.w / 2 - 8) : (parentLayoutNode.x + parentLayoutNode.w / 2)
-          toY = isTB ? (parentLayoutNode.y + parentLayoutNode.h / 2) : (parentLayoutNode.y - parentLayoutNode.h / 2 + 8)
+          targetAnchorNode = parentLayoutNode
+          toX = isTB ? parentLayoutNode.x : (parentLayoutNode.x + parentLayoutNode.w / 2 - 26)
+          toY = parentLayoutNode.y + parentLayoutNode.h / 2
         } else {
           continue
+        }
+
+        if (sceneView && targetAnchorNode && !seenPortalIds.has(childSess.id)) {
+          const offTop = targetAnchorNode.y + targetAnchorNode.h / 2 < sceneView.minY + 12
+          const offBottom = targetAnchorNode.y - targetAnchorNode.h / 2 > sceneView.maxY - 12
+          const offLeft = targetAnchorNode.x + targetAnchorNode.w / 2 < sceneView.minX + 12
+          const offRight = targetAnchorNode.x - targetAnchorNode.w / 2 > sceneView.maxX - 12
+          if (offTop || offBottom || offLeft || offRight) {
+            seenPortalIds.add(childSess.id)
+            const edge = offTop ? 'top' : (offBottom ? 'bottom' : (offLeft ? 'left' : 'right'))
+            const arrow = edge === 'top' ? '↑' : (edge === 'bottom' ? '↓' : (edge === 'left' ? '←' : '→'))
+            const screenX = cam && canvasSize?.width
+              ? Math.max(68, Math.min(canvasSize.width - 68, targetAnchorNode.x * cam.zoom + cam.x))
+              : null
+            viewportPortals.push({
+              id: `vp-portal::reverse-spawn::${childSess.id}`,
+              targetSessionId: childSess.id,
+              relation: 'spawn-child',
+              edge,
+              arrow,
+              label: `${arrow} 子代理 · ${label}`,
+              screenX,
+              node: childLayoutNode || targetAnchorNode,
+            })
+          }
         }
 
         const dx = toX - fromX
@@ -18414,8 +18442,8 @@ window.__ModuleLoader__.load({
                 'data-reverse-spawn-target': t.childSessionId,
                 'data-reverse-spawn-target-type': t.targetType,
                 style: {
-                  left: t.targetType === 'collapsed-badge' ? t.toX + 12 : t.toX,
-                  top: t.targetType === 'collapsed-badge' ? t.toY - 14 : t.toY - 14,
+                  left: (t.targetType === 'collapsed-badge' || t.targetType === 'window-anchor') ? t.toX + 12 : t.toX,
+                  top: (t.targetType === 'collapsed-badge' || t.targetType === 'window-anchor') ? t.toY - 12 : t.toY - 14,
                 },
                 title: `点击打开子代理 ${t.childTitle}`,
                 onMouseDown: (e) => e.stopPropagation(),
