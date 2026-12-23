@@ -20388,20 +20388,39 @@ window.__ModuleLoader__.load({
                         .filter(Boolean)
                     : [],
                 )
-                // Collect orange spawn-line handoff positions per (parentSessionId, intentId) so handed-off
-                // parent intent bars stop cleanly at the orange dashed line without a misleading green "completed" dot!
+                // Collect orange spawn-line handoff positions per (parentSessionId, intentId) from BOTH
+                // explicit `lnk.intentFlows` AND child sessions' own `intentChapterOverlays.bands` (e.g. intent_tree calls
+                // inside the subagent!) so handed-off parent intent bars stop cleanly at the orange dashed line
+                // WITHOUT a misleading green "completed" dot!
+                const childBandsBySession = new Map()
+                for (const b of intentChapterOverlays.bands) {
+                  if (!b || !b.sessionId || !b.nodeId) continue
+                  if (!childBandsBySession.has(b.sessionId)) childBandsBySession.set(b.sessionId, [])
+                  childBandsBySession.get(b.sessionId).push(b)
+                }
                 const handoffAnchorsByKey = new Map()
+                const addHandoffAnchor = (parentSid, intentId, coord) => {
+                  if (!parentSid || !intentId || !Number.isFinite(coord)) return
+                  const k = `${parentSid}::${intentId}`
+                  if (!handoffAnchorsByKey.has(k)) handoffAnchorsByKey.set(k, [])
+                  handoffAnchorsByKey.get(k).push(coord)
+                }
                 for (const lnk of (layout.mountedSubagentLinks || [])) {
                   if (!lnk || !lnk.parentSessionId) continue
                   const anchorCoord = layoutDir === 'tb' ? lnk.fromY : lnk.fromX
                   if (!Number.isFinite(anchorCoord)) continue
                   for (const fl of (lnk.intentFlows || [])) {
                     if (!fl || fl.mode === 'independent') continue
-                    const pid = fl.parentIntentId || fl.intentId
-                    if (!pid) continue
-                    const k = `${lnk.parentSessionId}::${pid}`
-                    if (!handoffAnchorsByKey.has(k)) handoffAnchorsByKey.set(k, [])
-                    handoffAnchorsByKey.get(k).push(anchorCoord)
+                    addHandoffAnchor(lnk.parentSessionId, fl.parentIntentId || fl.intentId, anchorCoord)
+                  }
+                  const childBands = childBandsBySession.get(lnk.childSessionId) || []
+                  for (const cb of childBands) {
+                    const cid = String(cb.nodeId)
+                    addHandoffAnchor(lnk.parentSessionId, cid, anchorCoord)
+                    const meta = intentHierarchy?.nodesById?.[cid] || null
+                    if (meta?.parentId) addHandoffAnchor(lnk.parentSessionId, String(meta.parentId), anchorCoord)
+                    const rootId = intentHierarchy?.nodeToRootId?.[cid] || null
+                    if (rootId) addHandoffAnchor(lnk.parentSessionId, String(rootId), anchorCoord)
                   }
                 }
                 return h('g', {
