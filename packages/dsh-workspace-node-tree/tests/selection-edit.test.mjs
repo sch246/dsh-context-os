@@ -1901,6 +1901,36 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
     assert.ok(b1 && !b1.hasEndCap && b1.openTail, `${dir}: active N-1111aaaa must be open-ended without end cap`)
     assert.ok(b2 && !b2.hasEndCap && b2.openTail, `${dir}: active subagent N-2222bbbb must be open-ended without end cap`)
     assert.ok(b3 && b3.isCompleted && b3.hasEndCap && !b3.openTail, `${dir}: completed N-9999dddd must render as a blue band with closed end cap`)
+
+    // Middle-window clipping guard: a long-cycle intent starting BEFORE the visible window and ending AFTER it
+    // (zero direct hits inside the middle slice) MUST still render continuously across the visible rail without an end cap!
+    const middleOnlyNodes = lay.nodes.filter((n) => n.id !== `ctx::${fixture.mainSid}::p_1` && n.id !== `ctx::${fixture.mainSid}::p_3`)
+    const middleTree = {
+      ...fixture.trees[fixture.mainSid],
+      placements: [
+        { id: 'p_0', nodeId: 'n_0', role: 'assistant', title: 'intent_tree create N-7777eeee 长周期主线', summary: 'N-7777eeee', turn: 0, createdAt: 1700000000000 },
+        ...fixture.trees[fixture.mainSid].placements,
+        { id: 'p_9', nodeId: 'n_9', role: 'assistant', title: 'intent_tree finish N-7777eeee 完工验收', summary: 'N-7777eeee', turn: 9, createdAt: 1700000900000 },
+      ],
+    }
+    const midLinks = {
+      ...intentLinks,
+      [fixture.mainSid]: [
+        ...intentLinks[fixture.mainSid],
+        { nodeId: 'N-7777eeee', title: '长周期主线', status: 'accepted', isRunning: false },
+      ],
+    }
+    const midChapters = env.helpers.computeIntentChapterOverlays({
+      layout: { ...lay, nodes: middleOnlyNodes },
+      graph: fixture.graphResp,
+      expandedTrees: { ...fixture.trees, [fixture.mainSid]: middleTree },
+      intentLinks: midLinks,
+      direction: dir,
+    })
+    const midBand = midChapters.bands.find((b) => b.nodeId === 'N-7777eeee')
+    assert.ok(midBand, `${dir}: long-cycle intent spanning before & after visible window must STILL render in the middle slice`)
+    assert.equal(midBand.spansMiddle, true, `${dir}: long-cycle middle band must be marked spansMiddle`)
+    assert.equal(midBand.hasEndCap, false, `${dir}: completed intent whose finish step is AFTER visible window must NOT prematurely show end cap`)
   }
 
   let root = null

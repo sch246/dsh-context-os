@@ -9556,93 +9556,188 @@ window.__ModuleLoader__.load({
           }
         }
 
-        if (hitsByIntentId.size === 0) continue
-
         const railMinFlow = Math.min(...atoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
         const railMaxFlow = Math.max(...atoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
+        const defaultBaseRailCoord = isTB
+          ? (atoms[0].railX ?? (atoms[0].x + atoms[0].w / 2))
+          : (atoms[0].railY ?? (atoms[0].y - atoms[0].h / 2 + (atoms[0].valSpan || 0)))
 
-        // Detect intents that already started in earlier placements scrolled before the visible rail window
-        const startedBeforeWindowIds = new Set()
+        // Compute full-timeline [firstIdx, lastIdx] spans across ALL placements of parentTree, then intersect with the visible rail window.
+        // This ensures long-cycle intents whose head is before the window and whose tail is after the window (zero direct hits inside the middle window)
+        // STILL render continuously across the visible rail instead of vanishing!
+        const fullSpanByIntentId = new Map() // intentNodeId -> { meta, firstIdx, lastIdx, totalHits, reasons, actions }
+        let firstVisIdx = -1
+        let lastVisIdx = -1
+        let totalPlacements = 0
         if (parentTree && Array.isArray(parentTree.placements) && parentTree.placements.length > 0) {
+          totalPlacements = parentTree.placements.length
           const visiblePidSet = new Set()
           for (const a of atoms) {
             const pid = a.kind === 'context' ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || '')
             if (pid) visiblePidSet.add(pid)
           }
-          let firstVisibleIdx = -1
-          for (let i = 0; i < parentTree.placements.length; i++) {
+          for (let i = 0; i < totalPlacements; i++) {
             const pid = resolvePlacementId(parentTree.placements[i])
             if (pid && visiblePidSet.has(pid)) {
-              firstVisibleIdx = i
-              break
+              if (firstVisIdx === -1) firstVisIdx = i
+              lastVisIdx = i
             }
           }
-          if (firstVisibleIdx > 0) {
-            const hitIds = [...hitsByIntentId.keys()]
-            for (let i = 0; i < firstVisibleIdx; i++) {
-              const p = parentTree.placements[i]
-              if (!p) continue
-              const pid = resolvePlacementId(p)
-              if (pid && spawnIntentsByPlacementId.has(pid)) {
-                for (const cand of spawnIntentsByPlacementId.get(pid)) {
-                  if (hitsByIntentId.has(cand.meta.nodeId)) startedBeforeWindowIds.add(cand.meta.nodeId)
+
+          const recordFullHit = (idx, meta, reason, actionHint = '') => {
+            if (!meta) return
+            let sp = fullSpanByIntentId.get(meta.nodeId)
+            if (!sp) {
+              sp = { meta, firstIdx: idx, lastIdx: idx, totalHits: 0, reasons: new Set(), actions: new Set() }
+              fullSpanByIntentId.set(meta.nodeId, sp)
+            }
+            if (idx < sp.firstIdx) sp.firstIdx = idx
+            if (idx > sp.lastIdx) sp.lastIdx = idx
+            sp.totalHits += 1
+            if (reason) sp.reasons.add(reason)
+            if (actionHint) sp.actions.add(actionHint)
+          }
+
+          for (let i = 0; i < totalPlacements; i++) {
+            const p = parentTree.placements[i]
+            if (!p) continue
+            const pid = resolvePlacementId(p)
+            if (pid && spawnIntentsByPlacementId.has(pid)) {
+              for (const cand of spawnIntentsByPlacementId.get(pid)) {
+                recordFullHit(i, cand.meta, `派生 ${cand.childTitle}`, 'assign')
+              }
+            }
+            const parts = []
+            if (p.toolName) parts.push(String(p.toolName))
+            if (p.title) parts.push(String(p.title))
+            if (p.summary) parts.push(String(p.summary))
+            if (p.preview) parts.push(String(p.preview))
+            if (p.compression?.summaryTitle) parts.push(String(p.compression.summaryTitle))
+            if (p.compression?.summaryPreview) parts.push(String(p.compression.summaryPreview))
+            if (Array.isArray(p.containerChildren) && p.containerChildren.length > 0) {
+              const pDescs = []
+              collectSubtreeDescriptors(p.containerChildren, pDescs)
+              for (const d of pDescs) {
+                if (d.title) parts.push(d.title)
+                if (d.summary) parts.push(d.summary)
+              }
+            }
+            if (parts.length === 0) continue
+            const txt = parts.join('\n')
+            const hasTool = /\bintent_tree\b/i.test(txt)
+            const act = hasTool ? detectIntentActionHint(txt) : ''
+            const seenP = new Set()
+            let matchedP = false
+            const explicitMatches = txt.match(/\bN-[a-fA-F0-9]{6,}\b/g) || []
+            for (const rawId of explicitMatches) {
+              const meta = intentMetaById.get(rawId)
+              if (meta && !seenP.has(meta.nodeId)) {
+                seenP.add(meta.nodeId)
+                matchedP = true
+                recordFullHit(i, meta, hasTool ? 'intent_tree' : 'nodeId', act)
+              }
+            }
+            if (hasTool) {
+              for (const kid of knownIds) {
+                if (seenP.has(kid)) continue
+                const meta = intentMetaById.get(kid)
+                if (!meta) continue
+                if (txt.includes(kid) || (meta.title.length >= 4 && txt.includes(meta.title))) {
+                  seenP.add(kid)
+                  matchedP = true
+                  recordFullHit(i, meta, 'intent_tree', act)
                 }
               }
-              const parts = [p.toolName, p.title, p.summary, p.preview, p.compression?.summaryTitle, p.compression?.summaryPreview].filter(Boolean)
-              if (parts.length === 0) continue
-              const txt = parts.join('\n')
-              for (const nid of hitIds) {
-                if (startedBeforeWindowIds.has(nid)) continue
-                const meta = intentMetaById.get(nid)
-                if (txt.includes(nid) || (meta && meta.title.length >= 4 && txt.includes(meta.title))) {
-                  startedBeforeWindowIds.add(nid)
-                }
+              if (!matchedP && sessionActiveIntents.length === 1) {
+                recordFullHit(i, sessionActiveIntents[0], 'intent_tree', act)
               }
             }
           }
         }
 
-        // Build chapter bars for ALL anchored intents (both completed and unfinished) with equal blue-bar presence:
-        // - Completed intents have a closed end cap at their completion step.
-        // - Unfinished intents have NO end cap and fade open (running intents extend to the live tail of the rail).
+        const candidateIntentIds = new Set([...hitsByIntentId.keys(), ...fullSpanByIntentId.keys()])
+        if (candidateIntentIds.size === 0) continue
+
+        // Build chapter bars for ALL intents overlapping the visible window (including middle-spanning long-cycle intents):
+        // - Completed intents show a closed green end cap ONLY when their finish step is inside the visible window.
+        // - Unfinished (or still-continuing beyond the visible window) intents render as solid rounded blue bars with no end cap.
         const rawItems = []
-        for (const entry of hitsByIntentId.values()) {
-          const hitAtoms = entry.atoms
-          const first = hitAtoms[0]
-          const last = hitAtoms[hitAtoms.length - 1]
-          const baseRailCoord = isTB
-            ? (first.railX ?? (first.x + first.w / 2))
-            : (first.railY ?? (first.y - first.h / 2 + (first.valSpan || 0)))
-          const rawMinFlow = Math.min(...hitAtoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
-          const rawMaxFlow = Math.max(...hitAtoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
-          const isCompleted = !isActiveSessionIntentStatus(entry.meta.status)
-          const isRunning = !isCompleted && (entry.meta.isRunning || String(entry.meta.status || '').toLowerCase() === 'running')
-          const openLead = startedBeforeWindowIds.has(entry.meta.nodeId) && rawMinFlow > railMinFlow + 1
-          const startFlow = openLead ? railMinFlow : rawMinFlow
-          const endFlow = isCompleted
-            ? Math.max(rawMaxFlow, startFlow + 8)
-            : (isRunning
-              ? Math.max(rawMaxFlow, railMaxFlow, startFlow + 14)
-              : Math.max(rawMaxFlow, startFlow + 14))
+        for (const nid of candidateIntentIds) {
+          const visEntry = hitsByIntentId.get(nid) || null
+          const fullSpan = fullSpanByIntentId.get(nid) || null
+          const meta = visEntry?.meta || fullSpan?.meta
+          if (!meta) continue
+
+          const isCompleted = !isActiveSessionIntentStatus(meta.status)
+          const isRunning = !isCompleted && (meta.isRunning || String(meta.status || '').toLowerCase() === 'running')
+          const effectiveFirstIdx = fullSpan ? fullSpan.firstIdx : firstVisIdx
+          const effectiveLastIdx = fullSpan
+            ? (isRunning ? Math.max(fullSpan.lastIdx, totalPlacements - 1) : fullSpan.lastIdx)
+            : lastVisIdx
+
+          // If there is no direct hit inside the visible window, keep only when the full interval truly intersects [firstVisIdx, lastVisIdx]
+          if (!visEntry || visEntry.atoms.length === 0) {
+            if (firstVisIdx < 0 || lastVisIdx < 0) continue
+            if (effectiveLastIdx < firstVisIdx || effectiveFirstIdx > lastVisIdx) continue
+          }
+
+          const openLead = firstVisIdx > 0 && fullSpan != null && effectiveFirstIdx < firstVisIdx
+          const continuesAfterWindow = lastVisIdx >= 0 && fullSpan != null && effectiveLastIdx > lastVisIdx
+
+          const hitAtoms = visEntry?.atoms || []
+          const first = hitAtoms[0] || atoms[0]
+          const last = hitAtoms[hitAtoms.length - 1] || atoms[atoms.length - 1]
+          const baseRailCoord = hitAtoms.length > 0
+            ? (isTB
+              ? (first.railX ?? (first.x + first.w / 2))
+              : (first.railY ?? (first.y - first.h / 2 + (first.valSpan || 0))))
+            : defaultBaseRailCoord
+
+          let startFlow
+          let endFlow
+          if (hitAtoms.length > 0) {
+            const rawMinFlow = Math.min(...hitAtoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
+            const rawMaxFlow = Math.max(...hitAtoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
+            startFlow = openLead ? railMinFlow : rawMinFlow
+            endFlow = continuesAfterWindow
+              ? railMaxFlow
+              : (isCompleted
+                ? Math.max(rawMaxFlow, startFlow + 8)
+                : (isRunning
+                  ? Math.max(rawMaxFlow, railMaxFlow, startFlow + 14)
+                  : Math.max(rawMaxFlow, startFlow + 14)))
+          } else {
+            // Spanning cleanly across the visible middle slice (head before window, tail after window)
+            startFlow = railMinFlow
+            endFlow = railMaxFlow
+          }
+
+          const hasEndCap = isCompleted && !continuesAfterWindow
+          const spansMiddle = hitAtoms.length === 0 && openLead && continuesAfterWindow
           const reasonParts = []
-          const actions = [...entry.actions]
-          const reasons = [...entry.reasons]
+          const actions = [...(visEntry?.actions || fullSpan?.actions || [])]
+          const reasons = [...(visEntry?.reasons || fullSpan?.reasons || [])]
           if (reasons.length > 0) reasonParts.push(reasons.slice(0, 2).join(' · '))
           if (actions.length > 0) reasonParts.push(actions.slice(0, 2).join('/'))
-          const anchorSummary = `锚定 ${hitAtoms.length} 步${reasonParts.length > 0 ? ` · ${reasonParts.join(' · ')}` : ''}`
+          const anchorSummary = hitAtoms.length > 0
+            ? `锚定 ${hitAtoms.length} 步${fullSpan && fullSpan.totalHits > hitAtoms.length ? `（全程 ${fullSpan.totalHits} 步）` : ''}${reasonParts.length > 0 ? ` · ${reasonParts.join(' · ')}` : ''}`
+            : `贯穿当前窗口 · 全程第 ${effectiveFirstIdx + 1}–${effectiveLastIdx + 1} 步（共 ${fullSpan?.totalHits || 0} 步）`
 
           rawItems.push({
             kind: 'band',
             sessionId: sid,
-            nodeId: entry.meta.nodeId,
-            title: entry.meta.title,
-            status: entry.meta.status,
+            nodeId: meta.nodeId,
+            title: meta.title,
+            status: meta.status,
             isRunning,
             isCompleted,
-            hasEndCap: isCompleted,
-            openTail: !isCompleted,
+            hasEndCap,
+            openTail: !hasEndCap,
             openLead,
+            continuesAfterWindow,
+            spansMiddle,
             hitCount: hitAtoms.length,
+            totalHits: fullSpan?.totalHits || hitAtoms.length,
             anchorSummary,
             minFlow: startFlow,
             maxFlow: endFlow,
