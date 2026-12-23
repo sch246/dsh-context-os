@@ -1358,8 +1358,9 @@ window.__ModuleLoader__.load({
         if (expandedSessionChildren && sid in expandedSessionChildren) {
           return Boolean(expandedSessionChildren[sid])
         }
-        // Default: open children for active session & its ancestors, OR any session whose own child has an expanded context tree
+        // Default: open children for active session & its ancestors, OR any session whose tree is expanded (enabling recursive grandchildren!)
         if (activeAncestorSet.has(sid)) return true
+        if (expandedTrees[sid] && (sessionChildren.get(sid)?.length || 0) > 0) return true
         const kids = sessionChildren.get(sid) || []
         for (const ch of kids) {
           if (expandedTrees[ch.id]) return true
@@ -2750,7 +2751,13 @@ window.__ModuleLoader__.load({
         }
 
         // Emit incoming edge from structuralParentId / lastMaterializedId
-        if (structuralParentId) {
+        // Mounted subagents start directly at their inline context rail (no left pill card -> skip session-to-first-atom stub edge!)
+        const skipMountedRootEdge = Boolean(
+          structuralParentId &&
+          structuralParentId === u.sessionId &&
+          byId.get(structuralParentId)?.mountedOnParent,
+        )
+        if (structuralParentId && !skipMountedRootEdge) {
           if (u.isOmitted) {
             pushEdge({
               id: `${structuralParentId}__${flat.id}`,
@@ -3553,13 +3560,16 @@ window.__ModuleLoader__.load({
           if (!returnPid || returnPid === spawnPid || !natStart.has(returnPid)) continue
 
           const sPos = natStart.get(spawnPid)
+          const sSpan = natSpan.get(spawnPid) || 0
           const rPos = natStart.get(returnPid)
           if (rPos <= sPos) continue
-          const naturalInterval = (rPos + (natSpan.get(returnPid) || 0) * 0.5) - (sPos + (natSpan.get(spawnPid) || 0) * 0.5)
-          const childSpan = Math.max(24, isTB ? (ch.ownRailSpanH || ch.h || 36) : (ch.ownRailSpanW || ch.w || 36))
-          const needed = Math.round(childSpan + 10 - naturalInterval)
-          if (needed > 6) {
-            const capped = Math.min(320, needed)
+          // Exact seamless interval from END of spawnAtom (sPos + sSpan) to START of returnAtom (rPos)
+          const naturalInterval = rPos - (sPos + sSpan)
+          const childSpan = Math.max(8, isTB ? (ch.ownRailSpanH || ch.h || 24) : (ch.ownRailSpanW || ch.w || 24))
+          // Exact flush alignment: longest child's tail aligns pixel-flush with returnAtom's start edge!
+          const needed = Math.round(childSpan - naturalInterval)
+          if (needed > 0) {
+            const capped = Math.min(480, needed)
             const prev = waitGaps.get(returnPid) || 0
             if (capped > prev) waitGaps.set(returnPid, capped)
           }
@@ -3687,6 +3697,14 @@ window.__ModuleLoader__.load({
 
           if (Array.isArray(s.mountedCandidateChildren) && s.mountedCandidateChildren.length > 0) {
             for (const mc of s.mountedCandidateChildren) measureSessionLR(mc)
+            // Bottom-up recursive propagation: if grandchildren stretch s's rail via wait-gaps,
+            // include that extra span in s.ownRailSpanW before s's parent computes its own wait-gaps!
+            const ownWaitGaps = computeWaitGapsForMountedChildren(s, false)
+            if (ownWaitGaps && ownWaitGaps.size > 0) {
+              let extraW = 0
+              for (const g of ownWaitGaps.values()) extraW += Number(g) || 0
+              s.ownRailSpanW = (s.ownRailSpanW || 0) + extraW
+            }
           }
 
           // Measure orthogonal child sessions stacked cleanly BELOW ownBandH
@@ -3774,9 +3792,9 @@ window.__ModuleLoader__.load({
             )
           }
 
-          // Tighten mounted subagent hitbox width to exact realized inline rail span
+          // Tighten mounted subagent hitbox width to exact realized inline rail span (no ghost overhang!)
           if (isMountedOnParent && s.ctxRoots.length > 0) {
-            let maxAtomX = leftX + s.w
+            let maxAtomX = leftX
             for (let k = nodesBeforeRail; k < flatNodes.length; k++) {
               const kn = flatNodes[k]
               if (kn && kn.sessionId === flat.id && !kn.isFrozen) {
@@ -3784,7 +3802,7 @@ window.__ModuleLoader__.load({
                 if (rightEdge > maxAtomX) maxAtomX = rightEdge
               }
             }
-            const realW = Math.max(20, Math.round(maxAtomX - leftX))
+            const realW = Math.max(8, Math.round(maxAtomX - leftX))
             flat.w = realW
             flat.x = leftX + realW / 2
           }
@@ -3851,6 +3869,7 @@ window.__ModuleLoader__.load({
                 s.mountedCandidateChildren.some((mc) => mc.intentTags && mc.intentTags.length > 0),
               )
 
+              const explicitExpandedMap = options.explicitExpandedSessionIds || null
               for (const ch of s.mountedCandidateChildren) {
                 const childTree = expandedTrees[ch.id] || null
                 const spawnRes = resolveSpawnEventForChildSession(ch, parentTree, childTree)
@@ -3858,7 +3877,10 @@ window.__ModuleLoader__.load({
                 const spawnIdx = spawnPid && pidToIdx.has(spawnPid) ? pidToIdx.get(spawnPid) : null
                 const returnRes = resolveReturnEventForChildSession(ch, parentTree, spawnRes, childTree)
                 const returnIdx = returnRes?.placementIndex != null ? returnRes.placementIndex : null
-                const forceKeep = Boolean(isSessRunning(ch) || ch.id === activeSessionId || expandedTrees[ch.id])
+                // Only keep explicitly user-expanded, active, or currently running subagents across a folded window;
+                // auto-previewed historical finished subagents fold cleanly into «N 展开!
+                const isExplicitOpen = Boolean(explicitExpandedMap && explicitExpandedMap[ch.id])
+                const forceKeep = Boolean(isSessRunning(ch) || ch.id === activeSessionId || isExplicitOpen)
 
                 let spawnClippedBefore = false
                 if (!forceKeep && spawnIdx != null && firstVisIdx > 0 && spawnIdx < firstVisIdx) {
@@ -3878,21 +3900,24 @@ window.__ModuleLoader__.load({
 
                 const spawnAtom = spawnPid ? (atomByPid.get(spawnPid) || null) : null
                 const returnAtom = returnRes?.placementId ? (atomByPid.get(String(returnRes.placementId)) || null) : null
+                // Orange dashed spawn line sits at the END (right edge) of spawnAtom -> seamless horizontal handoff!
                 const anchorX = spawnAtom
-                  ? spawnAtom.x
+                  ? Math.round(spawnAtom.x + spawnAtom.w / 2)
                   : (spawnClippedBefore ? railMinX : Math.max(ctxStartX, railMinX))
-                // No white pill prefix -> start strictly at the spawn point X (monotonic chronological truth!)
-                const childSpanW = Math.max(24, ch.ctxRoots.length > 0 ? Math.round(ch.ownRailSpanW || ch.w) : Math.round(ch.w))
+                // Green return line sits at the START (left edge) of returnAtom -> flush with longest child!
+                const returnAnchorX = returnAtom ? Math.round(returnAtom.x - returnAtom.w / 2) : null
+                const childSpanW = Math.max(8, ch.ctxRoots.length > 0 ? Math.round(ch.ownRailSpanW || ch.w) : Math.round(ch.w))
                 const childX = Math.max(ctxStartX, Math.round(anchorX))
                 const hasVisibleReturn = Boolean(
                   returnAtom &&
                   returnAtom.id !== spawnAtom?.id &&
                   !isSessRunning(ch) &&
-                  returnAtom.x >= childX + 4,
+                  returnAnchorX != null &&
+                  returnAnchorX >= childX,
                 )
                 const reserveEndX = Math.max(
                   childX + childSpanW,
-                  hasVisibleReturn ? (returnAtom.x + 6) : (childX + childSpanW),
+                  hasVisibleReturn ? returnAnchorX : (childX + childSpanW),
                 )
 
                 mountedItems.push({
@@ -3903,6 +3928,7 @@ window.__ModuleLoader__.load({
                   returnAtom,
                   spawnClippedBefore,
                   anchorX,
+                  returnAnchorX,
                   childX,
                   childSpanW,
                   hasVisibleReturn,
@@ -3969,15 +3995,17 @@ window.__ModuleLoader__.load({
                       }
                     }
                     mountedBoxBySessionId.set(item.ch.id, { box: childBox, tailX, item })
-                    const fromX = item.spawnAtom ? item.spawnAtom.x : railMinX
+                    const fromX = item.spawnAtom ? Math.round(item.spawnAtom.x + item.spawnAtom.w / 2) : railMinX
                     const fromY = item.spawnAtom ? (item.spawnAtom.y + item.spawnAtom.h / 2) : railBaseBottomY
                     const childStartX = childBox.x - childBox.w / 2
                     const childBaseTopY = childBox.y - UNIFORM_BAR_HEIGHT / 2
                     const childBaseBottomY = childBox.y + UNIFORM_BAR_HEIGHT / 2
+                    const returnAnchorX = item.returnAtom ? Math.round(item.returnAtom.x - item.returnAtom.w / 2) : null
                     const hasVisibleReturn = Boolean(
                       item.hasVisibleReturn &&
                       item.returnAtom &&
-                      item.returnAtom.x >= childStartX + 4,
+                      returnAnchorX != null &&
+                      returnAnchorX >= childStartX,
                     )
                     const intentFlows = classifyMountedIntentFlows(s, item.ch)
                     const intentIdSet = new Set()
@@ -4004,7 +4032,7 @@ window.__ModuleLoader__.load({
                       childMidY: childBox.y,
                       childBaseBottomY,
                       hasReturn: hasVisibleReturn,
-                      returnX: hasVisibleReturn ? item.returnAtom.x : null,
+                      returnX: hasVisibleReturn ? returnAnchorX : null,
                       returnY: hasVisibleReturn ? (item.returnAtom.y + item.returnAtom.h / 2) : null,
                       childTailX: tailX,
                       childTailY: childBox.y,
@@ -4235,6 +4263,12 @@ window.__ModuleLoader__.load({
 
           if (Array.isArray(s.mountedCandidateChildren) && s.mountedCandidateChildren.length > 0) {
             for (const mc of s.mountedCandidateChildren) measureSessionTB(mc)
+            const ownWaitGaps = computeWaitGapsForMountedChildren(s, true)
+            if (ownWaitGaps && ownWaitGaps.size > 0) {
+              let extraH = 0
+              for (const g of ownWaitGaps.values()) extraH += Number(g) || 0
+              s.ownRailSpanH = (s.ownRailSpanH || 0) + extraH
+            }
           }
 
           const hasTopAnchor = Boolean(
@@ -4325,7 +4359,7 @@ window.__ModuleLoader__.load({
           }
 
           if (isMountedOnParent && s.ctxRoots.length > 0) {
-            let maxAtomY = topY + s.h
+            let maxAtomY = topY
             for (let k = nodesBeforeRail; k < flatNodes.length; k++) {
               const kn = flatNodes[k]
               if (kn && kn.sessionId === flat.id && !kn.isFrozen) {
@@ -4333,7 +4367,7 @@ window.__ModuleLoader__.load({
                 if (botEdge > maxAtomY) maxAtomY = botEdge
               }
             }
-            const realH = Math.max(20, Math.round(maxAtomY - topY))
+            const realH = Math.max(8, Math.round(maxAtomY - topY))
             flat.h = realH
             flat.y = topY + realH / 2
           }
@@ -4400,6 +4434,7 @@ window.__ModuleLoader__.load({
                 s.mountedCandidateChildren.some((mc) => mc.intentTags && mc.intentTags.length > 0),
               )
 
+              const explicitExpandedMap = options.explicitExpandedSessionIds || null
               for (const ch of s.mountedCandidateChildren) {
                 const childTree = expandedTrees[ch.id] || null
                 const spawnRes = resolveSpawnEventForChildSession(ch, parentTree, childTree)
@@ -4407,7 +4442,8 @@ window.__ModuleLoader__.load({
                 const spawnIdx = spawnPid && pidToIdx.has(spawnPid) ? pidToIdx.get(spawnPid) : null
                 const returnRes = resolveReturnEventForChildSession(ch, parentTree, spawnRes, childTree)
                 const returnIdx = returnRes?.placementIndex != null ? returnRes.placementIndex : null
-                const forceKeep = Boolean(isSessRunning(ch) || ch.id === activeSessionId || expandedTrees[ch.id])
+                const isExplicitOpen = Boolean(explicitExpandedMap && explicitExpandedMap[ch.id])
+                const forceKeep = Boolean(isSessRunning(ch) || ch.id === activeSessionId || isExplicitOpen)
 
                 let spawnClippedBefore = false
                 if (!forceKeep && spawnIdx != null && firstVisIdx > 0 && spawnIdx < firstVisIdx) {
@@ -4428,19 +4464,21 @@ window.__ModuleLoader__.load({
                 const spawnAtom = spawnPid ? (atomByPid.get(spawnPid) || null) : null
                 const returnAtom = returnRes?.placementId ? (atomByPid.get(String(returnRes.placementId)) || null) : null
                 const anchorY = spawnAtom
-                  ? spawnAtom.y
+                  ? Math.round(spawnAtom.y + spawnAtom.h / 2)
                   : (spawnClippedBefore ? railMinY : Math.max(ctxStartY, railMinY))
-                const childSpanH = Math.max(24, ch.ctxRoots.length > 0 ? Math.round(ch.ownRailSpanH || ch.h) : Math.round(ch.h))
+                const returnAnchorY = returnAtom ? Math.round(returnAtom.y - returnAtom.h / 2) : null
+                const childSpanH = Math.max(8, ch.ctxRoots.length > 0 ? Math.round(ch.ownRailSpanH || ch.h) : Math.round(ch.h))
                 const childY = Math.max(ctxStartY, Math.round(anchorY))
                 const hasVisibleReturn = Boolean(
                   returnAtom &&
                   returnAtom.id !== spawnAtom?.id &&
                   !isSessRunning(ch) &&
-                  returnAtom.y >= childY + 4,
+                  returnAnchorY != null &&
+                  returnAnchorY >= childY,
                 )
                 const reserveEndY = Math.max(
                   childY + childSpanH,
-                  hasVisibleReturn ? (returnAtom.y + 6) : (childY + childSpanH),
+                  hasVisibleReturn ? returnAnchorY : (childY + childSpanH),
                 )
 
                 mountedItems.push({
@@ -4451,6 +4489,7 @@ window.__ModuleLoader__.load({
                   returnAtom,
                   spawnClippedBefore,
                   anchorY,
+                  returnAnchorY,
                   childY,
                   childSpanH,
                   hasVisibleReturn,
@@ -4516,14 +4555,16 @@ window.__ModuleLoader__.load({
                     }
                     mountedBoxBySessionId.set(item.ch.id, { box: childBox, tailY, item })
                     const fromX = item.spawnAtom ? (item.spawnAtom.x + item.spawnAtom.w / 2) : railBaseRightX
-                    const fromY = item.spawnAtom ? item.spawnAtom.y : railMinY
+                    const fromY = item.spawnAtom ? Math.round(item.spawnAtom.y + item.spawnAtom.h / 2) : railMinY
                     const childStartY = childBox.y - childBox.h / 2
                     const childBaseLeftX = childBox.x - UNIFORM_BAR_HEIGHT / 2
                     const childBaseRightX = childBox.x + UNIFORM_BAR_HEIGHT / 2
+                    const returnAnchorY = item.returnAtom ? Math.round(item.returnAtom.y - item.returnAtom.h / 2) : null
                     const hasVisibleReturn = Boolean(
                       item.hasVisibleReturn &&
                       item.returnAtom &&
-                      item.returnAtom.y >= childStartY + 4,
+                      returnAnchorY != null &&
+                      returnAnchorY >= childStartY,
                     )
                     const intentFlows = classifyMountedIntentFlows(s, item.ch)
                     const intentIdSet = new Set()
@@ -4551,7 +4592,7 @@ window.__ModuleLoader__.load({
                       childBaseRightX,
                       hasReturn: hasVisibleReturn,
                       returnX: hasVisibleReturn ? (item.returnAtom.x + item.returnAtom.w / 2) : null,
-                      returnY: hasVisibleReturn ? item.returnAtom.y : null,
+                      returnY: hasVisibleReturn ? returnAnchorY : null,
                       childTailX: childBox.x,
                       childTailY: tailY,
                       intentIds: [...intentIdSet],
@@ -14447,6 +14488,7 @@ window.__ModuleLoader__.load({
         return computeTidyTreeLayout(graph, expandedTreesForLayout, expandedContainers, {
           direction: layoutDir,
           activeSessionId: activeSid,
+          explicitExpandedSessionIds: expandedSessionIds,
           selectedBranchTipBySession,
           expandedRuns,
           windowOffsets,
@@ -14893,7 +14935,6 @@ window.__ModuleLoader__.load({
           const cid = lnk?.childSessionId
           if (!cid || collapsedMountedRails[cid]) continue
           targets.push(cid)
-          if (targets.length >= 64) break
         }
         if (targets.length === 0) return
         setAutoMountedSessionIds((prev) => {
@@ -17866,6 +17907,8 @@ window.__ModuleLoader__.load({
         }
 
         const isPlacementPinned = Boolean(p.pinned ?? p.node?.pinned)
+        // Mounted subagents terminate cleanly at their flush green return edge -> hide redundant trailing cursor dot!
+        const showCursorDot = Boolean(p.isCursor) && !Boolean(layout.byId.get(n.sessionId)?.mountedOnParent)
         const parts = n.isCompression
           ? renderCompressionAtomParts({
               left,
@@ -17879,7 +17922,7 @@ window.__ModuleLoader__.load({
               frozen: false,
               pinned: isPlacementPinned,
               isViewportMatch,
-              isCursor: Boolean(p.isCursor),
+              isCursor: showCursorDot,
               isSelected,
               isMatch,
               isHovered,
@@ -17897,7 +17940,7 @@ window.__ModuleLoader__.load({
                 isAuto: Boolean(p.isAutoGroup || p.containerKind === 'auto-group'),
                 pinned: isPlacementPinned,
                 isViewportMatch,
-                isCursor: Boolean(p.isCursor),
+                isCursor: showCursorDot,
                 isSelected,
                 isMatch,
                 isHovered,
@@ -17917,7 +17960,7 @@ window.__ModuleLoader__.load({
                 omitted: n.isOmitted,
                 frozen: false,
                 pinned: isPlacementPinned,
-                isCursor: Boolean(p.isCursor),
+                isCursor: showCursorDot,
                 isViewportMatch,
                 isForkPoint: Boolean(p.isForkPoint),
                 isSelected,
@@ -20095,7 +20138,7 @@ window.__ModuleLoader__.load({
                         : `M ${lnk.fromX.toFixed(1)} ${lnk.fromY.toFixed(1)} L ${lnk.fromX.toFixed(1)} ${entryY.toFixed(1)} L ${entryX.toFixed(1)} ${entryY.toFixed(1)}`
                     }
 
-                    // 2. Orthogonal return join (straight horizontal/vertical wait extension -> crisp 90° return into parent R!)
+                    // 2. Orthogonal return join (flush vertical seam with longest child -> directly into parent returnAtom START edge!)
                     let returnD = null
                     let arrowPts = null
                     if (lnk.hasReturn && Number.isFinite(lnk.returnX) && Number.isFinite(lnk.returnY)) {
@@ -20103,13 +20146,19 @@ window.__ModuleLoader__.load({
                         const tailY = lnk.childEndY ?? lnk.childTailY
                         const midX = lnk.childMidX ?? lnk.childTailX
                         const retY = Math.max(tailY, lnk.returnY)
-                        returnD = `M ${midX.toFixed(1)} ${tailY.toFixed(1)} L ${midX.toFixed(1)} ${retY.toFixed(1)} L ${(lnk.returnX + 3).toFixed(1)} ${retY.toFixed(1)}`
+                        const isFlush = Math.abs(retY - tailY) <= 1.5
+                        returnD = isFlush
+                          ? `M ${(lnk.childBaseRightX ?? midX).toFixed(1)} ${retY.toFixed(1)} L ${(lnk.returnX + 3).toFixed(1)} ${retY.toFixed(1)}`
+                          : `M ${midX.toFixed(1)} ${tailY.toFixed(1)} L ${midX.toFixed(1)} ${retY.toFixed(1)} L ${(lnk.returnX + 3).toFixed(1)} ${retY.toFixed(1)}`
                         arrowPts = `${lnk.returnX.toFixed(1)},${retY.toFixed(1)} ${(lnk.returnX + 4.5).toFixed(1)},${(retY - 2.5).toFixed(1)} ${(lnk.returnX + 4.5).toFixed(1)},${(retY + 2.5).toFixed(1)}`
                       } else {
                         const tailX = lnk.childEndX ?? lnk.childTailX
                         const midY = lnk.childMidY ?? lnk.childTailY
                         const retX = Math.max(tailX, lnk.returnX)
-                        returnD = `M ${tailX.toFixed(1)} ${midY.toFixed(1)} L ${retX.toFixed(1)} ${midY.toFixed(1)} L ${retX.toFixed(1)} ${(lnk.returnY + 3).toFixed(1)}`
+                        const isFlush = Math.abs(retX - tailX) <= 1.5
+                        returnD = isFlush
+                          ? `M ${retX.toFixed(1)} ${(lnk.childBaseBottomY ?? midY).toFixed(1)} L ${retX.toFixed(1)} ${(lnk.returnY + 3).toFixed(1)}`
+                          : `M ${tailX.toFixed(1)} ${midY.toFixed(1)} L ${retX.toFixed(1)} ${midY.toFixed(1)} L ${retX.toFixed(1)} ${(lnk.returnY + 3).toFixed(1)}`
                         arrowPts = `${retX.toFixed(1)},${lnk.returnY.toFixed(1)} ${(retX - 2.5).toFixed(1)},${(lnk.returnY + 4.5).toFixed(1)} ${(retX + 2.5).toFixed(1)},${(lnk.returnY + 4.5).toFixed(1)}`
                       }
                     }
@@ -20304,7 +20353,7 @@ window.__ModuleLoader__.load({
                 )
               })(),
 
-              // Layer 5.5: Context-Rail Intent Chapter Bars (uniform solid blue rounded bars; completed has closed end cap, unfinished has clean rounded end without cap)
+              // Layer 5.5: Context-Rail Intent Chapter Bars (uniform solid blue rounded bars; completed has closed end cap, handoff stops cleanly at orange spawn line WITHOUT green dot!)
               intentChapterOverlays.bands.length > 0 && (() => {
                 const hovSessionNode = hoveredId ? layout.byId.get(hoveredId) : null
                 const hovSubIntentIds = new Set(
@@ -20314,6 +20363,22 @@ window.__ModuleLoader__.load({
                         .filter(Boolean)
                     : [],
                 )
+                // Collect orange spawn-line handoff positions per (parentSessionId, intentId) so handed-off
+                // parent intent bars stop cleanly at the orange dashed line without a misleading green "completed" dot!
+                const handoffAnchorsByKey = new Map()
+                for (const lnk of (layout.mountedSubagentLinks || [])) {
+                  if (!lnk || !lnk.parentSessionId) continue
+                  const anchorCoord = layoutDir === 'tb' ? lnk.fromY : lnk.fromX
+                  if (!Number.isFinite(anchorCoord)) continue
+                  for (const fl of (lnk.intentFlows || [])) {
+                    if (!fl || fl.mode === 'independent') continue
+                    const pid = fl.parentIntentId || fl.intentId
+                    if (!pid) continue
+                    const k = `${lnk.parentSessionId}::${pid}`
+                    if (!handoffAnchorsByKey.has(k)) handoffAnchorsByKey.set(k, [])
+                    handoffAnchorsByKey.get(k).push(anchorCoord)
+                  }
+                }
                 return h('g', {
                   className: 'nt-layer-intent-chapters',
                   'data-nt-intent-chapters': '1',
@@ -20324,10 +20389,25 @@ window.__ModuleLoader__.load({
                       hovSubIntentIds.has(band.nodeId)
                     const barBlue = dark ? '#60a5fa' : '#2563eb'
                     const endCapColor = dark ? '#4ade80' : '#16a34a'
+                    // Check whether this parent intent band terminates right at an orange spawn-handoff line
+                    const hAnchors = handoffAnchorsByKey.get(`${band.sessionId}::${band.nodeId}`) || null
+                    let matchedHandoffCoord = null
+                    if (hAnchors && hAnchors.length > 0) {
+                      const bandEnd = isTB ? band.endY : band.endX
+                      for (const hc of hAnchors) {
+                        if (Math.abs(bandEnd - hc) <= 14) {
+                          matchedHandoffCoord = hc
+                          break
+                        }
+                      }
+                    }
+                    const effectiveHasEndCap = Boolean(band.hasEndCap && matchedHandoffCoord == null)
+                    const effW = !isTB && matchedHandoffCoord != null ? Math.max(4, matchedHandoffCoord - band.x) : band.w
+                    const effH = isTB && matchedHandoffCoord != null ? Math.max(4, matchedHandoffCoord - band.y) : band.h
                     const visX = isTB ? (band.x - 1.3) : band.x
                     const visY = isTB ? band.y : (band.y - 1.3)
-                    const visW = isTB ? 2.6 : band.w
-                    const visH = isTB ? band.h : 2.6
+                    const visW = isTB ? 2.6 : effW
+                    const visH = isTB ? effH : 2.6
                     const updateHoverFromEvent = (e) => {
                       const rect = canvasRectRef.current
                       const hasPtr = e && Number.isFinite(e.clientX) && Number.isFinite(e.clientY) && (e.clientX !== 0 || e.clientY !== 0) && rect && rect.width > 0
@@ -20342,7 +20422,8 @@ window.__ModuleLoader__.load({
                       'data-intent-session-id': band.sessionId,
                       'data-intent-status': band.status,
                       'data-intent-completed': band.isCompleted ? '1' : '0',
-                      'data-intent-has-endcap': band.hasEndCap ? '1' : '0',
+                      'data-intent-has-endcap': effectiveHasEndCap ? '1' : '0',
+                      'data-intent-handoff-clipped': matchedHandoffCoord != null ? '1' : '0',
                       'data-intent-open-tail': band.openTail ? '1' : '0',
                       'data-intent-lane': String(band.lane),
                       onMouseDown: (e) => e.stopPropagation(),
@@ -20357,8 +20438,8 @@ window.__ModuleLoader__.load({
                       h('rect', {
                         x: isTB ? visX - 4.5 : visX - 2,
                         y: isTB ? visY - 2 : visY - 4.5,
-                        width: isTB ? visW + 9 : visW + (band.hasEndCap ? 8 : 4),
-                        height: isTB ? visH + (band.hasEndCap ? 8 : 4) : visH + 9,
+                        width: isTB ? visW + 9 : visW + (effectiveHasEndCap ? 8 : 4),
+                        height: isTB ? visH + (effectiveHasEndCap ? 8 : 4) : visH + 9,
                         fill: 'transparent',
                         stroke: 'none',
                       }),
@@ -20372,7 +20453,7 @@ window.__ModuleLoader__.load({
                         opacity: isHov ? 1 : 0.78,
                         pointerEvents: 'none',
                       }),
-                      band.hasEndCap && h('circle', {
+                      effectiveHasEndCap && h('circle', {
                         cx: band.endX,
                         cy: band.endY,
                         r: isHov ? 3.2 : 2.6,
