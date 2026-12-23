@@ -354,3 +354,398 @@ test('5. Open Intent Tree lens groups main sessions by intent root and activeInt
   const visSessions = layoutFiltered.nodes.filter((n) => n.kind === 'session')
   assert.deepEqual(visSessions.map((s) => s.id), ['s-m1'])
 })
+
+test('6. Compact base-bar swimlanes, orthogonal wait-gap stretch (longer child stretches parent), and isomorphic long-subagent folding', () => {
+  const { computeTidyTreeLayout, UNIFORM_BAR_HEIGHT } = loadClientHelpers()
+  const t0 = 1766500000000
+
+  // Parent has short [spawn, return] gap (p2 -> p3), while sub-long has 90 steps!
+  const parentPlacements = Array.from({ length: 6 }, (_, i) => ({
+    id: `p_${i + 1}`,
+    parentId: i > 0 ? `p_${i}` : null,
+    childIds: i < 5 ? [`p_${i + 2}`] : [],
+    kind: i % 2 === 0 ? 'user' : 'assistant',
+    title: `Main step ${i + 1}`,
+    summary: `Step ${i + 1}`,
+    turn: i + 1,
+    effectiveTokens: 300,
+    totalTokens: 300,
+    isOnActivePath: true,
+    inActiveModelView: true,
+    isCursor: i === 5,
+    createdAt: t0 + i * 2000,
+  }))
+
+  // 90-step long subagent with huge token counts (to verify compact base-bar row spacing & isomorphic folding)
+  const longSubPlacements = Array.from({ length: 90 }, (_, i) => ({
+    id: `ls_${i + 1}`,
+    parentId: i > 0 ? `ls_${i}` : null,
+    childIds: i < 89 ? [`ls_${i + 2}`] : [],
+    kind: i % 2 === 0 ? 'tool-call' : 'assistant',
+    title: `Long sub step ${i + 1}`,
+    summary: `Work ${i + 1}`,
+    turn: i + 1,
+    effectiveTokens: 8000,
+    totalTokens: 8000,
+    isOnActivePath: true,
+    inActiveModelView: true,
+    isCursor: i === 89,
+    createdAt: t0 + 2100 + i * 20,
+  }))
+
+  // Second parallel subagent on lane 1 with tall token pillars
+  const sub2Placements = Array.from({ length: 5 }, (_, i) => ({
+    id: `s2_${i + 1}`,
+    parentId: i > 0 ? `s2_${i}` : null,
+    childIds: i < 4 ? [`s2_${i + 2}`] : [],
+    kind: 'assistant',
+    title: `Sub2 step ${i + 1}`,
+    effectiveTokens: 12000,
+    totalTokens: 12000,
+    isOnActivePath: true,
+    inActiveModelView: true,
+    isCursor: i === 4,
+    createdAt: t0 + 2200 + i * 50,
+  }))
+
+  const graph = {
+    workspace: '/tmp/ws',
+    nodes: [
+      { id: 'WORKSPACE_ROOT', kind: 'workspace', title: 'ws' },
+      { id: 's-main', kind: 'session', isMain: true, parentId: 'WORKSPACE_ROOT', title: 'Main', createdAtMs: t0 },
+      { id: 's-long', kind: 'session', isMain: false, parentId: 's-main', title: 'LongWorker', agentName: 'LongWorker', createdAtMs: t0 + 2050 },
+      { id: 's-tall', kind: 'session', isMain: false, parentId: 's-main', title: 'TallWorker', agentName: 'TallWorker', createdAtMs: t0 + 2150 },
+    ],
+  }
+
+  const expandedTrees = {
+    's-main': {
+      sessionId: 's-main',
+      hasContextTree: true,
+      placements: parentPlacements,
+      activeCursorPlacementId: 'p_6',
+      spawnEvents: [
+        { placementId: 'p_2', childSessionId: 's-long', childName: 'LongWorker', turn: 2 },
+        { placementId: 'p_2', childSessionId: 's-tall', childName: 'TallWorker', turn: 2 },
+      ],
+      returnEvents: [
+        { placementId: 'p_3', childSessionId: 's-long', childName: 'LongWorker', turn: 3, status: 'finished' },
+        { placementId: 'p_5', childSessionId: 's-tall', childName: 'TallWorker', turn: 5, status: 'finished' },
+      ],
+    },
+    's-long': {
+      sessionId: 's-long',
+      hasContextTree: true,
+      placements: longSubPlacements,
+      activeCursorPlacementId: 'ls_90',
+    },
+    's-tall': {
+      sessionId: 's-tall',
+      hasContextTree: true,
+      placements: sub2Placements,
+      activeCursorPlacementId: 's2_5',
+    },
+  }
+
+  const layout = computeTidyTreeLayout(graph, expandedTrees, {}, {
+    direction: 'lr',
+    activeSessionId: 's-main',
+    expandedSessionChildren: { 's-main': true },
+    tokenHeight: { enabled: true, mode: 'token', scale: 'log' },
+    railWindowPx: 640,
+  })
+
+  // 1. Long 90-step subagent must fold isomorphically with its own rail-anchor chip!
+  const longSubAnchors = layout.nodes.filter((n) => n.kind === 'rail-anchor' && n.sessionId === 's-long')
+  assert.ok(longSubAnchors.length >= 1, 'expected 90-step mounted subagent to fold with rail-anchor')
+
+  // 2. Mounted subagent box height is strictly UNIFORM_BAR_HEIGHT (18px, NO 120px white card!)
+  const longNode = layout.byId.get('s-long')
+  const tallNode = layout.byId.get('s-tall')
+  assert.equal(longNode.h, UNIFORM_BAR_HEIGHT)
+  assert.equal(tallNode.h, UNIFORM_BAR_HEIGHT)
+
+  // 3. Compact base-bar row spacing: vertical pitch between lane 0 and lane 1 ignores tall valSpan spikes (<< 80px!)
+  const lanePitch = Math.abs(tallNode.y - longNode.y)
+  assert.ok(lanePitch >= UNIFORM_BAR_HEIGHT + 6 && lanePitch <= 64, `expected compact lane pitch, got ${lanePitch}px`)
+
+  // 4. Orthogonal time-aligned wait-gap: s-long returns to p_3, so parent's p_3 was stretched rightward >= s-long's end!
+  const longLink = layout.mountedSubagentLinks.find((l) => l.childSessionId === 's-long')
+  assert.ok(longLink && longLink.hasReturn, 'expected visible return on s-long')
+  assert.ok(
+    longLink.returnX >= longLink.childEndX - 2,
+    `expected parent returnX (${longLink.returnX}) >= childEndX (${longLink.childEndX}) after wait-gap stretch`,
+  )
+})
+
+test('7. Three-level intent handoff streams classify same, sub-intent, inherited, and independent accurately', () => {
+  const { computeTidyTreeLayout, deriveIntentHierarchyFromSnapshot } = loadClientHelpers()
+  const t0 = 1766500000000
+  const hier = deriveIntentHierarchyFromSnapshot({
+    nodes: [
+      { id: 'N-parent', title: 'Main Goal', status: 'running', parentId: null },
+      { id: 'N-sub', title: 'Sub Task', status: 'accepted', parentId: 'N-parent' },
+      { id: 'N-other', title: 'Side Task', status: 'running', parentId: null },
+    ],
+  })
+
+  const parentPlacements = Array.from({ length: 6 }, (_, i) => ({
+    id: `p_${i + 1}`,
+    parentId: i > 0 ? `p_${i}` : null,
+    childIds: i < 5 ? [`p_${i + 2}`] : [],
+    kind: i % 2 === 0 ? 'user' : 'assistant',
+    title: `Step ${i + 1}`,
+    turn: i + 1,
+    effectiveTokens: 200,
+    totalTokens: 200,
+    isOnActivePath: true,
+    inActiveModelView: true,
+    isCursor: i === 5,
+    createdAt: t0 + i * 1000,
+  }))
+
+  const graph = {
+    workspace: '/tmp/ws',
+    nodes: [
+      { id: 'WORKSPACE_ROOT', kind: 'workspace', title: 'ws' },
+      { id: 's-main', kind: 'session', isMain: true, parentId: 'WORKSPACE_ROOT', title: 'Main', createdAtMs: t0 },
+      { id: 's-same', kind: 'session', isMain: false, parentId: 's-main', title: 'Same', createdAtMs: t0 + 1000 },
+      { id: 's-split', kind: 'session', isMain: false, parentId: 's-main', title: 'Split', createdAtMs: t0 + 2000 },
+      { id: 's-inh', kind: 'session', isMain: false, parentId: 's-main', title: 'Inherited', createdAtMs: t0 + 3000 },
+      { id: 's-ind', kind: 'session', isMain: false, parentId: 's-main', title: 'Independent', createdAtMs: t0 + 4000 },
+    ],
+  }
+  const expandedTrees = {
+    's-main': {
+      sessionId: 's-main',
+      hasContextTree: true,
+      placements: parentPlacements,
+      activeCursorPlacementId: 'p_6',
+      spawnEvents: [
+        { placementId: 'p_1', childSessionId: 's-same', childName: 'Same', turn: 1 },
+        { placementId: 'p_2', childSessionId: 's-split', childName: 'Split', turn: 2 },
+        { placementId: 'p_3', childSessionId: 's-inh', childName: 'Inherited', turn: 3 },
+        { placementId: 'p_4', childSessionId: 's-ind', childName: 'Independent', turn: 4 },
+      ],
+      returnEvents: [
+        { placementId: 'p_5', childSessionId: 's-same', childName: 'Same', turn: 5, status: 'finished' },
+        { placementId: 'p_5', childSessionId: 's-split', childName: 'Split', turn: 5, status: 'finished' },
+      ],
+    },
+  }
+  const intentLinksBySession = {
+    's-main': [{ nodeId: 'N-parent', title: 'Main Goal', status: 'running' }],
+    's-same': [{ nodeId: 'N-parent', title: 'Main Goal', status: 'running' }],
+    's-split': [{ nodeId: 'N-sub', title: 'Sub Task', status: 'accepted' }],
+    's-ind': [{ nodeId: 'N-other', title: 'Side Task', status: 'running' }],
+  }
+
+  const layout = computeTidyTreeLayout(graph, expandedTrees, {}, {
+    direction: 'lr',
+    activeSessionId: 's-main',
+    expandedSessionChildren: { 's-main': true },
+    intentLinksBySession,
+    intentHierarchy: hier,
+  })
+
+  const byChild = new Map(layout.mountedSubagentLinks.map((l) => [l.childSessionId, l]))
+  assert.equal(byChild.get('s-same')?.intentFlows?.[0]?.mode, 'same')
+  assert.equal(byChild.get('s-split')?.intentFlows?.[0]?.mode, 'sub-intent')
+  assert.equal(byChild.get('s-split')?.intentFlows?.[0]?.parentIntentId, 'N-parent')
+  assert.equal(byChild.get('s-split')?.intentFlows?.[0]?.isCompleted, true)
+  assert.equal(byChild.get('s-inh')?.intentFlows?.[0]?.mode, 'inherited')
+  assert.equal(byChild.get('s-ind')?.intentFlows?.[0]?.mode, 'independent')
+  assert.equal(byChild.get('s-ind')?.intentFlows?.[0]?.parentIntentId, null)
+})
+
+test('8. React UI: mounted subagents hide default white pills (float on hover), split valbar Z-layers & render orthogonal connectors', async (t) => {
+  const { JSDOM } = await import('jsdom')
+  const React = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { act } = React
+
+  const dom = new JSDOM('<!doctype html><html><body><main data-conversation-scroll></main><aside id="mount"></aside></body></html>', {
+    pretendToBeVisual: true,
+    url: 'https://fixture.invalid',
+  })
+  const w = dom.window
+  const frames = new Map()
+  let frameSeq = 0
+  let now = 0
+
+  const t0 = 1766500000000
+  const workspace = '/tmp/ws-ui'
+  const graphResp = {
+    ok: true,
+    workspace,
+    rootId: 'WORKSPACE_ROOT',
+    stats: { total: 2, mains: 1, children: 1 },
+    nodes: [
+      { id: 'WORKSPACE_ROOT', kind: 'workspace', title: 'ws-ui', parentId: null },
+      { id: 's-main', kind: 'session', isMain: true, parentId: 'WORKSPACE_ROOT', title: 'Main UI', createdAtMs: t0, hasContextTree: true },
+      { id: 's-sub', kind: 'session', isMain: false, parentId: 's-main', title: 'Sub UI', agentName: 'Sub UI', createdAtMs: t0 + 1500, hasContextTree: true },
+    ],
+    edges: [
+      { source: 'WORKSPACE_ROOT', target: 's-main' },
+      { source: 's-main', target: 's-sub' },
+    ],
+  }
+  const mainTree = {
+    ok: true,
+    sessionId: 's-main',
+    hasContextTree: true,
+    activeCursorPlacementId: 'p_4',
+    placements: [1, 2, 3, 4].map((n) => ({
+      id: `p_${n}`,
+      parentId: n > 1 ? `p_${n - 1}` : null,
+      childIds: n < 4 ? [`p_${n + 1}`] : [],
+      kind: n % 2 === 1 ? 'user' : 'assistant',
+      title: `Main ${n}`,
+      effectiveTokens: 4000,
+      totalTokens: 4000,
+      isOnActivePath: true,
+      inActiveModelView: true,
+      isCursor: n === 4,
+      createdAt: t0 + n * 1000,
+    })),
+    spawnEvents: [{ placementId: 'p_2', childSessionId: 's-sub', childName: 'Sub UI', turn: 2 }],
+    returnEvents: [{ placementId: 'p_4', childSessionId: 's-sub', childName: 'Sub UI', turn: 4, status: 'finished' }],
+  }
+  const subTree = {
+    ok: true,
+    sessionId: 's-sub',
+    hasContextTree: true,
+    activeCursorPlacementId: 'sp_2',
+    placements: [1, 2].map((n) => ({
+      id: `sp_${n}`,
+      parentId: n > 1 ? `sp_${n - 1}` : null,
+      childIds: n < 2 ? [`sp_${n + 1}`] : [],
+      kind: 'assistant',
+      title: `Sub ${n}`,
+      effectiveTokens: 6000,
+      totalTokens: 6000,
+      isOnActivePath: true,
+      inActiveModelView: true,
+      isCursor: n === 2,
+      createdAt: t0 + 1600 + n * 400,
+    })),
+  }
+
+  w.__DSH_INTENT_TREE_LINKS__ = {
+    [workspace]: {
+      's-main': [{ nodeId: 'N-1', title: 'Goal 1', status: 'running', parentId: null }],
+      's-sub': [{ nodeId: 'N-1', title: 'Goal 1', status: 'running', parentId: null }],
+    },
+  }
+
+  const mockFetch = async (url) => {
+    const s = String(url)
+    if (s.includes('dsh-intent-tree.session-links')) {
+      return new Response('Not Found', { status: 404 })
+    }
+    if (s.includes('session-tree')) {
+      const u = new URL(s, 'http://localhost')
+      const sid = u.searchParams.get('sessionId')
+      const body = sid === 's-main' ? mainTree : sid === 's-sub' ? subTree : { ok: true, sessionId: sid, placements: [] }
+      return new Response(JSON.stringify(body), { status: 200 })
+    }
+    return new Response(JSON.stringify(graphResp), { status: 200 })
+  }
+
+  const globals = {
+    window: w,
+    document: w.document,
+    localStorage: w.localStorage,
+    MutationObserver: w.MutationObserver,
+    CustomEvent: w.CustomEvent,
+    MouseEvent: w.MouseEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: (fn) => (frames.set(++frameSeq, fn), frameSeq),
+    cancelAnimationFrame: (id) => frames.delete(id),
+    fetch: mockFetch,
+  }
+  const saved = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
+  Object.assign(globalThis, globals)
+
+  w.HTMLElement.prototype.getBoundingClientRect = function () {
+    return { left: 0, top: 0, width: 900, height: 600, right: 900, bottom: 600 }
+  }
+
+  const mount = w.document.getElementById('mount')
+  const root = createRoot(mount)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    w.close()
+    for (const [k, desc] of saved) {
+      if (desc) Object.defineProperty(globalThis, k, desc)
+      else delete globalThis[k]
+    }
+  })
+
+  const flush = async () => {
+    for (let i = 0; i < 4; i++) {
+      await act(async () => {
+        for (let j = 0; j < 8; j++) {
+          const batch = [...frames.values()]
+          frames.clear()
+          now += 40
+          for (const cb of batch) cb(performance.now() + now)
+        }
+      })
+    }
+  }
+
+  const { NodeTreeApp } = loadClientHelpers()
+  const useSessions = (sel) => sel({
+    byId: {
+      's-main': { id: 's-main', cwd: workspace, retainedBy: { mainView: 1 }, status: 'idle' },
+      's-sub': { id: 's-sub', cwd: workspace, status: 'idle' },
+    },
+  })
+
+  await act(async () => {
+    root.render(React.createElement(NodeTreeApp, { ctx: {}, sessionId: 's-main', useSessions }))
+  })
+  await flush()
+
+  // 1. Mounted subagent floats its nameplate hidden by default (NO default white card!)
+  const floatPill = mount.querySelector('[data-session-id="s-sub"] [data-mounted-float-pill]')
+  assert.ok(floatPill, 'expected mounted floating nameplate element')
+  assert.equal(floatPill.getAttribute('data-mounted-float-pill'), 'hidden')
+
+  // 2. Orthogonal connector + intent handoff stream rendered with straight L segments (no Bezier C curve on return!)
+  const mountLink = mount.querySelector('[data-mounted-link="s-sub"][data-mounted-orthogonal="1"]')
+  assert.ok(mountLink, 'expected orthogonal mounted connector group')
+  const retPath = mountLink.querySelector('[data-mounted-return-arc="s-sub"]')
+  assert.ok(retPath, 'expected orthogonal return path')
+  assert.ok(!retPath.getAttribute('d').includes('C'), `expected orthogonal L return path without Bezier C, got ${retPath.getAttribute('d')}`)
+  assert.ok(mountLink.querySelector('[data-intent-handoff="N-1"][data-intent-handoff-mode="same"]'), 'expected same-intent handoff stream')
+
+  // 3. Switch to TokenHeight mode -> verify 2-layer Z-ordering (valbars behind base atoms; hovering sub promotes sub valbars to spotlight!)
+  const tokBtn = mount.querySelector('[data-nt-viz-mode]')
+  assert.ok(tokBtn, 'expected viz mode toggle button')
+  await act(async () => { tokBtn.click() })
+  await flush()
+  const bgValLayer = mount.querySelector('[data-nt-valbar-layer="background"]')
+  const atomBaseLayer = mount.querySelector('.nt-layer-atoms')
+  assert.ok(bgValLayer && atomBaseLayer, 'expected split background valbar layer and front base atom layer')
+  // Background valbar layer MUST appear before .nt-layer-atoms in SVG DOM order!
+  assert.ok(Boolean(bgValLayer.compareDocumentPosition(atomBaseLayer) & 4), 'valbar background layer must precede solid base atom layer')
+
+  // Hover a subagent atom -> nameplate floats open AND subagent valbars move to top spotlight layer!
+  const subAtom = mount.querySelector('[data-node-id="ctx::s-sub::sp_1"]')
+  assert.ok(subAtom, 'expected auto-previewed inline subagent atom')
+  await act(async () => {
+    subAtom.dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true }))
+  })
+  await flush()
+  assert.equal(
+    mount.querySelector('[data-session-id="s-sub"] [data-mounted-float-pill]')?.getAttribute('data-mounted-float-pill'),
+    'open',
+    'hovering subagent rail atom must reveal left-floating nameplate',
+  )
+  const spotLayer = mount.querySelector('[data-nt-valbar-layer="spotlight"]')
+  assert.ok(spotLayer, 'hovering subagent must promote its value pillars to top spotlight layer')
+  assert.ok(Boolean(atomBaseLayer.compareDocumentPosition(spotLayer) & 4), 'spotlight valbar layer must render AFTER solid base atom layer')
+  assert.ok(spotLayer.querySelector('[data-atom-session-id="s-sub"]'), 'spotlight layer must contain hovered subagent value bars')
+})
