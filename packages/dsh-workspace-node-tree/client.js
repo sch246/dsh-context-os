@@ -3648,7 +3648,8 @@ window.__ModuleLoader__.load({
         assignSessionTB(panoramaRoot, cfg.rootX, cfg.rootY, null, 0)
       }
 
-      // Register Scene-Native Linear Rail Virtual Windows from assigned node coordinates
+      // Register Scene-Native Linear Rail Virtual Windows from assigned node BASE-BAND coordinates only
+      // (Height extension bars above LR rails / right of TB rails stay outside rail hitboxes so dragging them pans the canvas)
       for (const rw of pendingRailWindows) {
         let rMinX = Infinity
         let rMaxX = -Infinity
@@ -3656,15 +3657,29 @@ window.__ModuleLoader__.load({
         let rMaxY = -Infinity
         for (const mid of rw.memberIds || []) {
           const fn = byId.get(mid)
-          if (!fn) continue
-          if (fn.x - fn.w / 2 < rMinX) rMinX = fn.x - fn.w / 2
-          if (fn.x + fn.w / 2 > rMaxX) rMaxX = fn.x + fn.w / 2
-          if (fn.y - fn.h / 2 < rMinY) rMinY = fn.y - fn.h / 2
-          if (fn.y + fn.h / 2 > rMaxY) rMaxY = fn.y + fn.h / 2
+          if (!fn || fn.kind === 'rail-anchor' || fn.kind === 'window-anchor') continue
+          const left = fn.x - fn.w / 2
+          const top = fn.y - fn.h / 2
+          if (rw.direction === 'tb') {
+            const valW = Math.max(0, Math.min(fn.w, Number(fn.valSpan) || 0))
+            const baseW = fn.baseSpan != null ? Math.max(1, Math.min(fn.w - valW, Number(fn.baseSpan) || 0)) : Math.max(1, fn.w - valW)
+            const baseLeft = left
+            const baseRight = left + baseW
+            if (baseLeft < rMinX) rMinX = baseLeft
+            if (baseRight > rMaxX) rMaxX = baseRight
+            if (top < rMinY) rMinY = top
+            if (top + fn.h > rMaxY) rMaxY = top + fn.h
+          } else {
+            const valH = Math.max(0, Math.min(fn.h, Number(fn.valSpan) || 0))
+            const baseTop = top + valH
+            const baseBot = top + fn.h
+            if (left < rMinX) rMinX = left
+            if (left + fn.w > rMaxX) rMaxX = left + fn.w
+            if (baseTop < rMinY) rMinY = baseTop
+            if (baseBot > rMaxY) rMaxY = baseBot
+          }
         }
         if (Number.isFinite(rMinX) && Number.isFinite(rMinY)) {
-          const padX = rw.direction === 'lr' ? 10 : 20
-          const padY = rw.direction === 'lr' ? 20 : 10
           virtualWindows.push({
             kind: 'rail',
             groupKey: rw.groupKey,
@@ -3678,10 +3693,10 @@ window.__ModuleLoader__.load({
             hiddenBefore: rw.hiddenBefore,
             hiddenAfter: rw.hiddenAfter,
             isExpandedAll: rw.isExpandedAll,
-            minX: rMinX - padX,
-            maxX: rMaxX + padX,
-            minY: rMinY - padY,
-            maxY: rMaxY + padY,
+            minX: rw.direction === 'tb' ? rMinX - 8 : rMinX - 10,
+            maxX: rw.direction === 'tb' ? rMaxX + 2 : rMaxX + 10,
+            minY: rw.direction === 'tb' ? rMinY - 10 : rMinY - 2,
+            maxY: rw.direction === 'tb' ? rMaxY + 10 : rMaxY + 8,
           })
         }
       }
@@ -4141,10 +4156,14 @@ window.__ModuleLoader__.load({
     /* ======================================================================
        FORMATTERS & SEMANTIC METADATA (PAPER-AND-INK PALETTE)
        ====================================================================== */
+    const MIN_VALID_TIMESTAMP_MS = 946684800000 // 2000-01-01T00:00:00Z — guard against 0 / synthetic small ints (01-01 08:00:00)
+
     function fmtTime(ms) {
-      if (!ms || !Number.isFinite(Number(ms))) return '—'
+      const n = Number(ms)
+      if (!Number.isFinite(n) || n < MIN_VALID_TIMESTAMP_MS) return '—'
       try {
-        const d = new Date(Number(ms))
+        const d = new Date(n)
+        if (Number.isNaN(d.getTime())) return '—'
         const mm = String(d.getMonth() + 1).padStart(2, '0')
         const dd = String(d.getDate()).padStart(2, '0')
         const hh = String(d.getHours()).padStart(2, '0')
@@ -4157,7 +4176,7 @@ window.__ModuleLoader__.load({
 
     function fmtTimeSec(ms) {
       const n = Number(ms)
-      if (!Number.isFinite(n) || n <= 0) return null
+      if (!Number.isFinite(n) || n < MIN_VALID_TIMESTAMP_MS) return null
       try {
         const d = new Date(n)
         if (Number.isNaN(d.getTime())) return null
@@ -4273,6 +4292,108 @@ window.__ModuleLoader__.load({
     function isInsideNodeTreePanel(el) {
       if (!el || typeof el.closest !== 'function') return false
       return Boolean(el.closest('.nt-root') || el.closest('[data-sidebar-right-tab]'))
+    }
+
+    const PURE_STATUS_DURATION_RE = /^(?:turn\s*\d+\s*·\s*)?(?:(?:已完成|执行完成|已取消|已中止|运行中|思考中|处理中|done|completed)\s*)+(?:[，,·:\s]*(?:用时|耗时|took)\s*[\d.]+\s*(?:ms|s|m|秒|分|分钟|小时)?(?:\s*[\d.]+\s*(?:秒|s))?)?$/i
+
+    function isPureStatusDurationText(rawText) {
+      const text = String(rawText || '').replace(/\s+/g, ' ').trim()
+      if (!text) return true
+      return PURE_STATUS_DURATION_RE.test(text)
+    }
+
+    function isEmptyLiveStatusShell(dp) {
+      if (!dp || typeof dp !== 'object') return true
+      const isGrp = Boolean(
+        dp.isGroup ||
+        dp.isAutoGroup ||
+        dp.containerKind === 'auto-group' ||
+        dp.containerKind === 'group' ||
+        dp.semanticKind === 'auto-group' ||
+        dp.semanticKind === 'fold-group',
+      )
+      const kidsLen = Array.isArray(dp.containerChildren) ? dp.containerChildren.length : 0
+      const memberCnt = Number(dp.memberCount) || 0
+      if (isGrp && kidsLen === 0 && memberCnt === 0) return true
+      if (isPureStatusDurationText(dp.summary || dp.title || '')) return true
+      return false
+    }
+
+    function mergeDomLiveTailPlacements(existing, domLivePlacements, sessionId) {
+      const liveList = Array.isArray(domLivePlacements) ? domLivePlacements : []
+      if (liveList.length === 0) return existing || null
+      const existingPlacements = Array.isArray(existing?.placements) ? existing.placements : []
+      if (existingPlacements.length === 0) {
+        const cleaned = liveList.filter((dp) => !isEmptyLiveStatusShell(dp))
+        if (cleaned.length === 0) return existing || null
+        return {
+          sessionId,
+          hasContextTree: true,
+          hasTimeline: true,
+          source: 'dom-live',
+          placements: cleaned,
+          activeCursorPlacementId: cleaned[cleaned.length - 1]?.id || null,
+        }
+      }
+
+      const knownPids = new Set(existingPlacements.map((p) => resolvePlacementId(p)).filter(Boolean))
+      const knownTurns = new Set()
+      let maxKnownTurn = -Infinity
+      for (const p of existingPlacements) {
+        if (p && p.turn != null && Number.isFinite(Number(p.turn))) {
+          const t = Number(p.turn)
+          knownTurns.add(t)
+          if (t > maxKnownTurn) maxKnownTurn = t
+        }
+      }
+
+      let lastKnownDomIdx = -1
+      for (let idx = 0; idx < liveList.length; idx++) {
+        const dp = liveList[idx]
+        if (!dp) continue
+        const pid = resolvePlacementId(dp)
+        const dpTurn = dp.turn != null && Number.isFinite(Number(dp.turn)) ? Number(dp.turn) : null
+        if ((pid && !pid.startsWith('dom_') && knownPids.has(pid)) || (dpTurn !== null && knownTurns.has(dpTurn))) {
+          lastKnownDomIdx = idx
+        }
+      }
+
+      const isAuthoritativeStore = existing?.source === 'context-sqlite' || existing?.source === 'context-store'
+      const extraTail = []
+      for (let idx = 0; idx < liveList.length; idx++) {
+        const dp = liveList[idx]
+        if (!dp || isEmptyLiveStatusShell(dp)) continue
+        const pid = resolvePlacementId(dp)
+        if (pid && !pid.startsWith('dom_') && knownPids.has(pid)) continue
+        const dpTurn = dp.turn != null && Number.isFinite(Number(dp.turn)) ? Number(dp.turn) : null
+        if (dpTurn !== null) {
+          if (knownTurns.has(dpTurn)) continue
+          // NEVER append historical turns (turn <= maxKnownTurn) to the end of an existing timeline!
+          if (Number.isFinite(maxKnownTurn) && dpTurn <= maxKnownTurn) continue
+        } else {
+          // Unturned DOM rows must appear strictly AFTER the last known DOM row (never from mid-history)
+          if (lastKnownDomIdx >= 0 && idx <= lastKnownDomIdx) continue
+          if (isAuthoritativeStore && Number.isFinite(maxKnownTurn) && lastKnownDomIdx < 0) continue
+        }
+        extraTail.push(dp)
+      }
+
+      if (extraTail.length === 0) return existing
+
+      const lastBackend = existingPlacements[existingPlacements.length - 1]
+      const combined = existingPlacements.map((p) => (p.isCursor ? { ...p, isCursor: false } : p))
+      let prevId = lastBackend ? resolvePlacementId(lastBackend) : null
+      for (const tail of extraTail) {
+        const item = { ...tail, parentId: prevId, isCursor: false }
+        combined.push(item)
+        prevId = resolvePlacementId(item)
+      }
+      if (combined.length > 0) combined[combined.length - 1].isCursor = true
+      return {
+        ...existing,
+        placements: combined,
+        activeCursorPlacementId: resolvePlacementId(combined[combined.length - 1]) || existing.activeCursorPlacementId,
+      }
     }
 
     function isAuxiliaryDomElement(el, rawText) {
@@ -4587,6 +4708,8 @@ window.__ModuleLoader__.load({
         const isManualGrp = kind === 'container'
         const isGroup = isAutoGrp || isManualGrp
         const containerChildren = isAutoGrp ? extractGroupDomChildren(el, id) : []
+        // Drop empty fold-group shells (0 items) and pure ACP status-duration placeholders (e.g. "已完成，用时 1 秒")
+        if ((isGroup && containerChildren.length === 0) || isPureStatusDurationText(rawText)) continue
         const title = turn != null
           ? `Turn ${turn} · ${isAutoGrp ? (shortText(rawText || '执行过程', 34)) : shortText(rawText || kind, 40)}`
           : shortText(rawText || kind || id, 46)
@@ -4623,7 +4746,7 @@ window.__ModuleLoader__.load({
           isForkPoint: false,
           pinned: false,
           omitted: false,
-          createdAt: i + 1,
+          createdAt: 0,
         })
       }
 
@@ -8496,7 +8619,7 @@ window.__ModuleLoader__.load({
   --nt-vp-band-stroke: rgba(24, 24, 27, 0.46);
   --nt-vp-in-hi: #3b6ea5;
   --nt-fork-color: #c4841c;
-  --nt-pin-color: #c4841c;
+  --nt-pin-color: #ea580c;
   --nt-run-bg: #f3efe6;
   --nt-run-border: #9c8f7a;
   --nt-tick-hover: #18181b;
@@ -8578,7 +8701,7 @@ window.__ModuleLoader__.load({
   --nt-vp-band-stroke: rgba(248, 250, 252, 0.55);
   --nt-vp-in-hi: #93c5fd;
   --nt-fork-color: #fb923c;
-  --nt-pin-color: #fbbf24;
+  --nt-pin-color: #fb923c;
   --nt-run-bg: #15213a;
   --nt-run-border: #4d648c;
   --nt-tick-hover: #f8fafc;
@@ -8830,6 +8953,9 @@ window.__ModuleLoader__.load({
   left: 0;
   top: 0;
   transform-origin: 0 0;
+}
+
+.nt-scene.is-interacting {
   will-change: transform;
 }
 
@@ -8845,8 +8971,7 @@ window.__ModuleLoader__.load({
 }
 
 .nt-atom {
-  cursor: pointer;
-  pointer-events: all;
+  pointer-events: none;
   transition: opacity 0.12s ease;
 }
 
@@ -10501,6 +10626,8 @@ window.__ModuleLoader__.load({
       const [grabbing, setGrabbing] = useState(false)
 
       const canvasRef = useRef(null)
+      const sceneRef = useRef(null)
+      const interactingTimerRef = useRef(null)
       const dragRef = useRef(null)
       const suppressClickRef = useRef(false)
       const suppressClickUntilRef = useRef(0)
@@ -10526,6 +10653,23 @@ window.__ModuleLoader__.load({
       camRef.current = cam
       windowOffsetsRef.current = windowOffsets
 
+      const markSceneInteracting = useCallback(() => {
+        const node = sceneRef.current
+        if (node) node.classList.add('is-interacting')
+        if (interactingTimerRef.current) clearTimeout(interactingTimerRef.current)
+        interactingTimerRef.current = setTimeout(() => {
+          interactingTimerRef.current = null
+          sceneRef.current?.classList.remove('is-interacting')
+        }, 140)
+      }, [])
+
+      useEffect(() => () => {
+        if (interactingTimerRef.current) {
+          clearTimeout(interactingTimerRef.current)
+          interactingTimerRef.current = null
+        }
+      }, [])
+
       const stopAnim = useCallback(() => {
         if (animRef.current) {
           cancelAnimationFrame(animRef.current)
@@ -10546,6 +10690,7 @@ window.__ModuleLoader__.load({
         const start = { ...camRef.current }
         const t0 = performance.now()
         const step = (now) => {
+          markSceneInteracting()
           const p = Math.min(1, (now - t0) / duration)
           const ease = 1 - Math.pow(1 - p, 3)
           setCam({
@@ -10561,7 +10706,7 @@ window.__ModuleLoader__.load({
           }
         }
         animRef.current = requestAnimationFrame(step)
-      }, [stopAnim])
+      }, [stopAnim, markSceneInteracting])
 
       const toggleAutoFollow = useCallback(() => {
         setAutoFollow((prev) => {
@@ -10712,43 +10857,8 @@ window.__ModuleLoader__.load({
           }
         }
         if (activeSid && expandedSessionIds[activeSid] && domLivePlacements.length > 0) {
-          const existing = out[activeSid]
-          const existingPlacements = Array.isArray(existing?.placements) ? existing.placements : []
-          if (existingPlacements.length === 0) {
-            out[activeSid] = {
-              sessionId: activeSid,
-              hasContextTree: true,
-              hasTimeline: true,
-              source: 'dom-live',
-              placements: domLivePlacements,
-              activeCursorPlacementId: domLivePlacements[domLivePlacements.length - 1]?.id || null,
-            }
-          } else {
-            const knownPids = new Set(existingPlacements.map((p) => resolvePlacementId(p)))
-            const knownTurns = new Set(existingPlacements.map((p) => p.turn).filter((t) => Number.isFinite(t)))
-            const extraTail = domLivePlacements.filter((dp) => {
-              const pid = resolvePlacementId(dp)
-              if (pid && !pid.startsWith('dom_') && knownPids.has(pid)) return false
-              if (Number.isFinite(dp.turn) && knownTurns.has(dp.turn)) return false
-              return true
-            })
-            if (extraTail.length > 0) {
-              const lastBackend = existingPlacements[existingPlacements.length - 1]
-              const combined = existingPlacements.map((p) => (p.isCursor ? { ...p, isCursor: false } : p))
-              let prevId = lastBackend ? resolvePlacementId(lastBackend) : null
-              for (const tail of extraTail) {
-                const item = { ...tail, parentId: prevId, isCursor: false }
-                combined.push(item)
-                prevId = resolvePlacementId(item)
-              }
-              if (combined.length > 0) combined[combined.length - 1].isCursor = true
-              out[activeSid] = {
-                ...existing,
-                placements: combined,
-                activeCursorPlacementId: resolvePlacementId(combined[combined.length - 1]) || existing.activeCursorPlacementId,
-              }
-            }
-          }
+          const merged = mergeDomLiveTailPlacements(out[activeSid], domLivePlacements, activeSid)
+          if (merged) out[activeSid] = merged
         }
         return out
       }, [expandedSessionIds, treeCache, activeSid, domLivePlacements])
@@ -11896,6 +12006,7 @@ window.__ModuleLoader__.load({
           }
           const rawDelta = e.deltaY || e.deltaX
           if (!rawDelta) return
+          markSceneInteracting()
           const pending = inputRef.current
           const rect = pending.rect ||= getCachedCanvasRect() || el.getBoundingClientRect()
           const mx = Number.isFinite(e.clientX) ? e.clientX - (rect?.left || 0) : 0
@@ -11914,7 +12025,7 @@ window.__ModuleLoader__.load({
         }
         el.addEventListener('wheel', onWheel, { passive: false })
         return () => el.removeEventListener('wheel', onWheel)
-      }, [stopAnim, scheduleInput])
+      }, [stopAnim, scheduleInput, markSceneInteracting])
 
       const findWindowedTargetForPointer = useCallback((e) => {
         const wins = virtualWindowsRef.current || []
@@ -12058,9 +12169,10 @@ window.__ModuleLoader__.load({
           }
           return
         }
+        markSceneInteracting()
         inputRef.current.cam = { ...(inputRef.current.cam || camRef.current), x: d.panX + dx, y: d.panY + dy }
         scheduleInput()
-      }, [scheduleInput])
+      }, [scheduleInput, markSceneInteracting])
 
       const handlePointerDragEnd = useCallback(() => {
         const d = dragRef.current
@@ -13037,17 +13149,19 @@ window.__ModuleLoader__.load({
         return 'var(--nt-rail-inactive)'
       }
 
-      const buildAtomHitRect = (left, top, w, bh, isTB, gap) => {
-        // Generous cross-axis hit expansion covering both dark base and light value bar without bleeding along flow axis
+      const buildAtomHitRect = (baseRect, isTB, gap) => {
+        // Hit ONLY the base band (never the height extension bar above LR / right of TB)
+        // so hovering or dragging over height bars falls through to background canvas pan!
         const flowPad = gap > 1 ? 1 : 0
         if (isTB) {
           return h('rect', {
             key: 'hit',
             className: 'nt-atom-hit',
-            x: left - 4,
-            y: top - flowPad,
-            width: w + 8,
-            height: bh + flowPad * 2,
+            'data-atom-hit-base': '1',
+            x: baseRect.x - 4,
+            y: baseRect.y - flowPad,
+            width: baseRect.width + 5,
+            height: baseRect.height + flowPad * 2,
             fill: 'transparent',
             stroke: 'none',
           })
@@ -13055,13 +13169,60 @@ window.__ModuleLoader__.load({
         return h('rect', {
           key: 'hit',
           className: 'nt-atom-hit',
-          x: left - flowPad,
-          y: top - 4,
-          width: w + flowPad * 2,
-          height: bh + 8,
+          'data-atom-hit-base': '1',
+          x: baseRect.x - flowPad,
+          y: baseRect.y - 1,
+          width: baseRect.width + flowPad * 2,
+          height: baseRect.height + 5,
           fill: 'transparent',
           stroke: 'none',
         })
+      }
+
+      const buildPinnedMarkerParts = (geom, isTB) => {
+        const br = geom.baseRect
+        if (isTB) {
+          const mx = br.x - 1.6
+          const my = br.y + br.height / 2
+          const d = 2.0
+          return h('g', { key: 'pin-marker', 'data-pinned-marker': '1', pointerEvents: 'none' },
+            h('line', {
+              x1: mx,
+              y1: br.y + 0.5,
+              x2: mx,
+              y2: br.y + br.height - 0.5,
+              stroke: 'var(--nt-pin-color)',
+              strokeWidth: 1.8,
+              strokeLinecap: 'round',
+            }),
+            h('polygon', {
+              points: `${mx.toFixed(1)},${(my - d).toFixed(1)} ${(mx + d).toFixed(1)},${my.toFixed(1)} ${mx.toFixed(1)},${(my + d).toFixed(1)} ${(mx - d).toFixed(1)},${my.toFixed(1)}`,
+              fill: 'var(--nt-pin-color)',
+              stroke: 'var(--nt-bg)',
+              strokeWidth: 0.7,
+            }),
+          )
+        }
+        const my = br.y + br.height + 1.6
+        const mx = br.x + br.width / 2
+        const d = 2.0
+        return h('g', { key: 'pin-marker', 'data-pinned-marker': '1', pointerEvents: 'none' },
+          h('line', {
+            x1: br.x + 0.5,
+            y1: my,
+            x2: br.x + br.width - 0.5,
+            y2: my,
+            stroke: 'var(--nt-pin-color)',
+            strokeWidth: 1.8,
+            strokeLinecap: 'round',
+          }),
+          h('polygon', {
+            points: `${mx.toFixed(1)},${(my - d).toFixed(1)} ${(mx + d).toFixed(1)},${my.toFixed(1)} ${mx.toFixed(1)},${(my + d).toFixed(1)} ${(mx - d).toFixed(1)},${my.toFixed(1)}`,
+            fill: 'var(--nt-pin-color)',
+            stroke: 'var(--nt-bg)',
+            strokeWidth: 0.7,
+          }),
+        )
       }
 
       const buildViewportPointer = (left, top, w, bh, isTB, frac = 0.5, source = 'chat') => {
@@ -13196,6 +13357,7 @@ window.__ModuleLoader__.load({
         isTool,
         omitted,
         frozen,
+        pinned,
         isCursor,
         isViewportMatch,
         isForkPoint,
@@ -13222,7 +13384,7 @@ window.__ModuleLoader__.load({
           ? 'var(--nt-match-ring-light)'
           : (lightFill || fill)
 
-        const parts = [buildAtomHitRect(left, top, w, bh, isTB, gap)]
+        const parts = [buildAtomHitRect(omitted ? { x: left, y: top, width: w, height: bh } : geom.baseRect, isTB, gap)]
         const crispAttr = isZeroGap ? { shapeRendering: 'crispEdges' } : {}
 
         if (isMatch) {
@@ -13290,6 +13452,7 @@ window.__ModuleLoader__.load({
               h('rect', {
                 key: 'tick-val',
                 'data-atom-value-rect': '1',
+                'data-atom-height-bar': '1',
                 'data-atom-part': 'value',
                 ...crispAttr,
                 x: geom.valRect.x,
@@ -13304,6 +13467,10 @@ window.__ModuleLoader__.load({
               }),
             )
           }
+        }
+
+        if (pinned) {
+          parts.push(buildPinnedMarkerParts(geom, isTB))
         }
 
         if (isCursor) {
@@ -13369,7 +13536,7 @@ window.__ModuleLoader__.load({
           : isAuto
             ? 'var(--nt-gold-auto-light)'
             : 'var(--nt-gold-block-light)'
-        const parts = [buildAtomHitRect(left, top, w, bh, isTB, gap)]
+        const parts = [buildAtomHitRect(geom.baseRect, isTB, gap)]
 
         // 1. Dark amber-gold clickable base below railY (LR) / left of railX (TB)
         parts.push(
@@ -13394,6 +13561,7 @@ window.__ModuleLoader__.load({
             h('rect', {
               key: 'gold-block-val',
               'data-atom-value-rect': '1',
+              'data-atom-height-bar': '1',
               'data-atom-part': 'value',
               ...crispAttr,
               x: geom.valRect.x,
@@ -13409,16 +13577,7 @@ window.__ModuleLoader__.load({
         }
 
         if (pinned) {
-          parts.push(
-            h('circle', {
-              key: 'pin',
-              cx: geom.baseRect.x + geom.baseRect.width - 1.2,
-              cy: geom.baseRect.y + 1.2,
-              r: 1.3,
-              fill: 'var(--nt-pin-color)',
-              pointerEvents: 'none',
-            }),
-          )
+          parts.push(buildPinnedMarkerParts(geom, isTB))
         }
         if (isCursor) {
           parts.push(
@@ -13468,7 +13627,7 @@ window.__ModuleLoader__.load({
         // Keep lilac compression identity intact on hover & selection (crisp outline frame rendered in Layer 6)
         const fillVar = isMatch ? 'var(--nt-match-ring)' : 'var(--nt-comp-bg)'
         const valFillVar = isMatch ? 'var(--nt-match-ring-light)' : 'var(--nt-comp-light)'
-        const parts = [buildAtomHitRect(left, top, w, bh, isTB, gap)]
+        const parts = [buildAtomHitRect(geom.baseRect, isTB, gap)]
 
         const compOpacity = frozen ? (isHovered || isSelected ? 0.96 : 0.66) : 1
         // 1. Dark lilac clickable base below railY (LR) / left of railX (TB)
@@ -13495,6 +13654,7 @@ window.__ModuleLoader__.load({
             h('rect', {
               key: 'sigma-box-val',
               'data-atom-value-rect': '1',
+              'data-atom-height-bar': '1',
               'data-atom-part': 'value',
               ...crispAttr,
               x: geom.valRect.x,
@@ -13607,16 +13767,7 @@ window.__ModuleLoader__.load({
         }
 
         if (pinned) {
-          parts.push(
-            h('circle', {
-              key: 'pin',
-              cx: geom.baseRect.x + geom.baseRect.width - 1.0,
-              cy: geom.baseRect.y + 1.0,
-              r: 1.2,
-              fill: 'var(--nt-pin-color)',
-              pointerEvents: 'none',
-            }),
-          )
+          parts.push(buildPinnedMarkerParts(geom, isTB))
         }
         if (isCursor) {
           parts.push(
@@ -13700,6 +13851,7 @@ window.__ModuleLoader__.load({
             toggleContainerExpand(n.id, n)
           }
 
+          const isItemPinned = Boolean(it.pinned ?? it.node?.pinned)
           const parts = n.isCompression
             ? renderCompressionAtomParts({
                 left,
@@ -13711,7 +13863,7 @@ window.__ModuleLoader__.load({
                 isExpanded: n.isExpanded,
                 frozenCount: it.frozenCount || 0,
                 frozen: n.isFrozen,
-                pinned: Boolean(it.pinned),
+                pinned: isItemPinned,
                 isViewportMatch,
                 isCursor: false,
                 isSelected,
@@ -13728,7 +13880,7 @@ window.__ModuleLoader__.load({
                   baseSpan: n.baseSpan,
                   valSpan: n.valSpan,
                   isAuto: it.containerKind === 'auto-group',
-                  pinned: Boolean(it.pinned),
+                  pinned: isItemPinned,
                   isViewportMatch,
                   isCursor: false,
                   isSelected,
@@ -13748,6 +13900,7 @@ window.__ModuleLoader__.load({
                   isTool: Boolean(meta.isTool),
                   omitted: false,
                   frozen: n.isFrozen,
+                  pinned: isItemPinned,
                   isCursor: false,
                   isViewportMatch,
                   isForkPoint: false,
@@ -13806,6 +13959,7 @@ window.__ModuleLoader__.load({
           void jumpToChatForPlacement(p, n.sessionId)
         }
 
+        const isPlacementPinned = Boolean(p.pinned ?? p.node?.pinned)
         const parts = n.isCompression
           ? renderCompressionAtomParts({
               left,
@@ -13817,7 +13971,7 @@ window.__ModuleLoader__.load({
               isExpanded: n.isExpanded,
               frozenCount: p.frozenCount || 0,
               frozen: false,
-              pinned: Boolean(p.pinned),
+              pinned: isPlacementPinned,
               isViewportMatch,
               isCursor: Boolean(p.isCursor),
               isSelected,
@@ -13834,7 +13988,7 @@ window.__ModuleLoader__.load({
                 baseSpan: n.baseSpan,
                 valSpan: n.valSpan,
                 isAuto: Boolean(p.isAutoGroup || p.containerKind === 'auto-group'),
-                pinned: Boolean(p.pinned),
+                pinned: isPlacementPinned,
                 isViewportMatch,
                 isCursor: Boolean(p.isCursor),
                 isSelected,
@@ -13854,6 +14008,7 @@ window.__ModuleLoader__.load({
                 isTool: Boolean(meta.isTool),
                 omitted: n.isOmitted,
                 frozen: false,
+                pinned: isPlacementPinned,
                 isCursor: Boolean(p.isCursor),
                 isViewportMatch,
                 isForkPoint: Boolean(p.isForkPoint),
@@ -14340,7 +14495,7 @@ window.__ModuleLoader__.load({
                 ? formatTimingBadge(n._durationMs, n._rateTokPerSec)
                 : null,
               fmtTimeSec(it.createdAt || n.createdAt),
-              it.pinned ? '钉住' : null,
+              (it.pinned ?? it.node?.pinned) ? '📌 已钉住' : null,
               n.isOnBranchPath === false ? '历史分支' : null,
             ]),
           )
@@ -14374,7 +14529,7 @@ window.__ModuleLoader__.load({
               : null,
             p.turn != null ? `T${p.turn}` : null,
             fmtTimeSec(p.createdAt || n.createdAt),
-            p.pinned ? '钉住' : null,
+            (p.pinned ?? p.node?.pinned) ? '📌 已钉住' : null,
             n.isOnBranchPath === false ? '历史分支' : null,
           ]),
         )
@@ -14996,6 +15151,7 @@ window.__ModuleLoader__.load({
           ),
 
           layout.nodes.length > 0 && h('div', {
+            ref: sceneRef,
             className: 'nt-scene',
             style: { transform: `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})` },
           },
@@ -15844,7 +16000,12 @@ window.__ModuleLoader__.load({
         derivePlacementTimingMap,
         fmtDuration,
         fmtRate,
+        fmtTime,
+        fmtTimeSec,
         formatTimingBadge,
+        isPureStatusDurationText,
+        isEmptyLiveStatusShell,
+        mergeDomLiveTailPlacements,
         nodeDimensions,
         contextKindMeta,
         computeBranchMaterialization,

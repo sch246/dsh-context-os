@@ -792,3 +792,300 @@ test('3. ContextOS edit bar calls real /api/context-os.op, plan-remove preview, 
     env.cleanup()
   }
 })
+
+test('4. Crisp zoom (.nt-scene has no permanent will-change; toggles .is-interacting on wheel/pan and clears after 140ms)', async () => {
+  const ReactMod = require('react')
+  const ReactDOMClientMod = require('react-dom/client')
+  const env = setupDomEnv(ReactMod)
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+
+  // Verify stylesheet CSS rules directly from client.js
+  const src = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const sceneBlock = src.match(/\.nt-scene\s*\{[^}]*\}/)?.[0] || ''
+  assert.ok(sceneBlock.length > 0, '.nt-scene rule must exist')
+  assert.equal(/will-change/.test(sceneBlock), false, '.nt-scene must NOT have permanent will-change: transform')
+  assert.match(src, /\.nt-scene\.is-interacting\s*\{\s*will-change:\s*transform;\s*\}/, '.nt-scene.is-interacting must apply will-change: transform temporarily')
+
+  let root = null
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    const canvasEl = mount.querySelector('.nt-canvas')
+    const sceneEl = mount.querySelector('.nt-scene')
+    assert.ok(canvasEl && sceneEl, 'canvas and scene must render')
+    assert.equal(sceneEl.classList.contains('is-interacting'), false, 'scene starts without is-interacting')
+
+    await ReactMod.act(async () => {
+      const wheelEv = new env.w.Event('wheel', { bubbles: true, cancelable: true })
+      wheelEv.deltaY = -120
+      wheelEv.clientX = 300
+      wheelEv.clientY = 200
+      canvasEl.dispatchEvent(wheelEv)
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    assert.equal(sceneEl.classList.contains('is-interacting'), true, 'wheel zoom must add is-interacting class directly on .nt-scene')
+
+    await ReactMod.act(async () => {
+      await new Promise((r) => setTimeout(r, 180))
+    })
+    assert.equal(sceneEl.classList.contains('is-interacting'), false, 'is-interacting must be removed after 140ms idle so browser re-rasterizes sharply')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
+
+test('5. dom-live merge blocks historical turns (turn <= maxKnownTurn) & empty 0-item fold shells; timestamps guard <=0 / pre-2000', () => {
+  const ReactMod = require('react')
+  const env = setupDomEnv(ReactMod)
+  try {
+    const { fmtTime, fmtTimeSec, mergeDomLiveTailPlacements, isEmptyLiveStatusShell } = env.helpers
+
+    // Timestamp guards against 0 / synthetic small integers (never 01-01 08:00:00)
+    assert.equal(fmtTimeSec(0), null)
+    assert.equal(fmtTimeSec(-5), null)
+    assert.equal(fmtTimeSec(1), null)
+    assert.equal(fmtTimeSec(12), null)
+    assert.equal(fmtTime(0), '—')
+    assert.equal(fmtTime(1), '—')
+    assert.ok(fmtTimeSec(1760000000000), 'valid epoch ms formats cleanly')
+
+    // Empty fold shell & pure ACP status-duration text detection
+    const badShell = {
+      id: 'dom_grp_t106',
+      turn: 106,
+      kind: 'container',
+      containerKind: 'auto-group',
+      isGroup: true,
+      memberCount: 0,
+      containerChildren: [],
+      title: 'Turn 106 · 已完成 已完成，用时 1 秒',
+      summary: '已完成 已完成，用时 1 秒',
+      createdAt: 0,
+    }
+    assert.equal(isEmptyLiveStatusShell(badShell), true)
+
+    const existing = {
+      sessionId: 's-1',
+      source: 'context-sqlite',
+      placements: [
+        { id: 'p_120', turn: 120, kind: 'user', title: 'T120' },
+        { id: 'p_122', turn: 122, kind: 'assistant', title: 'T122', isCursor: true },
+      ],
+      activeCursorPlacementId: 'p_122',
+    }
+
+    // Historical turn 106 (even if non-empty!) and empty status shell must NEVER be appended after T122
+    const mergedBlocked = mergeDomLiveTailPlacements(existing, [
+      badShell,
+      { id: 'dom_t106_old', turn: 106, kind: 'assistant', title: 'Old turn 106 reply', summary: 'Old content' },
+      { id: 'dom_t122_dup', turn: 122, kind: 'assistant', title: 'Duplicate T122', summary: 'Same turn' },
+    ], 's-1')
+    assert.equal(mergedBlocked.placements.length, 2, 'historical turns and empty shells must NOT append to tail')
+    assert.equal(mergedBlocked.placements[1].id, 'p_122')
+
+    // Genuinely newer live turn (> maxKnownTurn) with real content SHOULD still append
+    const mergedNew = mergeDomLiveTailPlacements(existing, [
+      badShell,
+      { id: 'dom_t123_user', turn: 123, kind: 'user', title: 'Turn 123 · 新问题', summary: '新的用户提问' },
+    ], 's-1')
+    assert.equal(mergedNew.placements.length, 3, 'real turn > maxKnownTurn must append cleanly')
+    assert.equal(mergedNew.placements[2].turn, 123)
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('6. Height extension bars have pointerEvents=none, hit rects stay on base band only, and dragging over height bars pans background (LR & TB)', async () => {
+  const ReactMod = require('react')
+  const ReactDOMClientMod = require('react-dom/client')
+  const env = setupDomEnv(ReactMod)
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+
+  // Force token height mode on so every atom has a visible extension bar above base band
+  env.w.localStorage.setItem(env.helpers.TOKEN_HEIGHT_STORAGE_KEY, JSON.stringify({ mode: 'token', scale: 'sqrt' }))
+
+  // Also test pure layout virtualWindows rail hitboxes for LR and TB with many items (windowed rail)
+  const manyPlacements = Array.from({ length: 120 }, (_, idx) => ({
+    id: `mp_${idx}`,
+    nodeId: `mn_${idx}`,
+    parentId: idx > 0 ? `mp_${idx - 1}` : null,
+    kind: idx % 2 === 0 ? 'user' : 'assistant',
+    role: idx % 2 === 0 ? 'user' : 'assistant',
+    title: `Step ${idx}`,
+    tokens: 50 + idx * 120,
+    effectiveTokens: 50 + idx * 120,
+    totalTokens: 50 + idx * 120,
+    createdAt: 1760000000000 + idx * 1000,
+    turn: idx + 1,
+    isCursor: idx === 119,
+  }))
+  const windowedGraph = {
+    root: { id: 'WORKSPACE_ROOT', kind: 'workspace', title: 'ws' },
+    nodes: [{ id: 's-win', kind: 'session', title: 'Win', isMain: true, parentId: 'WORKSPACE_ROOT', hasContextTree: true }],
+    edges: [{ source: 'WORKSPACE_ROOT', target: 's-win', type: 'workspace' }],
+  }
+  const windowedTrees = {
+    's-win': { sessionId: 's-win', source: 'context-sqlite', placements: manyPlacements, activeCursorPlacementId: 'mp_119' },
+  }
+  const lrLayout = env.helpers.computeTidyTreeLayout(windowedGraph, windowedTrees, {}, {
+    direction: 'lr',
+    tokenHeight: { mode: 'token', scale: 'sqrt' },
+  })
+  const lrRailWin = lrLayout.virtualWindows.find((w) => w.kind === 'rail')
+  const lrTallAtom = lrLayout.nodes.find((n) => n.kind === 'context' && (n.valSpan || 0) > 12)
+  assert.ok(lrRailWin && lrTallAtom, 'LR windowed rail and tall atom must exist')
+  const lrHeightBarTopY = lrTallAtom.y - lrTallAtom.h / 2
+  const lrBaseTopY = lrHeightBarTopY + lrTallAtom.valSpan
+  assert.ok(lrRailWin.minY >= lrBaseTopY - 3, `LR rail hitbox minY (${lrRailWin.minY}) must stay near base band (${lrBaseTopY}), NOT cover height bar top (${lrHeightBarTopY})`)
+
+  const tbLayout = env.helpers.computeTidyTreeLayout(windowedGraph, windowedTrees, {}, {
+    direction: 'tb',
+    tokenHeight: { mode: 'token', scale: 'sqrt' },
+  })
+  const tbRailWin = tbLayout.virtualWindows.find((w) => w.kind === 'rail')
+  const tbTallAtom = tbLayout.nodes.find((n) => n.kind === 'context' && (n.valSpan || 0) > 12)
+  assert.ok(tbRailWin && tbTallAtom, 'TB windowed rail and tall atom must exist')
+  const tbBaseRightX = (tbTallAtom.x - tbTallAtom.w / 2) + tbTallAtom.baseSpan
+  const tbHeightBarRightX = tbTallAtom.x + tbTallAtom.w / 2
+  assert.ok(tbRailWin.maxX <= tbBaseRightX + 3, `TB rail hitbox maxX (${tbRailWin.maxX}) must stay near base band (${tbBaseRightX}), NOT cover height bar right (${tbHeightBarRightX})`)
+
+  let root = null
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    const heightBars = mount.querySelectorAll('[data-atom-height-bar="1"]')
+    assert.ok(heightBars.length > 0, 'token height extension bars must render')
+    for (const bar of heightBars) {
+      assert.equal(bar.getAttribute('pointer-events'), 'none', 'height extension bar must have pointer-events="none"')
+    }
+
+    const p2El = mount.querySelector('[data-node-id="ctx::s-main::p_2"]')
+    const hitRect = p2El?.querySelector('[data-atom-hit-base="1"]')
+    const baseRect = p2El?.querySelector('[data-atom-part="base"]')
+    assert.ok(hitRect && baseRect, 'base hit rect and base rect must render')
+    const hitY = Number(hitRect.getAttribute('y'))
+    const baseY = Number(baseRect.getAttribute('y'))
+    assert.ok(hitY >= baseY - 2, `hit rect y (${hitY}) must align to base band (${baseY}) and not cover height bar above`)
+
+    // Dragging on canvas background / above-rail height zone pans camera
+    const canvasEl = mount.querySelector('.nt-canvas')
+    const sceneEl = mount.querySelector('.nt-scene')
+    const beforeTransform = sceneEl.style.transform
+    await ReactMod.act(async () => {
+      canvasEl.dispatchEvent(new env.w.MouseEvent('mousedown', { bubbles: true, button: 0, clientX: 200, clientY: 60 }))
+      env.w.dispatchEvent(new env.w.MouseEvent('mousemove', { bubbles: true, clientX: 260, clientY: 90 }))
+      env.w.dispatchEvent(new env.w.MouseEvent('mouseup', { bubbles: true, clientX: 260, clientY: 90 }))
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    assert.notEqual(sceneEl.style.transform, beforeTransform, 'dragging outside base band must pan background canvas')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
+
+test('7. Pinned nodes render visible data-pinned-marker="1" on canvas and show "已钉住" in hover tooltip', async () => {
+  const ReactMod = require('react')
+  const ReactDOMClientMod = require('react-dom/client')
+  const env = setupDomEnv(ReactMod)
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+
+  let root = null
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 80))
+    })
+
+    // p_5 is pinned: true; p_1 is pinned: false
+    const p5El = mount.querySelector('[data-node-id="ctx::s-main::p_5"]')
+    const p1El = mount.querySelector('[data-node-id="ctx::s-main::p_1"]')
+    assert.ok(p5El && p1El, 'p_5 and p_1 atoms must render')
+    assert.ok(p5El.querySelector('[data-pinned-marker="1"]'), 'pinned leaf atom p_5 must render data-pinned-marker="1"')
+    assert.equal(p1El.querySelector('[data-pinned-marker="1"]'), null, 'unpinned atom p_1 must NOT render pinned marker')
+
+    // Hover p_5 -> tooltip must indicate 已钉住
+    await ReactMod.act(async () => {
+      p5El.dispatchEvent(new env.w.MouseEvent('mouseover', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    const tip = mount.querySelector('.nt-tooltip')
+    assert.ok(tip && tip.textContent.includes('已钉住'), 'hover tooltip on pinned atom must clearly show 已钉住')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})
