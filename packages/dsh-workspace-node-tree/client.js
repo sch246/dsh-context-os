@@ -7672,11 +7672,68 @@ window.__ModuleLoader__.load({
       return s || '意图'
     }
 
+    function deriveIntentLinksFromSnapshot(body) {
+      const snap = body?.snapshot && typeof body.snapshot === 'object' ? body.snapshot : body
+      const nodes = Array.isArray(snap?.nodes) ? snap.nodes : null
+      if (!nodes) return null
+      const bySessionId = {}
+      const add = (rawSid, n, role) => {
+        if (typeof rawSid !== 'string') return
+        const sid = rawSid.trim()
+        if (!sid || !sid.startsWith('session-')) return
+        if (!bySessionId[sid]) bySessionId[sid] = []
+        if (bySessionId[sid].some((t) => t.nodeId === n.id)) return
+        bySessionId[sid].push({
+          nodeId: n.id,
+          title: n.title || n.id,
+          status: n.status || 'debt',
+          role,
+        })
+      }
+      for (const n of nodes) {
+        if (!n || !n.id) continue
+        if (n.archivedReason || n.isRuleRoot || n.status === 'archive_root') continue
+        add(n.holder, n, 'holder')
+        if (Array.isArray(n.inspections)) {
+          for (const insp of n.inspections) {
+            if (insp && (insp.status === 'pending' || insp.status === 'running')) {
+              add(insp.inspectorSessionId, n, 'inspector')
+            }
+          }
+        }
+        add(n.originSession, n, 'origin')
+      }
+      return normalizeIntentLinksMap(bySessionId)
+    }
+
     function createIntentLinksFetcher({ fetchImpl = (...args) => fetch(...args), disabledTtlMs = 10 * 60 * 1000 } = {}) {
       const cache = new Map() // workspace -> { etag, data }
       const flights = new Map() // workspace -> Promise
       let disabledUntil = 0
       let failCount = 0
+      let useSnapshotFallback = false
+
+      async function loadFromSnapshot(ws, prev) {
+        const snapUrl = `/api/dsh-intent-tree.snapshot?workspace=${encodeURIComponent(ws)}`
+        const snapRes = await fetchImpl(snapUrl, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+        if (snapRes.status === 404 || snapRes.status === 405 || snapRes.status === 501) {
+          disabledUntil = Date.now() + disabledTtlMs
+          return prev?.data ?? null
+        }
+        if (!snapRes.ok) {
+          failCount += 1
+          disabledUntil = Date.now() + Math.min(disabledTtlMs, 15000 * Math.pow(2, Math.min(failCount, 5)))
+          return prev?.data ?? null
+        }
+        failCount = 0
+        const body = await snapRes.json()
+        const derived = deriveIntentLinksFromSnapshot(body) || {}
+        cache.set(ws, { etag: '', data: derived })
+        return derived
+      }
 
       async function load(workspace) {
         const ws = String(workspace || '').trim()
@@ -7688,14 +7745,17 @@ window.__ModuleLoader__.load({
         const url = `/api/dsh-intent-tree.session-links?workspace=${encodeURIComponent(ws)}`
         const task = (async () => {
           try {
+            if (useSnapshotFallback) {
+              return await loadFromSnapshot(ws, prev)
+            }
             const res = await fetchImpl(url, {
               credentials: 'same-origin',
               cache: 'no-store',
               headers: prev?.etag ? { 'If-None-Match': prev.etag } : {},
             })
             if (res.status === 404 || res.status === 405 || res.status === 501) {
-              disabledUntil = Date.now() + disabledTtlMs
-              return prev?.data ?? null
+              useSnapshotFallback = true
+              return await loadFromSnapshot(ws, prev)
             }
             if (res.status === 304) {
               failCount = 0
@@ -7733,6 +7793,7 @@ window.__ModuleLoader__.load({
           flights.clear()
           disabledUntil = 0
           failCount = 0
+          useSnapshotFallback = false
         },
       }
     }
@@ -9571,8 +9632,8 @@ window.__ModuleLoader__.load({
           return (b.maxFlow - b.minFlow) - (a.maxFlow - a.minFlow)
         })
 
-        const MAX_LANES = 4
-        const laneEnds = [-Infinity, -Infinity, -Infinity, -Infinity]
+        const MAX_LANES = 8
+        const laneEnds = Array(MAX_LANES).fill(-Infinity)
         for (const item of rawItems) {
           let chosenLane = -1
           for (let l = 0; l < MAX_LANES; l++) {
@@ -15193,45 +15254,27 @@ window.__ModuleLoader__.load({
       const buildPinnedMarkerParts = (geom, isTB) => {
         const br = geom.baseRect
         if (isTB) {
-          const mx = br.x - 1.6
+          const mx = br.x - 2.6
           const my = br.y + br.height / 2
-          const d = 2.0
+          const d = 2.3
           return h('g', { key: 'pin-marker', 'data-pinned-marker': '1', pointerEvents: 'none' },
-            h('line', {
-              x1: mx,
-              y1: br.y + 0.5,
-              x2: mx,
-              y2: br.y + br.height - 0.5,
-              stroke: 'var(--nt-pin-color)',
-              strokeWidth: 1.8,
-              strokeLinecap: 'round',
-            }),
             h('polygon', {
               points: `${mx.toFixed(1)},${(my - d).toFixed(1)} ${(mx + d).toFixed(1)},${my.toFixed(1)} ${mx.toFixed(1)},${(my + d).toFixed(1)} ${(mx - d).toFixed(1)},${my.toFixed(1)}`,
               fill: 'var(--nt-pin-color)',
               stroke: 'var(--nt-bg)',
-              strokeWidth: 0.7,
+              strokeWidth: 0.75,
             }),
           )
         }
-        const my = br.y + br.height + 1.6
+        const my = br.y + br.height + 2.6
         const mx = br.x + br.width / 2
-        const d = 2.0
+        const d = 2.3
         return h('g', { key: 'pin-marker', 'data-pinned-marker': '1', pointerEvents: 'none' },
-          h('line', {
-            x1: br.x + 0.5,
-            y1: my,
-            x2: br.x + br.width - 0.5,
-            y2: my,
-            stroke: 'var(--nt-pin-color)',
-            strokeWidth: 1.8,
-            strokeLinecap: 'round',
-          }),
           h('polygon', {
             points: `${mx.toFixed(1)},${(my - d).toFixed(1)} ${(mx + d).toFixed(1)},${my.toFixed(1)} ${mx.toFixed(1)},${(my + d).toFixed(1)} ${(mx - d).toFixed(1)},${my.toFixed(1)}`,
             fill: 'var(--nt-pin-color)',
             stroke: 'var(--nt-bg)',
-            strokeWidth: 0.7,
+            strokeWidth: 0.75,
           }),
         )
       }

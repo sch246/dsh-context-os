@@ -1764,9 +1764,35 @@ test('13. Session capsule subtraction: shows only active intents (filtering acce
 
   let root = null
   try {
+    // Also verify createIntentLinksFetcher falls back to /api/dsh-intent-tree.snapshot when session-links returns 404
+    const snapFetcher = env.helpers.createIntentLinksFetcher({
+      fetchImpl: async (url) => {
+        const u = String(url)
+        if (u.includes('session-links')) return { ok: false, status: 404, json: async () => ({}) }
+        if (u.includes('dsh-intent-tree.snapshot')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              snapshot: {
+                nodes: [
+                  { id: 'N-1111aaaa', title: '核心章节重构', status: 'running', holder: 'session-main-1' },
+                  { id: 'N-9999dddd', title: '已验收收口', status: 'accepted', originSession: 'session-main-1' },
+                ],
+              },
+            }),
+          }
+        }
+        return { ok: false, status: 404, json: async () => ({}) }
+      },
+    })
+    const derivedLinks = await snapFetcher.load(fixture.ws)
+    assert.ok(derivedLinks && Array.isArray(derivedLinks['session-main-1']) && derivedLinks['session-main-1'].length === 2, 'fetcher must fall back to /api/dsh-intent-tree.snapshot on 404 session-links')
+
     globalThis.fetch = async (url) => {
       const u = String(url)
-      if (u.includes('dsh-intent-tree.session-links')) {
+      if (u.includes('dsh-intent-tree.session-links') || u.includes('dsh-intent-tree.snapshot')) {
         return { ok: false, status: 404, json: async () => ({}) }
       }
       if (u.includes('session-tree')) {
@@ -1879,9 +1905,35 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
 
   let root = null
   try {
+    // Also verify createIntentLinksFetcher falls back to /api/dsh-intent-tree.snapshot when session-links returns 404
+    const snapFetcher = env.helpers.createIntentLinksFetcher({
+      fetchImpl: async (url) => {
+        const u = String(url)
+        if (u.includes('session-links')) return { ok: false, status: 404, json: async () => ({}) }
+        if (u.includes('dsh-intent-tree.snapshot')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              snapshot: {
+                nodes: [
+                  { id: 'N-1111aaaa', title: '核心章节重构', status: 'running', holder: 'session-main-1' },
+                  { id: 'N-9999dddd', title: '已验收收口', status: 'accepted', originSession: 'session-main-1' },
+                ],
+              },
+            }),
+          }
+        }
+        return { ok: false, status: 404, json: async () => ({}) }
+      },
+    })
+    const derivedLinks = await snapFetcher.load(fixture.ws)
+    assert.ok(derivedLinks && Array.isArray(derivedLinks['session-main-1']) && derivedLinks['session-main-1'].length === 2, 'fetcher must fall back to /api/dsh-intent-tree.snapshot on 404 session-links')
+
     globalThis.fetch = async (url) => {
       const u = String(url)
-      if (u.includes('dsh-intent-tree.session-links')) {
+      if (u.includes('dsh-intent-tree.session-links') || u.includes('dsh-intent-tree.snapshot')) {
         return { ok: false, status: 404, json: async () => ({}) }
       }
       if (u.includes('session-tree')) {
