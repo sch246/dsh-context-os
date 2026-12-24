@@ -765,6 +765,8 @@ export class DshContextManager {
   private readonly activeTurnsByRunId = new Map<string, ActiveTurnTracker>()
   private runtimeBridge: HostRuntimeBridge | undefined
   private compactKeepRecentTurns: number | { get(): number | undefined } = 2
+  private autoCompactThresholdTokens: number | { get(): number | undefined } = 0
+  private readonly lastPressureAttempt = new Map<string, { revision: number; threshold: number }>()
   compactInstruction: Setting<string> = ''
   compactPrompt: Setting<string> = ''
   injectionSettings: Partial<Record<InjectionKey, Setting<Audience>>> = {}
@@ -842,6 +844,22 @@ export class DshContextManager {
     this.compactKeepRecentTurns = turns
   }
 
+  setAutoCompactThresholdTokens(tokens: number | { get(): number | undefined }): void {
+    if (typeof tokens === 'number' && (!Number.isSafeInteger(tokens) || tokens < 0)) {
+      throw new Error('autoCompactThresholdTokens must be a non-negative integer')
+    }
+    this.autoCompactThresholdTokens = tokens
+    this.lastPressureAttempt.clear()
+  }
+
+  private resolveAutoCompactThresholdTokens(): number {
+    const raw = typeof this.autoCompactThresholdTokens === 'number'
+      ? this.autoCompactThresholdTokens
+      : this.autoCompactThresholdTokens.get()
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) return 0
+    return raw
+  }
+
   /** Ask about the active view without appending a turn or moving its cursor. */
   async ask(input: ContextAskInput): Promise<ContextAskResult> {
     const { sessionId } = input
@@ -899,7 +917,9 @@ export class DshContextManager {
   async compactSession(input: ContextCompactSessionInput): Promise<ContextCompactSessionOutput | null> {
     input.signal.throwIfAborted()
     const { sessionId, trigger } = input
-    if (this.isExternalSession(sessionId) || !this.hasWorkspace(sessionId) || trigger === 'pressure') return null
+    if (this.isExternalSession(sessionId) || !this.hasWorkspace(sessionId)) return null
+    const pressureThreshold = trigger === 'pressure' ? this.resolveAutoCompactThresholdTokens() : 0
+    if (trigger === 'pressure' && pressureThreshold <= 0) return null
 
     const store = this.getStore(sessionId)
     store.reload()
@@ -909,6 +929,17 @@ export class DshContextManager {
     const { entries } = store.getCompiledActiveView()
     if (entries.length === 0) return null
     const expectedRevision = graph.revision ?? 0
+    if (trigger === 'pressure') {
+      const previous = this.lastPressureAttempt.get(sessionId)
+      if (previous && previous.revision === expectedRevision && pressureThreshold >= previous.threshold) {
+        return null
+      }
+      const tools = this.runtimeBridge?.listToolSchemas?.(sessionId)
+      const toolTokens = tools?.length ? estimateTokens(JSON.stringify(tools)) : 0
+      const effectiveTokens = materialized.totalEstimatedTokens + toolTokens
+      if (effectiveTokens < pressureThreshold) return null
+      this.lastPressureAttempt.set(sessionId, { revision: expectedRevision, threshold: pressureThreshold })
+    }
     const setting = this.compactKeepRecentTurns
     const recent = typeof setting === 'number' ? setting : setting.get() ?? 2
     const keepTurns = trigger === 'context-overflow' ? Math.min(recent, 1) : recent
@@ -994,6 +1025,7 @@ export class DshContextManager {
     const store = this.stores.get(sessionId)
     this.stores.delete(sessionId)
     this.traces.delete(sessionId)
+    this.lastPressureAttempt.delete(sessionId)
     if (store) {
       try {
         store.close()
@@ -1013,6 +1045,7 @@ export class DshContextManager {
     }
     this.stores.clear()
     this.traces.clear()
+    this.lastPressureAttempt.clear()
   }
 
   getStore(sessionId: string, cwd?: string): ContextWorkspaceStore {

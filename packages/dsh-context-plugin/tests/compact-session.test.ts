@@ -209,6 +209,7 @@ test('missing runtime/model report actionable errors; invalid configuration is r
   manager.setRuntimeBridge({ streamLlm: runtime.streamLlm! })
   await assert.rejects(compact(), /No model available/)
   for (const turns of [-1, 0.5, NaN, Infinity]) assert.throws(() => manager.setCompactKeepRecentTurns(turns), /non-negative integer/)
+  for (const tokens of [-1, 0.5, NaN, Infinity]) assert.throws(() => manager.setAutoCompactThresholdTokens(tokens), /non-negative integer/)
 })
 
 test('merges an unpinned compressed group with newly aged conversation and restores both layers', async (t) => {
@@ -278,4 +279,76 @@ test('apply injects configured recent-turn count and runtime bridge', async (t) 
   }, { rootDir: fixtureManager.rootDir, compactKeepRecentTurns: 1 })
   t.after(() => provider?.close())
   assert.equal((await provider!.compactSession({ sessionId: sid, trigger: 'manual', signal: new AbortController().signal }))?.foldedCount, 2)
+})
+
+test('auto pressure compaction triggers only when effective tokens reach threshold and stays idempotent', async (t) => {
+  const { manager, store, compact, calls } = fixture(t, 4)
+  const initialTokens = store.materialize().totalEstimatedTokens
+  assert.ok(initialTokens > 100)
+
+  // Disabled by default (0) and skipped when below threshold
+  assert.equal(await compact('pressure'), null)
+  manager.setAutoCompactThresholdTokens(initialTokens + 1)
+  assert.equal(await compact('pressure'), null)
+  assert.equal(calls.length, 0)
+
+  // Triggers once effective tokens meet threshold, then becomes idempotent once reduced below threshold
+  manager.setAutoCompactThresholdTokens(initialTokens)
+  const result = await compact('pressure')
+  assert.equal(result?.foldedCount, 4)
+  assert.equal(calls.length, 1)
+  assert.ok(store.materialize().totalEstimatedTokens < initialTokens)
+  assert.equal(await compact('pressure'), null)
+  assert.equal(calls.length, 1)
+
+  // Same revision will not retry repeatedly even if threshold is still below remaining tokens
+  const afterTokens = store.materialize().totalEstimatedTokens
+  manager.setAutoCompactThresholdTokens(Math.max(1, afterTokens - 10))
+  assert.equal(await compact('pressure'), null)
+  assert.equal(await compact('pressure'), null)
+  assert.equal(calls.length, 1)
+})
+
+test('agent/pre-step auto-compacts native sessions on threshold and never touches ACP providers', async (t) => {
+  const { manager: fixtureManager, store, runtime, calls } = fixture(t, 4)
+  const initialTokens = store.materialize().totalEstimatedTokens
+  let provider: DshContextManager | undefined
+  const preStepHandlers: Array<(payload: { agent: { session: { id: string } }; signal?: AbortSignal; modelSelection: { provider: string } }, next: () => Promise<{ kind: string }>) => Promise<{ kind: string }>> = []
+  apply({
+    provide: (_name, value) => { provider = value as DshContextManager },
+    effect: () => {},
+    tools: { register: () => () => {} },
+    on: (event, fn) => { if (event === 'agent/pre-step') preStepHandlers.push(fn as any) },
+    get: (name) => {
+      if (name === 'llm') return { stream: runtime.streamLlm }
+      if (name === 'agentDefaultModel') return { currentSelection: runtime.getDefaultModel }
+      if (name === 'dshAcp') return { ownedProviderRoutes: async () => ({ providers: ['acp-antigravity'] }) }
+      return undefined
+    },
+  }, { rootDir: fixtureManager.rootDir, autoCompactThresholdTokens: initialTokens })
+  t.after(() => provider?.close())
+
+  const runPreStep = async (modelProvider: string, decisionKind = 'enter') => {
+    let idx = 0
+    const payload = { agent: { session: { id: sid } }, signal: new AbortController().signal, modelSelection: { provider: modelProvider } }
+    const next = async (): Promise<{ kind: string }> => {
+      const fn = preStepHandlers[idx++]
+      return fn ? fn(payload, next) : { kind: decisionKind }
+    }
+    return next()
+  }
+
+  // ACP provider (e.g. agy-acp) must be completely skipped even above threshold
+  await runPreStep('acp-antigravity')
+  assert.equal(calls.length, 0)
+
+  // Rejected step must not trigger auto-compaction
+  await runPreStep('deepseek-official', 'reject')
+  assert.equal(calls.length, 0)
+
+  // Native provider above threshold triggers auto-compaction once
+  await runPreStep('deepseek-official')
+  assert.equal(calls.length, 1)
+  store.reload()
+  assert.ok(Object.values(store.getGraph().nodes).some((node) => Boolean(node.compression)))
 })

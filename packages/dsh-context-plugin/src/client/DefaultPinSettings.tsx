@@ -20,6 +20,7 @@ function advancedValues(value: Record<string, unknown> = {}) {
     compactPrompt: String(value.compactPrompt || COMPACT_PROMPT),
     compactInstruction: String(value.compactInstruction ?? ''),
     compactKeepRecentTurns: String(value.compactKeepRecentTurns ?? 2),
+    autoCompactThresholdTokens: String(value.autoCompactThresholdTokens ?? 0),
     rootDir: String(value.rootDir ?? ''),
     refuseWithBillionContext: value.refuseWithBillionContext !== false,
   }
@@ -69,6 +70,8 @@ function RuleEditor({ form, t }: { form: NonNullable<DefaultPinSettingsProps['fo
         ops.push({ op: 'set', path: ['deleteSkipsPinned'], value: deleteSkipsPinned })
       if (advanced.compactKeepRecentTurns !== previous.compactKeepRecentTurns)
         ops.push({ op: 'set', path: ['compactKeepRecentTurns'], value: Number(advanced.compactKeepRecentTurns) })
+      if (advanced.autoCompactThresholdTokens !== previous.autoCompactThresholdTokens)
+        ops.push({ op: 'set', path: ['autoCompactThresholdTokens'], value: Number(advanced.autoCompactThresholdTokens) })
       for (const key of Object.values(injectionSources)) {
         if (advanced[key] !== previous[key]) ops.push({ op: 'set', path: [key], value: advanced[key] })
       }
@@ -115,6 +118,12 @@ function RuleEditor({ form, t }: { form: NonNullable<DefaultPinSettingsProps['fo
           onChange={e => updateAdvanced({ compactKeepRecentTurns: e.currentTarget.value })} />
       </label>
       <p className={css.hint}>{t('turnsHint')}</p>
+      <label className={css.input}>
+        {t('autoCompactThreshold')}
+        <Input type="number" min="0" step="1" required disabled={disabled} value={advanced.autoCompactThresholdTokens}
+          onChange={e => updateAdvanced({ autoCompactThresholdTokens: e.currentTarget.value })} />
+      </label>
+      <p className={css.hint}>{t('autoCompactThresholdHint')}</p>
       <details className={css.compactEditor}>
         <summary>{t('promptSettings')}</summary>
         <p className={css.hint}>{t('promptHint')}</p>
@@ -162,7 +171,7 @@ function RuleEditor({ form, t }: { form: NonNullable<DefaultPinSettingsProps['fo
         : status === 'failed' ? <span role="alert">{t('failure')}</span>
         : status === 'saved' ? <span role="status">{t('saved')}</span>
         : null}
-      <Button variant="primary" disabled={disabled || status === 'saved' || !/^\d+$/.test(advanced.compactKeepRecentTurns)}
+      <Button variant="primary" disabled={disabled || status === 'saved' || !/^\d+$/.test(advanced.compactKeepRecentTurns) || !/^\d+$/.test(advanced.autoCompactThresholdTokens)}
         onClick={() => { void save() }}>{t(status === 'saving' ? 'saving' : 'save')}</Button>
     </div>
   </>

@@ -74,8 +74,10 @@ export interface PluginConfig extends Partial<Record<InjectionKey, Audience>> {
   compactPrompt?: string
   /** Directory storing per-session context workspaces. Defaults to $DSH_HOME/context-workspaces. */
   rootDir?: string
-  /** Recent user/assistant turns retained by manual compaction. Default 2; non-negative integer. */
+  /** Recent user/assistant turns retained by compaction. Default 2; non-negative integer. */
   compactKeepRecentTurns?: number
+  /** Estimated token threshold for automatic pressure compaction on non-ACP sessions. 0 disables. */
+  autoCompactThresholdTokens?: number
   compactInstruction?: string
   deleteSkipsPinned?: boolean
   /** Newly created system messages, user messages and compression groups default to pinned. */
@@ -94,9 +96,10 @@ const pinKind = z.union([
   z.const('compression-group').description('压缩组'),
 ]).required()
 
-interface ResolvedPluginConfig extends Omit<PluginConfig, 'defaultPinRules' | 'deleteSkipsPinned' | 'compactKeepRecentTurns' | 'compactInstruction' | 'compactPrompt' | InjectionKey>, Record<InjectionKey, { get(): Audience | undefined }> {
+interface ResolvedPluginConfig extends Omit<PluginConfig, 'defaultPinRules' | 'deleteSkipsPinned' | 'compactKeepRecentTurns' | 'autoCompactThresholdTokens' | 'compactInstruction' | 'compactPrompt' | InjectionKey>, Record<InjectionKey, { get(): Audience | undefined }> {
   compactPrompt: { get(): string | undefined }
   compactKeepRecentTurns: { get(): number | undefined }
+  autoCompactThresholdTokens: { get(): number | undefined }
   compactInstruction: { get(): string | undefined }
   deleteSkipsPinned: { get(): boolean | undefined }
   defaultPinRules: { get(): readonly DefaultPinRule[] | undefined }
@@ -112,7 +115,8 @@ export const Config: z<PluginConfig, ResolvedPluginConfig> = z.object({
   timeNotice: audience('时间提醒'),
   runtimeNotice: audience('运行环境'),
   rootDir: z.string().description('上下文工作区目录'),
-  compactKeepRecentTurns: z.number().min(0).step(1).default(2).description('手动压缩保留的最近轮数，0 表示压到末尾').volatile(),
+  compactKeepRecentTurns: z.number().min(0).step(1).default(2).description('手动/自动压缩保留的最近轮数，0 表示压到末尾').volatile(),
+  autoCompactThresholdTokens: z.number().min(0).step(1).default(0).description('自动压缩阈值（token，0 表示关闭，仅作用于非 ACP 会话）').volatile(),
   compactInstruction: z.string().default('').description('压缩附加要求').volatile(),
   deleteSkipsPinned: z.boolean().default(false).description('删除会跳过钉住').volatile(),
   defaultPinRules: z.transform(z.array(z.object({ kind: pinKind })), normalizeDefaultPinRules)
@@ -124,7 +128,7 @@ interface CordisLikeContext {
   provide(name: string, value: unknown): void
   effect(fn: () => (() => void) | void, label?: string): void
   get?(serviceName: string): unknown
-  on?(event: 'agent/pre-step', fn: (payload: { agent: { session: { id: string } }; modelSelection: { provider: string } }, next: () => Promise<{ kind: string }>) => Promise<{ kind: string }>): void
+  on?(event: 'agent/pre-step', fn: (payload: { agent: { session: { id: string } }; signal?: AbortSignal; modelSelection: { provider: string } }, next: () => Promise<{ kind: string }>) => Promise<{ kind: string }>): void
   on?(event: 'agent/previous-assistant-model', fn: (agent: { session: { id: string } }) => { previous: Selection | null } | undefined): void
   on?(event: 'llm/adapters-updated', fn: () => void): void
   inject?(services: string[], callback: (scope: CordisLikeContext & { connection?: ConnectionLike }) => void): void
@@ -174,7 +178,10 @@ async function savedSelection(ctx: CordisLikeContext, id: string) {
   }
 }
 
-function buildHostInspector(ctx: CordisLikeContext) {
+function buildHostInspector(
+  ctx: CordisLikeContext,
+  onNativeStep?: (sessionId: string, signal: AbortSignal | undefined) => Promise<void>,
+) {
   const getService = <T>(key: string): T | undefined => {
     try {
       return (ctx.get?.(key) ?? (ctx as unknown as Record<string, unknown>)[key]) as T | undefined
@@ -209,12 +216,25 @@ function buildHostInspector(ctx: CordisLikeContext) {
   // The decision's route is fixed for this step even if a new model is queued
   // during pre-step. Only use this snapshot at the synchronous AgentLoop gate.
   const stepOwners = new Map<string, boolean>()
-  ctx.on?.('agent/pre-step', async ({ agent, modelSelection }, next) => {
+  ctx.on?.('agent/pre-step', async ({ agent, signal, modelSelection }, next) => {
     const decision = await next()
     if (decision.kind === 'reject') return decision
     await loadRoutes()
-    if (routes) stepOwners.set(agent.session.id, routes.has(modelSelection.provider))
+    const isExternalRoute = routes ? routes.has(modelSelection.provider) : false
+    if (routes) stepOwners.set(agent.session.id, isExternalRoute)
     else stepOwners.delete(agent.session.id)
+    const acpService = getService<AcpRoutes>('dshAcp')
+    const preset = (agent.session as { header?: { agentPreset?: string } }).header?.agentPreset
+    const looksLikeAcp =
+      preset === 'acp-adapter' ||
+      preset === 'acp-minimal' ||
+      (typeof modelSelection.provider === 'string' && modelSelection.provider.startsWith('acp-'))
+    const autoCompactBlockedByAcp =
+      isExternalRoute ||
+      (!routes && (Boolean(acpService) || looksLikeAcp))
+    if (!autoCompactBlockedByAcp && !signal?.aborted && onNativeStep) {
+      await onNativeStep(agent.session.id, signal)
+    }
     return decision
   })
 
@@ -511,13 +531,33 @@ export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig | Resolved
 
   const dshHome = process.env['DSH_HOME'] || join(homedir(), '.dsh')
   const rootDir = rawConfig.rootDir || join(dshHome, 'context-workspaces')
-  const hostInspector = buildHostInspector(ctx)
-  const manager = new DshContextManager(rootDir, hostInspector, ctx.logger, { sessionsRoot: join(dshHome, 'sessions') })
+  let manager!: DshContextManager
+  const hostInspector = buildHostInspector(ctx, async (sessionId, signal) => {
+    try {
+      const result = await manager.compactSession({
+        sessionId,
+        trigger: 'pressure',
+        signal: signal ?? new AbortController().signal,
+      })
+      if (result && result.foldedCount > 0) {
+        ctx.logger?.info(
+          `[dsh-context-os] Auto-compacted session "${sessionId}" on token threshold: `
+          + `folded ${result.foldedCount} items (freed ~${result.freedTokens ?? 0} tokens)`,
+        )
+      }
+    } catch (error: unknown) {
+      if (signal?.aborted) throw error
+      const msg = error instanceof Error ? error.message : String(error)
+      ctx.logger?.warn(`[dsh-context-os] Auto-compaction failed for session "${sessionId}": ${msg}; continuing step`)
+    }
+  })
+  manager = new DshContextManager(rootDir, hostInspector, ctx.logger, { sessionsRoot: join(dshHome, 'sessions') })
   const runtimeBridge = buildRuntimeBridge(ctx, hostInspector)
   manager.setRuntimeBridge(runtimeBridge)
   manager.setDefaultPinRules(rawConfig.defaultPinRules)
   manager.setDeleteSkipsPinned(rawConfig.deleteSkipsPinned)
   manager.setCompactKeepRecentTurns(rawConfig.compactKeepRecentTurns ?? 2)
+  manager.setAutoCompactThresholdTokens(rawConfig.autoCompactThresholdTokens ?? 0)
   manager.compactInstruction = rawConfig.compactInstruction ?? ''
   manager.compactPrompt = rawConfig.compactPrompt ?? ''
   manager.injectionSettings = rawConfig

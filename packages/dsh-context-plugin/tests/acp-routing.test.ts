@@ -114,3 +114,33 @@ it('routes cold manual compaction by selection without consuming a different in-
   acp.agentSessionSnapshot = async () => { hooks.get('llm/adapters-updated')(); return {} }
   assert.equal(await manager.resolveCompaction('s', 'remote', true), 'unavailable')
 })
+
+it('fails closed for numeric auto-compaction when dshAcp route registry is unavailable or provider looks like ACP', async t => {
+  const { services, hooks, manager, selected, header } = host(t)
+  manager.setAutoCompactThresholdTokens(1)
+  let compactCalls = 0
+  const origCompact = manager.compactSession.bind(manager)
+  manager.compactSession = (async (...args: Parameters<typeof origCompact>) => {
+    compactCalls += 1
+    return origCompact(...args)
+  }) as typeof manager.compactSession
+
+  // Case 1: dshAcp service exists without ownedProviderRoutes -> fail closed even for non-acp-* provider
+  services.set('dshAcp', {})
+  hooks.get('llm/adapters-updated')()
+  selected.provider = 'remote'
+  await hooks.get('agent/pre-step')({ agent: { session: { id: 's', header } }, modelSelection: { ...selected } }, async () => ({ kind: 'enter' }))
+  assert.equal(compactCalls, 0)
+
+  // Case 2: dshAcp not yet mounted, provider starts with acp- -> fail closed
+  services.delete('dshAcp')
+  hooks.get('llm/adapters-updated')()
+  selected.provider = 'acp-antigravity'
+  await hooks.get('agent/pre-step')({ agent: { session: { id: 's', header } }, modelSelection: { ...selected } }, async () => ({ kind: 'enter' }))
+  assert.equal(compactCalls, 0)
+
+  // Case 3: dshAcp not mounted and native provider -> auto-compaction proceeds
+  selected.provider = 'leaf'
+  await hooks.get('agent/pre-step')({ agent: { session: { id: 's', header } }, modelSelection: { ...selected } }, async () => ({ kind: 'enter' }))
+  assert.equal(compactCalls, 1)
+})

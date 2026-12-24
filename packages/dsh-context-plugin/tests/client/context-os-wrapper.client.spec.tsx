@@ -63,6 +63,7 @@ it('opens the shared settings from a collapsed toolbar and reads the form only o
   expect(screen.queryByRole('button', { name: '保存设置' })).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: '功能' }))
   fireEvent.change(screen.getByLabelText('手动压缩保留的最近轮数'), { target: { value: '0' } })
+  fireEvent.change(screen.getByLabelText('自动压缩阈值（Token）'), { target: { value: '250000' } })
   fireEvent.click(screen.getByLabelText('删除时跳过已钉住的内容'))
   fireEvent.click(screen.getByText('压缩提示词'))
   fireEvent.change(screen.getByLabelText('压缩附加要求'), { target: { value: '保留测试结果' } })
@@ -78,6 +79,7 @@ it('opens the shared settings from a collapsed toolbar and reads the form only o
   await screen.findByText('已保存')
   expect(mutate).toHaveBeenCalledWith(expect.arrayContaining([
     { op: 'set', path: ['compactKeepRecentTurns'], value: 0 },
+    { op: 'set', path: ['autoCompactThresholdTokens'], value: 250000 },
     { op: 'set', path: ['compactInstruction'], value: '保留测试结果' },
     { op: 'set', path: ['timeNotice'], value: 'user' },
     { op: 'set', path: ['deleteSkipsPinned'], value: true },
