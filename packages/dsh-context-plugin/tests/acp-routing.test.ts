@@ -125,12 +125,15 @@ it('fails closed for numeric auto-compaction when dshAcp route registry is unava
     return origCompact(...args)
   }) as typeof manager.compactSession
 
-  // Case 1: dshAcp service exists without ownedProviderRoutes -> fail closed even for non-acp-* provider
+  // Case 1: dshAcp service exists without ownedProviderRoutes -> fail closed symmetrically everywhere
   services.set('dshAcp', {})
   hooks.get('llm/adapters-updated')()
   selected.provider = 'remote'
   await hooks.get('agent/pre-step')({ agent: { session: { id: 's', header } }, modelSelection: { ...selected } }, async () => ({ kind: 'enter' }))
   assert.equal(compactCalls, 0)
+  assert.equal((await manager.inspectHostSession('s'))?.isAcp, true)
+  assert.equal((await manager.resolveSessionCapabilitiesAsync('s')).driver, 'acp')
+  assert.equal(await manager.resolveCompaction('s', 'remote', false), 'unavailable')
 
   // Case 2: dshAcp not yet mounted, provider starts with acp- -> fail closed
   services.delete('dshAcp')
@@ -143,4 +146,38 @@ it('fails closed for numeric auto-compaction when dshAcp route registry is unava
   selected.provider = 'leaf'
   await hooks.get('agent/pre-step')({ agent: { session: { id: 's', header } }, modelSelection: { ...selected } }, async () => ({ kind: 'enter' }))
   assert.equal(compactCalls, 1)
+})
+
+it('production inspector propagates real stat() failures to HTTP 503 while treating ENOENT as missing (and fails closed if dshAcp lacks routes)', async t => {
+  const { services, hooks, run } = host(t)
+  services.delete('agents')
+
+  // 1. Real I/O / IPC error must NOT be swallowed by index.ts stat().catch -> HTTP 503 ACP_CHECK_FAILED
+  services.set('sessionPersistence', {
+    stat: async () => { throw new Error('SQLite I/O error') },
+  })
+  const ioErrRes = await run()
+  assert.equal(ioErrRes.status, 503)
+  assert.equal(((await ioErrRes.json()) as { code?: string }).code, 'ACP_CHECK_FAILED')
+
+  // 1b. Storage error containing "does not exist" (e.g. Postgres 42P01) must NOT be misclassified as missing session
+  services.set('sessionPersistence', {
+    stat: async () => { throw Object.assign(new Error('relation "sessions" does not exist'), { code: '42P01' }) },
+  })
+  const dbSchemaErrRes = await run()
+  assert.equal(dbSchemaErrRes.status, 503)
+  assert.equal(((await dbSchemaErrRes.json()) as { code?: string }).code, 'ACP_CHECK_FAILED')
+
+  // 2. Genuine ENOENT with dshAcp having ownedProviderRoutes passes ACP guard (never ACP_CHECK_FAILED)
+  services.set('sessionPersistence', {
+    stat: async () => { throw Object.assign(new Error('no such file'), { code: 'ENOENT' }) },
+  })
+  const enoentRes = await run()
+  assert.notEqual(((await enoentRes.json()) as { code?: string }).code, 'ACP_CHECK_FAILED')
+
+  // 3. Genuine ENOENT (missing header) when dshAcp lacks ownedProviderRoutes MUST still fail closed with 403
+  services.set('dshAcp', {})
+  hooks.get('llm/adapters-updated')()
+  const missingWithoutRoutes = await run()
+  assert.equal(missingWithoutRoutes.status, 403)
 })

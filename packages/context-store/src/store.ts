@@ -96,6 +96,8 @@ export interface ApplyOpMeta {
   frozenCount?: number
   /** Original compression group node IDs opened by an edit cut. */
   decompressNodeIds?: string[]
+  /** Maps replaced placement IDs (non-fork compress/decompress) to their surviving replacement placement ID. */
+  placementRemap?: Record<string, string>
 }
 
 export interface ApplyOpResult {
@@ -827,6 +829,24 @@ function resolveContainerPath(
   return { activeChain, ownerPlacement, containerNodePath, stepIndices }
 }
 
+export function spliceDissolvedContainerChild(
+  parentId: string,
+  children: string[],
+  slots: string[],
+  stepIdx: number | undefined,
+  cid: string,
+): number {
+  if (stepIdx !== undefined && children[stepIdx] === cid) {
+    children.splice(stepIdx, 1)
+    slots.splice(stepIdx, 1)
+    return stepIdx
+  }
+  const actual = stepIdx !== undefined ? (children[stepIdx] ?? 'missing') : 'undefined'
+  throw new ContextConflictError(
+    `Cannot dissolve empty container "${cid}": parent "${parentId}" child at index ${String(stepIdx)} is "${actual}"`,
+  )
+}
+
 function dissolveEmptyIntermediateAndRecomputeAutoGroups(
   nextGraph: ContextWorkspaceGraph,
   nextBodies: ReadonlyMap<string, LoadedNodeContent>,
@@ -847,16 +867,7 @@ function dissolveEmptyIntermediateAndRecomputeAutoGroups(
     const stepIdx = stepIndices[i - 1]!
     const nextParentChildren = [...(parentNode.children ?? [])]
     const nextParentSlots = [...ensureContainerChildSlotIds(nextGraph, parentNode)]
-    if (nextParentChildren[stepIdx] === cid) {
-      nextParentChildren.splice(stepIdx, 1)
-      nextParentSlots.splice(stepIdx, 1)
-    } else {
-      const fallbackIdx = nextParentChildren.indexOf(cid)
-      if (fallbackIdx >= 0) {
-        nextParentChildren.splice(fallbackIdx, 1)
-        nextParentSlots.splice(fallbackIdx, 1)
-      }
-    }
+    spliceDissolvedContainerChild(parentId, nextParentChildren, nextParentSlots, stepIdx, cid)
     setContainerChildrenWithSlots(parentNode, nextParentChildren, nextParentSlots)
     parentNode.updatedAt = now
     detachDissolvedContainerSlots(nextGraph, cid)
@@ -1444,7 +1455,7 @@ function replaceCompressionPlacements(
   replacements: readonly Placement[],
   fork: boolean,
   now: number,
-): void {
+): Record<string, string> | undefined {
   const last = selected.at(-1)!
   const activeChain = getActiveChain(graph)
   const lastIndex = activeChain.findIndex((placement) => placement.id === last.id)
@@ -1460,11 +1471,16 @@ function replaceCompressionPlacements(
     if (tip) {
       graph.activeCursor = { kind: 'placement', placementId: tip }
     }
-    return
+    return undefined
   }
   for (const child of directChildrenOf(graph, last.id)) child.parentId = prev
+  const remapTarget = replacements.at(-1)?.id
+  const placementRemap: Record<string, string> = {}
   for (const placement of selected) {
     delete graph.placements[placement.id]
+    if (remapTarget && remapTarget !== placement.id) {
+      placementRemap[placement.id] = remapTarget
+    }
   }
   const tip = tail.at(-1)?.id ?? prev
   if (tip) {
@@ -1472,6 +1488,7 @@ function replaceCompressionPlacements(
   } else {
     graph.activeCursor = { kind: 'empty' }
   }
+  return Object.keys(placementRemap).length > 0 ? placementRemap : undefined
 }
 
 function childSlotsAlongPath(graph: ContextWorkspaceGraph, path: string[], indices: number[]): string[] {
@@ -3208,10 +3225,15 @@ export class ContextWorkspaceStore {
           selected.map((placement) => (!fork && placement.slotId) || allocateSlotId(nextGraph)),
           selected.map((placement) => frozen.has(placement.id)), this.pinNewCompressionGroup(), title, op.summaryText, now)
         createdId = makeId('p')
-        replaceCompressionPlacements(nextGraph, selected, [{
+        const placementRemap = replaceCompressionPlacements(nextGraph, selected, [{
           id: createdId, nodeId: group, parentId: null, slotId: allocateSlotId(nextGraph), createdAt: now,
         }], fork, now)
-        meta = { groupPlacementId: createdId, groupChildSlotPath: [], frozenCount: plan.frozenCount }
+        meta = {
+          groupPlacementId: createdId,
+          groupChildSlotPath: [],
+          frozenCount: plan.frozenCount,
+          ...(placementRemap ? { placementRemap } : {}),
+        }
         break
       }
 
@@ -3244,13 +3266,17 @@ export class ContextWorkspaceStore {
             parentId: null,
             createdAt: now,
           }])
-          replaceCompressionPlacements(nextGraph, [placement], replacements, fork, now)
+          const placementRemap = replaceCompressionPlacements(nextGraph, [placement], replacements, fork, now)
           if (carry) {
             delete target.compression
             detachDissolvedContainerSlots(nextGraph, target.id)
           }
           createdId = replacements[0]?.id
-          meta = { restoredCount, dissolvedGroup: true }
+          meta = {
+            restoredCount,
+            dissolvedGroup: true,
+            ...(placementRemap ? { placementRemap } : {}),
+          }
           break
         }
         const owner = fork
@@ -3855,6 +3881,12 @@ export class ContextWorkspaceStore {
             if (prev) nextGraph.activeCursor = { kind: 'placement', placementId: prev }
             else nextGraph.activeCursor = { kind: 'empty' }
           }
+          if (childNodeIds.length > 0 && prev && prev !== groupPlacement.id) {
+            meta = {
+              ...(meta ?? {}),
+              placementRemap: { [groupPlacement.id]: prev },
+            }
+          }
         }
         createdId = firstCreated
         break
@@ -4345,19 +4377,7 @@ export class ContextWorkspaceStore {
             const nextChildren = [...(parentNode.children ?? [])]
             const nextSlots = [...ensureContainerChildSlotIds(nextGraph, parentNode)]
             const expectedIdx = stepIndices[i - 1]
-            let removedIndex = -1
-            if (expectedIdx !== undefined && nextChildren[expectedIdx] === cid) {
-              nextChildren.splice(expectedIdx, 1)
-              nextSlots.splice(expectedIdx, 1)
-              removedIndex = expectedIdx
-            } else {
-              const fallbackIdx = nextChildren.indexOf(cid)
-              if (fallbackIdx >= 0) {
-                nextChildren.splice(fallbackIdx, 1)
-                nextSlots.splice(fallbackIdx, 1)
-                removedIndex = fallbackIdx
-              }
-            }
+            const removedIndex = spliceDissolvedContainerChild(parentId, nextChildren, nextSlots, expectedIdx, cid)
             setContainerChildrenWithSlots(parentNode, nextChildren, nextSlots)
             parentNode.updatedAt = now
             detachDissolvedContainerSlots(nextGraph, cid)

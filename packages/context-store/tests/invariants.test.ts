@@ -10,6 +10,7 @@ import {
   diffKvPrefix,
   validateWorkspaceGraph,
 } from '../src/index.ts'
+import { spliceDissolvedContainerChild } from '../src/store.ts'
 
 function withTempDir(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-ctx-store-'))
@@ -2149,6 +2150,84 @@ describe('ContextWorkspaceStore mechanical invariants', () => {
         matAfterReasoningEdit.messages[0]?.role === 'assistant' ? matAfterReasoningEdit.messages[0].replayState : undefined,
         undefined,
       )
+    })
+  })
+
+  it('dissolves only the targeted duplicate-node container slot on group.removeChild and placement.move', () => {
+    withTempDir((dir) => {
+      const store = ContextWorkspaceStore.openOrCreate(dir, { id: 'ws-dup-dissolve', title: 'Dup Dissolve' })
+      const nLeaf = store.applyOp({ type: 'node.create', kind: 'note', title: 'Leaf', text: 'leaf-body' }).createdId!
+      const nDup = store.applyOp({
+        type: 'node.create',
+        kind: 'container',
+        title: 'DupGroup',
+        children: [nLeaf],
+      }).createdId!
+      const nRoot = store.applyOp({
+        type: 'node.create',
+        kind: 'container',
+        title: 'Root',
+        children: [nDup, nDup],
+      }).createdId!
+      const pRoot = store.applyOp({ type: 'placement.append', nodeId: nRoot, moveCursor: true }).createdId!
+      const slot0Before = store.getGraph().nodes[nRoot]!.childSlotIds![0]!
+      const slot1Before = store.getGraph().nodes[nRoot]!.childSlotIds![1]!
+      assert.notEqual(slot0Before, slot1Before)
+
+      // 1. group.removeChild on second occurrence (index 1) dissolves ONLY slot1Before
+      store.applyOp({
+        type: 'group.removeChild',
+        ownerPlacementId: pRoot,
+        path: [
+          { index: 1, expectedNodeId: nDup },
+          { index: 0, expectedNodeId: nLeaf },
+        ],
+      })
+      const afterRemove = store.getGraph()
+      assert.deepEqual(afterRemove.nodes[nRoot]!.children, [nDup])
+      assert.deepEqual(afterRemove.nodes[nRoot]!.childSlotIds, [slot0Before])
+      assert.deepEqual(afterRemove.nodes[nDup]!.children, [nLeaf])
+
+      // Undo back to [nDup, nDup]
+      assert.equal(store.undo(), true)
+      assert.deepEqual(store.getGraph().nodes[nRoot]!.childSlotIds, [slot0Before, slot1Before])
+
+      // 2. placement.move out of second occurrence (index 1) dissolves ONLY slot1Before
+      store.applyOp({
+        type: 'placement.move',
+        source: {
+          kind: 'groupChild',
+          ownerPlacementId: pRoot,
+          containerNodeId: nDup,
+          sourcePath: [
+            { index: 1, expectedNodeId: nDup },
+            { index: 0, expectedNodeId: nLeaf },
+          ],
+          childIndex: 0,
+          expectedNodeId: nLeaf,
+        },
+        target: {
+          kind: 'groupSeam',
+          ownerPlacementId: pRoot,
+          containerNodeId: nRoot,
+          containerPath: [],
+          targetIndex: 2,
+        },
+      })
+      const afterMove = store.getGraph()
+      assert.deepEqual(afterMove.nodes[nRoot]!.children, [nDup, nLeaf])
+      assert.equal(afterMove.nodes[nRoot]!.childSlotIds![0], slot0Before)
+      assert.deepEqual(afterMove.nodes[nDup]!.children, [nLeaf])
+
+      // Direct penetrating check: if stepIdx ever drifts on duplicate [nDup, nDup], reject instead of falling back to indexOf
+      const dupChildren = [nDup, nDup, nLeaf]
+      const dupSlots = [slot0Before, slot1Before, 'slot_leaf']
+      assert.throws(
+        () => spliceDissolvedContainerChild(nRoot, dupChildren, dupSlots, 2, nDup),
+        ContextConflictError,
+      )
+      assert.deepEqual(dupChildren, [nDup, nDup, nLeaf])
+      assert.deepEqual(dupSlots, [slot0Before, slot1Before, 'slot_leaf'])
     })
   })
 })

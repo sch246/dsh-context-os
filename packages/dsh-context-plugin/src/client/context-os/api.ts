@@ -747,15 +747,16 @@ export function parseContextClipboardText(rawText: string): SerializedBlock[] | 
 }
 
 export async function readContextClipboardForPaste(): Promise<SerializedBlock[] | null> {
+  let sysText: string | undefined
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
-      const sysText = await navigator.clipboard.readText()
-      if (sysText && sysText.trim().length > 0) {
-        return parseContextClipboardText(sysText)
-      }
+      sysText = await navigator.clipboard.readText()
     }
   } catch {
     // Permission denied or headless context -> fallback to local envelope
+  }
+  if (sysText && sysText.trim().length > 0) {
+    return parseContextClipboardText(sysText)
   }
   const local = readLocalEnvelope()
   return local ? [...local.blocks] : null

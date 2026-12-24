@@ -504,8 +504,19 @@ async function checkAcpExclusion(
     try {
       const inspected = await runtime.inspectSession(sessionId)
       if (inspected?.isAcp) runtimeAcp = true
-    } catch {
-      // Ignore transient host inspection error; manager.resolveSessionCapabilitiesAsync will still check
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      runtime.logger?.warn?.(
+        `[dsh-context-os] ACP inspection failed for session "${sessionId}": ${detail}; denying write (fail-closed)`,
+      )
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'ACP_CHECK_FAILED',
+          error: '无法确认会话是否为 ACP 外部代理会话，已拒绝写入',
+        },
+        503,
+      )
     }
   }
   const isAcpFlag =
@@ -805,6 +816,11 @@ export function registerContextHttpRoutes(
     } catch (error) {
       if (!(error instanceof EditBudgetExceededError)) throw error
       return jsonResponse({ ok: false, code: 'EDIT_BUDGET_EXCEEDED', error: error.message, budget: editBudget }, 409)
+    }
+    for (const opMeta of res.opMetas ?? (res.meta ? [res.meta] : [])) {
+      if (opMeta?.placementRemap) {
+        manager.recordPlacementRemap(body.sessionId, store, opMeta.placementRemap)
+      }
     }
     if (opsTriggerUserNavigation(ops)) {
       manager.notifyUserNavigation(body.sessionId)
@@ -1703,7 +1719,10 @@ export function registerContextHttpRoutes(
     if (denied) return denied
     const store = manager.getStore(body.sessionId)
     const ok = store.undo()
-    if (ok) manager.notifyUserNavigation(body.sessionId)
+    if (ok) {
+      manager.reconcileActiveCursorsAfterUndo(body.sessionId, store)
+      manager.notifyUserNavigation(body.sessionId)
+    }
     return jsonResponse({
       ok,
       state: manager.getWorkspaceViewState(body.sessionId),
@@ -1718,7 +1737,10 @@ export function registerContextHttpRoutes(
     if (denied) return denied
     const store = manager.getStore(body.sessionId)
     const ok = store.redo()
-    if (ok) manager.notifyUserNavigation(body.sessionId)
+    if (ok) {
+      manager.reconcileActiveCursorsAfterUndo(body.sessionId, store)
+      manager.notifyUserNavigation(body.sessionId)
+    }
     return jsonResponse({
       ok,
       state: manager.getWorkspaceViewState(body.sessionId),

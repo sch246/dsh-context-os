@@ -2040,4 +2040,136 @@ describe('dsh-context-plugin HTTP routes, summarize, plan-remove & compression A
       }
     })
   })
+
+  it('fails closed with 503 and logs a warning when runtime.inspectSession throws during write guard', async () => {
+    await withTempDir(async (dir) => {
+      const warnings: string[] = []
+      const manager = new DshContextManager(dir)
+      const { routes, dispose } = mountHttpRoutes(manager, {
+        inspectSession: async () => {
+          throw new Error('dshAcp IPC timeout')
+        },
+        logger: {
+          info() {},
+          warn: (msg) => warnings.push(msg),
+          error() {},
+        },
+      })
+      try {
+        const sid = 'sess-acp-guard-fail-closed'
+        const res = await routes.get('/api/context-os.op')!.fetch(
+          new Request('http://localhost/api/context-os.op', {
+            method: 'POST',
+            body: JSON.stringify({
+              sessionId: sid,
+              op: { type: 'node.create', kind: 'note', title: 'should not write', text: 'blocked' },
+            }),
+          }),
+        )
+        assert.equal(res.status, 503)
+        const body = (await res.json()) as { ok: boolean; code?: string }
+        assert.equal(body.ok, false)
+        assert.equal(body.code, 'ACP_CHECK_FAILED')
+        assert.equal(manager.hasWorkspace(sid), false)
+        assert.equal(warnings.length, 1)
+        assert.match(warnings[0]!, /dshAcp IPC timeout/)
+      } finally {
+        dispose()
+        manager.close()
+      }
+    })
+  })
+
+  it('records placementRemap after HTTP group.compress so an active turn cursor redirects instead of throwing', async () => {
+    await withTempDir(async (dir) => {
+      const manager = new DshContextManager(dir)
+      const { routes, dispose } = mountHttpRoutes(manager)
+      try {
+        const sid = 'sess-http-compress-remap'
+        const store = manager.getStore(sid)
+        store.applyOps([
+          { type: 'node.create', id: 'n_sys', kind: 'system', title: 'sys', text: 'system' },
+          { type: 'placement.append', id: 'p_sys', nodeId: 'n_sys', moveCursor: true },
+          { type: 'node.create', id: 'n_u1', kind: 'user', title: 'u1', text: 'hello' },
+          { type: 'placement.append', id: 'p_u1', nodeId: 'n_u1', moveCursor: true },
+          { type: 'node.create', id: 'n_a1', kind: 'assistant', title: 'a1', text: 'hi' },
+          { type: 'placement.append', id: 'p_a1', nodeId: 'n_a1', moveCursor: true },
+        ])
+        manager.prepareStep({
+          sessionId: sid,
+          turn: 1,
+          step: 1,
+          cursorId: 'placement:p_a1',
+          renderedSystemPrompt: 'system',
+          admittedMessages: [],
+          newUserMessages: [],
+        })
+        const res = await routes.get('/api/context-os.op')!.fetch(
+          new Request('http://localhost/api/context-os.op', {
+            method: 'POST',
+            body: JSON.stringify({
+              sessionId: sid,
+              op: {
+                type: 'group.compress',
+                placementIds: ['p_u1', 'p_a1'],
+                summaryTitle: 'Compressed',
+                summaryText: 'summary body',
+              },
+            }),
+          }),
+        )
+        assert.equal(res.status, 200)
+        const json = (await res.json()) as { createdId?: string; meta?: { placementRemap?: Record<string, string> } }
+        assert.ok(json.createdId)
+        assert.equal(json.meta?.placementRemap?.['p_a1'], json.createdId)
+        const mat = manager.materialize({
+          sessionId: sid,
+          cursorId: 'placement:p_a1',
+          provider: 'test',
+          model: 'default',
+          renderedSystemPrompt: 'system',
+        })
+        assert.equal(mat.cursorId, `placement:${json.createdId}`)
+
+        // Two-step decompress (keep ordinary group) -> ungroup (dissolve) preserves cursor remap
+        const g1Id = json.createdId!
+        const decompRes = await routes.get('/api/context-os.op')!.fetch(
+          new Request('http://localhost/api/context-os.op', {
+            method: 'POST',
+            body: JSON.stringify({
+              sessionId: sid,
+              op: { type: 'group.decompress', placementId: g1Id, dissolve: false },
+            }),
+          }),
+        )
+        assert.equal(decompRes.status, 200)
+        const ungroupRes = await routes.get('/api/context-os.op')!.fetch(
+          new Request('http://localhost/api/context-os.op', {
+            method: 'POST',
+            body: JSON.stringify({
+              sessionId: sid,
+              op: { type: 'group.ungroup', placementId: g1Id },
+            }),
+          }),
+        )
+        assert.equal(ungroupRes.status, 200)
+        const ungroupJson = (await ungroupRes.json()) as { meta?: { placementRemap?: Record<string, string> } }
+        const unpackedTailPid = ungroupJson.meta?.placementRemap?.[g1Id]
+        assert.ok(unpackedTailPid, 'group.ungroup must return placementRemap')
+        assert.equal(
+          manager.materialize({
+            sessionId: sid,
+            cursorId: 'placement:p_a1',
+            provider: 'test',
+            model: 'default',
+            renderedSystemPrompt: 'system',
+          }).cursorId,
+          `placement:${unpackedTailPid}`,
+        )
+      } finally {
+        dispose()
+        manager.close()
+      }
+    })
+  })
 })

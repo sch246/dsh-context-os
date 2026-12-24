@@ -763,6 +763,8 @@ export class DshContextManager {
   private readonly activeTurns = new Map<string, ActiveTurnTracker>()
   /** Secondary index of active runs keyed by `runId`. */
   private readonly activeTurnsByRunId = new Map<string, ActiveTurnTracker>()
+  /** Maps sessionId -> (replaced placementId -> replacement placementId) from non-fork compress/decompress ops. */
+  private readonly compressedPlacementRedirects = new Map<string, Map<string, string>>()
   private runtimeBridge: HostRuntimeBridge | undefined
   private compactKeepRecentTurns: number | { get(): number | undefined } = 2
   private autoCompactThresholdTokens: number | { get(): number | undefined } = 0
@@ -856,7 +858,13 @@ export class DshContextManager {
     const raw = typeof this.autoCompactThresholdTokens === 'number'
       ? this.autoCompactThresholdTokens
       : this.autoCompactThresholdTokens.get()
-    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) return 0
+    if (raw === undefined || raw === 0) return 0
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+      this.logger?.warn(
+        `[dsh-context-os] Invalid autoCompactThresholdTokens (${String(raw)}); disabling auto-compaction`,
+      )
+      return 0
+    }
     return raw
   }
 
@@ -946,9 +954,9 @@ export class DshContextManager {
     const userIndices = entries.flatMap((entry, index) =>
       entry.kind === 'placement' && graph.nodes[entry.nodeId]?.kind === 'user' ? [index] : [])
     if (keepTurns > 0 && userIndices.length <= keepTurns) return null
-    const cutIdx = keepTurns === 0 ? entries.length : userIndices[userIndices.length - keepTurns]!
+    const cutIdxInit = keepTurns === 0 ? entries.length : userIndices[userIndices.length - keepTurns]!
     let startIdx = 0
-    while (startIdx < cutIdx) {
+    while (startIdx < cutIdxInit) {
       const entry = entries[startIdx]!
       const node = graph.nodes[entry.nodeId]
       if (entry.kind !== 'placement' || !node || !(
@@ -956,6 +964,19 @@ export class DshContextManager {
         || node.messageSource?.['kind'] === 'runtime-context'
       )) break
       startIdx += 1
+    }
+    let cutIdx = cutIdxInit
+    if (trigger === 'pressure') {
+      const activePids = this.collectActiveCursorPlacementIds(sessionId)
+      if (activePids.size > 0) {
+        for (let i = startIdx; i < cutIdx; i += 1) {
+          const entry = entries[i]!
+          if (entry.kind === 'placement' && activePids.has(entry.placementId)) {
+            cutIdx = i
+            break
+          }
+        }
+      }
     }
     const targetEntries = entries.slice(startIdx, cutIdx)
     if (targetEntries.length === 0) return null
@@ -997,10 +1018,15 @@ export class DshContextManager {
       throw new ContextSummarizeError('Context compaction returned an empty summary', 'EMPTY_OUTPUT')
     }
     const summary = parsed.summaryText.trim()
-    store.applyOp({
+    const compressRes = store.applyOp({
       type: 'group.compress', placementIds,
       summaryTitle: parsed.suggestedTitle, summaryText: summary,
     }, { expectedRevision })
+    this.recordPlacementRemap(sessionId, store, compressRes.meta?.placementRemap)
+    if (trigger === 'pressure') {
+      const nextRevision = store.getGraph().revision ?? expectedRevision
+      this.lastPressureAttempt.set(sessionId, { revision: nextRevision, threshold: pressureThreshold })
+    }
     return { foldedCount: plan.frozenCount, freedTokens: Math.max(0, beforeTokens - estimateTokens(summary)), summary }
   }
 
@@ -1026,6 +1052,7 @@ export class DshContextManager {
     this.stores.delete(sessionId)
     this.traces.delete(sessionId)
     this.lastPressureAttempt.delete(sessionId)
+    this.compressedPlacementRedirects.delete(sessionId)
     if (store) {
       try {
         store.close()
@@ -1046,6 +1073,7 @@ export class DshContextManager {
     this.stores.clear()
     this.traces.clear()
     this.lastPressureAttempt.clear()
+    this.compressedPlacementRedirects.clear()
   }
 
   getStore(sessionId: string, cwd?: string): ContextWorkspaceStore {
@@ -1231,6 +1259,149 @@ export class DshContextManager {
         tracker.following = false
       }
     }
+  }
+
+  private collectActiveCursorPlacementIds(sessionId: string): Set<string> {
+    const pids = new Set<string>()
+    for (const tracker of this.activeTurns.values()) {
+      if (tracker.sessionId === sessionId && tracker.writeCursorId.startsWith('placement:')) {
+        pids.add(tracker.writeCursorId.slice('placement:'.length))
+      }
+    }
+    for (const tracker of this.activeTurnsByRunId.values()) {
+      if (tracker.sessionId === sessionId && tracker.writeCursorId.startsWith('placement:')) {
+        pids.add(tracker.writeCursorId.slice('placement:'.length))
+      }
+    }
+    return pids
+  }
+
+  private resolveLiveRedirectedPlacementId(
+    sessionId: string,
+    store: ContextWorkspaceStore,
+    placementId: string,
+  ): string | undefined {
+    const redirects = this.compressedPlacementRedirects.get(sessionId)
+    if (!redirects || redirects.size === 0) return undefined
+    const graph = store.getGraph()
+
+    // Forward walk: stop at the FIRST node that is alive in the current graph
+    // (so P -> G1 -> G2 after undoing G2 stops at live G1 instead of overshooting to dead G2).
+    if (redirects.has(placementId)) {
+      let current = placementId
+      const visited = new Set<string>([current])
+      while (redirects.has(current)) {
+        const next = redirects.get(current)!
+        if (visited.has(next)) break
+        visited.add(next)
+        if (graph.placements[next]) return next
+        current = next
+      }
+    }
+
+    // Reverse walk: if a forward target (e.g. G2) died because undo restored its predecessors,
+    // collect reachable live frontier candidates (stopping expansion past live nodes) and pick the
+    // deepest one on the actual placement chain (using Map recency only as a tie-breaker).
+    const reverse = new Map<string, string[]>()
+    for (const [oldPid, newPid] of redirects.entries()) {
+      let list = reverse.get(newPid)
+      if (!list) {
+        list = []
+        reverse.set(newPid, list)
+      }
+      list.push(oldPid)
+    }
+    const queue = [placementId]
+    const seen = new Set<string>([placementId])
+    const liveCandidates: string[] = []
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      const preds = reverse.get(cur)
+      if (!preds) continue
+      for (let i = preds.length - 1; i >= 0; i -= 1) {
+        const pred = preds[i]!
+        if (seen.has(pred)) continue
+        seen.add(pred)
+        if (graph.placements[pred]) {
+          liveCandidates.push(pred)
+        } else {
+          queue.push(pred)
+        }
+      }
+    }
+    if (liveCandidates.length === 0) return undefined
+    let bestPid = liveCandidates[0]!
+    let bestDepth = store.getCompiledActiveView({ kind: 'placement', placementId: bestPid }).totalChainLength
+    for (let i = 1; i < liveCandidates.length; i += 1) {
+      const cand = liveCandidates[i]!
+      const depth = store.getCompiledActiveView({ kind: 'placement', placementId: cand }).totalChainLength
+      if (depth > bestDepth) {
+        bestDepth = depth
+        bestPid = cand
+      }
+    }
+    return bestPid
+  }
+
+  /**
+   * Records old->new placement redirects after non-fork compress/decompress/ungroup operations and
+   * updates active turn trackers whose write cursor was replaced.
+   */
+  recordPlacementRemap(
+    sessionId: string,
+    store: ContextWorkspaceStore,
+    remap?: Record<string, string>,
+  ): void {
+    if (!remap) return
+    const entries = Object.entries(remap)
+    if (entries.length === 0) return
+    let sessionMap = this.compressedPlacementRedirects.get(sessionId)
+    if (!sessionMap) {
+      sessionMap = new Map()
+      this.compressedPlacementRedirects.set(sessionId, sessionMap)
+    }
+    for (const [oldPid, newPid] of entries) {
+      if (oldPid && newPid && oldPid !== newPid) {
+        // Delete first so overwritten keys move to the end (recency tie-breaker).
+        sessionMap.delete(oldPid)
+        sessionMap.set(oldPid, newPid)
+      }
+    }
+    const graph = store.getGraph()
+    const activeCursorId = formatCursorId(store.getActiveCursor())
+    const cursorEpoch = store.getCursorEpoch()
+    const syncTracker = (tracker: ActiveTurnTracker): void => {
+      if (tracker.sessionId !== sessionId || !tracker.writeCursorId.startsWith('placement:')) return
+      const pid = tracker.writeCursorId.slice('placement:'.length)
+      if (graph.placements[pid]) return
+      const target = this.resolveLiveRedirectedPlacementId(sessionId, store, pid)
+      if (!target) return
+      const nextCursorId = `placement:${target}`
+      tracker.writeCursorId = nextCursorId
+      if (tracker.following && activeCursorId === nextCursorId) {
+        tracker.lastFollowingCursorEpoch = cursorEpoch
+      }
+    }
+    for (const tracker of this.activeTurns.values()) syncTracker(tracker)
+    for (const tracker of this.activeTurnsByRunId.values()) syncTracker(tracker)
+  }
+
+  /**
+   * Reconciles active turn trackers after undo/redo when a previously tracked placement disappears
+   * and its live predecessor (or redo target) is now present in the graph.
+   */
+  reconcileActiveCursorsAfterUndo(sessionId: string, store: ContextWorkspaceStore): void {
+    const graph = store.getGraph()
+    const syncTracker = (tracker: ActiveTurnTracker): void => {
+      if (tracker.sessionId !== sessionId || !tracker.writeCursorId.startsWith('placement:')) return
+      const pid = tracker.writeCursorId.slice('placement:'.length)
+      if (graph.placements[pid]) return
+      const target = this.resolveLiveRedirectedPlacementId(sessionId, store, pid)
+      if (!target) return
+      tracker.writeCursorId = `placement:${target}`
+    }
+    for (const tracker of this.activeTurns.values()) syncTracker(tracker)
+    for (const tracker of this.activeTurnsByRunId.values()) syncTracker(tracker)
   }
 
   private findActiveTurnTracker(sessionId: string, turn: number, runId?: string): ActiveTurnTracker | undefined {
@@ -1673,9 +1844,9 @@ export class DshContextManager {
     const activeCursor = store.getActiveCursor()
     const targetCursor: ContextCursor =
       input.cursorId !== undefined
-        ? (this.parseCursorIdFromStore(store, input.cursorId) ?? { kind: 'empty' })
+        ? (this.parseCursorIdFromStore(store, input.cursorId, input.sessionId) ?? { kind: 'empty' })
         : tracker !== undefined
-          ? (this.parseCursorIdFromStore(store, tracker.writeCursorId) ?? activeCursor)
+          ? (this.parseCursorIdFromStore(store, tracker.writeCursorId, input.sessionId) ?? activeCursor)
           : activeCursor
     const targetCursorId = formatCursorId(targetCursor)
 
@@ -2156,7 +2327,11 @@ export class DshContextManager {
     }
   }
 
-  private parseCursorIdFromStore(store: ContextWorkspaceStore, cursorId?: string): ContextCursor | undefined {
+  private parseCursorIdFromStore(
+    store: ContextWorkspaceStore,
+    cursorId?: string,
+    sessionId?: string,
+  ): ContextCursor | undefined {
     if (!cursorId) return undefined
     const active = store.getActiveCursor()
     if (cursorId === formatCursorId(active)) {
@@ -2167,6 +2342,15 @@ export class DshContextManager {
       const view = store.getCompiledActiveView({ kind: 'placement', placementId: pid })
       if (view.totalChainLength > 0) {
         return { kind: 'placement', placementId: pid }
+      }
+      if (sessionId) {
+        const redirected = this.resolveLiveRedirectedPlacementId(sessionId, store, pid)
+        if (redirected) {
+          const redirectedView = store.getCompiledActiveView({ kind: 'placement', placementId: redirected })
+          if (redirectedView.totalChainLength > 0) {
+            return { kind: 'placement', placementId: redirected }
+          }
+        }
       }
       throw new ContextConflictError(
         `Turn execution cursor placement "${pid}" no longer exists (deleted or undone mid-turn)`,
@@ -2201,7 +2385,7 @@ export class DshContextManager {
         : {}),
     })
 
-    const explicitCursor = this.parseCursorIdFromStore(store, input.cursorId)
+    const explicitCursor = this.parseCursorIdFromStore(store, input.cursorId, input.sessionId)
 
     const fallbackModel = { provider: input.provider, model: input.model }
     const { mat } = this.buildEffectiveMaterialization(store, {
@@ -2405,10 +2589,18 @@ export class DshContextManager {
       }
 
       if (input.cursorId.startsWith('placement:')) {
-        const targetPlacementId = input.cursorId.slice('placement:'.length)
+        const rawTargetPlacementId = input.cursorId.slice('placement:'.length)
+        const redirectedTargetId = !graph.placements[rawTargetPlacementId]
+          ? this.resolveLiveRedirectedPlacementId(input.sessionId, store, rawTargetPlacementId)
+          : undefined
+        const targetPlacementId =
+          redirectedTargetId && graph.placements[redirectedTargetId]
+            ? redirectedTargetId
+            : rawTargetPlacementId
+        const effectiveCursorId = `placement:${targetPlacementId}`
         const targetExists = Boolean(graph.placements[targetPlacementId])
         const shouldMoveCursor = tracker
-          ? this.checkTrackerStillFollowing(store, tracker, input.cursorId)
+          ? this.checkTrackerStillFollowing(store, tracker, effectiveCursorId)
           : (graph.activeCursor.kind === 'placement' && graph.activeCursor.placementId === targetPlacementId)
         if (tracker && tracker.following && !shouldMoveCursor) {
           shouldDetachFollowing = true

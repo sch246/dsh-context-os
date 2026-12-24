@@ -300,6 +300,7 @@ export function createContextTools(manager: DshContextManager) {
           summaryText: args.summaryText,
           crossBranchStrategy: args.branch ? 'branchAndCompress' : 'requireConfirm',
         }, { expectedRevision: revision })
+        manager.recordPlacementRemap(sessionId, store, meta?.placementRemap)
         const target = { placementId: meta?.groupPlacementId, childSlotPath: meta?.groupChildSlotPath ?? [] }
         const data = { ok: true, start: args.start, end: args.end, target, frozenCount: meta?.frozenCount }
         return textResult(`Compressed group. ${JSON.stringify(data)}`, data)
@@ -334,6 +335,7 @@ export function createContextTools(manager: DshContextManager) {
           dissolve: args.dissolve ?? false,
           crossBranchStrategy: args.branch ? 'branchAndDecompress' : 'requireConfirm',
         }, { expectedRevision: graph.revision })
+        manager.recordPlacementRemap(sessionId, store, meta?.placementRemap)
         const data = {
           ok: true,
           restoredCount: meta?.restoredCount,
@@ -436,6 +438,7 @@ export function createContextTools(manager: DshContextManager) {
         await manager.assertWritable(sessionId)
         const store = manager.getStore(sessionId)
         const ok = store.undo()
+        if (ok) manager.reconcileActiveCursorsAfterUndo(sessionId, store)
         return textResult(ok ? 'Undid last context operation.' : 'Nothing to undo.', { ok })
       },
     },

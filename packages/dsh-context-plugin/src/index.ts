@@ -213,6 +213,7 @@ function buildHostInspector(
       await loading
     }
   }
+  const hasAcpWithoutRoutes = () => !routes && Boolean(getService<AcpRoutes>('dshAcp'))
   // The decision's route is fixed for this step even if a new model is queued
   // during pre-step. Only use this snapshot at the synchronous AgentLoop gate.
   const stepOwners = new Map<string, boolean>()
@@ -223,7 +224,6 @@ function buildHostInspector(
     const isExternalRoute = routes ? routes.has(modelSelection.provider) : false
     if (routes) stepOwners.set(agent.session.id, isExternalRoute)
     else stepOwners.delete(agent.session.id)
-    const acpService = getService<AcpRoutes>('dshAcp')
     const preset = (agent.session as { header?: { agentPreset?: string } }).header?.agentPreset
     const looksLikeAcp =
       preset === 'acp-adapter' ||
@@ -231,7 +231,8 @@ function buildHostInspector(
       (typeof modelSelection.provider === 'string' && modelSelection.provider.startsWith('acp-'))
     const autoCompactBlockedByAcp =
       isExternalRoute ||
-      (!routes && (Boolean(acpService) || looksLikeAcp))
+      hasAcpWithoutRoutes() ||
+      (!routes && looksLikeAcp)
     if (!autoCompactBlockedByAcp && !signal?.aborted && onNativeStep) {
       await onNativeStep(agent.session.id, signal)
     }
@@ -239,6 +240,7 @@ function buildHostInspector(
   })
 
   const isExternal = (provider: string | undefined, preset: string | undefined) => {
+    if (hasAcpWithoutRoutes()) return true
     if (provider) return routes?.has(provider) ?? false
     // Reserved presets are a fallback only when there is no selected route.
     return preset === 'acp-adapter' || preset === 'acp-minimal'
@@ -281,6 +283,7 @@ function buildHostInspector(
   return {
     async resolveCompaction(sessionId: string, provider: string, manual: boolean) {
       await loadRoutes()
+      if (hasAcpWithoutRoutes()) return 'unavailable' as const
       if (!routes?.has(provider)) return 'provider' as const
       if (manual) {
         const version = generation
@@ -301,7 +304,7 @@ function buildHostInspector(
       return owner
     },
     inspectSync(sessionId: string) {
-      if (!routes && getService<AcpRoutes>('dshAcp')?.ownedProviderRoutes) return undefined
+      if (hasAcpWithoutRoutes()) return undefined
       return extractFromLiveAgent(sessionId)
     },
     async inspect(sessionId: string) {
@@ -319,10 +322,28 @@ function buildHostInspector(
           }
         } | undefined>
       }>('sessionPersistence')
-      if (!persistence?.stat) return undefined
-      const snap = await persistence.stat(sessionId).catch(() => undefined)
+      if (!persistence?.stat) {
+        return hasAcpWithoutRoutes() ? { sessionId, isAcp: true } : undefined
+      }
+      let snap: Awaited<ReturnType<NonNullable<typeof persistence.stat>>>
+      try {
+        snap = await persistence.stat(sessionId)
+      } catch (error) {
+        const rec = error as { code?: unknown; name?: unknown }
+        const code = typeof rec?.code === 'string' ? rec.code : ''
+        const name = typeof rec?.name === 'string' ? rec.name : ''
+        const isNotFound =
+          code === 'ENOENT'
+          || code === 'NOT_FOUND'
+          || code === 'SESSION_NOT_FOUND'
+          || name === 'NotFoundError'
+        if (!isNotFound) throw error
+        snap = undefined
+      }
       const header = snap?.header
-      if (!header) return undefined
+      if (!header) {
+        return hasAcpWithoutRoutes() ? { sessionId, isAcp: true } : undefined
+      }
       const selected = routes?.size ? await savedSelection(ctx, sessionId) : undefined
       const agentPreset = header.agentPreset
       return {

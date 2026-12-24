@@ -282,7 +282,9 @@ test('apply injects configured recent-turn count and runtime bridge', async (t) 
 })
 
 test('auto pressure compaction triggers only when effective tokens reach threshold and stays idempotent', async (t) => {
-  const { manager, store, compact, calls } = fixture(t, 4)
+  const { manager, store, compact, calls, append } = fixture(t, 4)
+  let keepTurns = 2
+  manager.setCompactKeepRecentTurns({ get: () => keepTurns })
   const initialTokens = store.materialize().totalEstimatedTokens
   assert.ok(initialTokens > 100)
 
@@ -292,7 +294,7 @@ test('auto pressure compaction triggers only when effective tokens reach thresho
   assert.equal(await compact('pressure'), null)
   assert.equal(calls.length, 0)
 
-  // Triggers once effective tokens meet threshold, then becomes idempotent once reduced below threshold
+  // Triggers once effective tokens meet threshold, then records the POST-compaction revision
   manager.setAutoCompactThresholdTokens(initialTokens)
   const result = await compact('pressure')
   assert.equal(result?.foldedCount, 4)
@@ -301,12 +303,67 @@ test('auto pressure compaction triggers only when effective tokens reach thresho
   assert.equal(await compact('pressure'), null)
   assert.equal(calls.length, 1)
 
-  // Same revision will not retry repeatedly even if threshold is still below remaining tokens
-  const afterTokens = store.materialize().totalEstimatedTokens
-  manager.setAutoCompactThresholdTokens(Math.max(1, afterTokens - 10))
-  assert.equal(await compact('pressure'), null)
-  assert.equal(await compact('pressure'), null)
-  assert.equal(calls.length, 1)
+  // Penetrating check: lower keepTurns via getter so the post-compaction revision R+1 has a
+  // genuinely compressible range ([group, u3, a3]), while threshold stays <= afterTokens.
+  // If lastPressureAttempt stored the old revision R (or were deleted), this call would fire a 2nd LLM call.
+  const lowThresholdDir = mkdtempSync(join(tmpdir(), 'context-compact-pressure-'))
+  t.after(() => rmSync(lowThresholdDir, { recursive: true, force: true }))
+  const warnings: string[] = []
+  const pm = new DshContextManager(lowThresholdDir, undefined, { info() {}, warn: (m) => warnings.push(m), error() {} })
+  t.after(() => pm.close())
+  let pCalls = 0
+  let pKeep = 2
+  pm.setCompactKeepRecentTurns({ get: () => pKeep })
+  pm.setRuntimeBridge({
+    getDefaultModel: () => ({ provider: 'test', model: 'default' }),
+    streamLlm: async function* () {
+      pCalls += 1
+      yield { type: 'text-delta', text: `TITLE: Earlier\n${'summary detail '.repeat(80)}` }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  const ps = pm.getStore(sid)
+  const pAppend = (id: string, kind: 'system' | 'user' | 'assistant') => {
+    ps.applyOps([
+      { type: 'node.create', id: `n_${id}`, kind, title: id, text: `${id} detail `.repeat(40) },
+      { type: 'placement.append', id: `p_${id}`, nodeId: `n_${id}`, moveCursor: true },
+    ])
+  }
+  pAppend('system', 'system')
+  for (let turn = 1; turn <= 4; turn += 1) {
+    pAppend(`u${turn}`, 'user')
+    pAppend(`a${turn}`, 'assistant')
+  }
+  pm.setAutoCompactThresholdTokens(1)
+  const first = await pm.compactSession({ sessionId: sid, trigger: 'pressure', signal: new AbortController().signal })
+  assert.equal(first?.foldedCount, 4)
+  assert.equal(pCalls, 1)
+  assert.ok(ps.materialize().totalEstimatedTokens >= 1)
+  pKeep = 1
+  // Same post-compaction revision R+1 must NOT retry immediately even though [group, u3, a3] is compressible
+  assert.equal(await pm.compactSession({ sessionId: sid, trigger: 'pressure', signal: new AbortController().signal }), null)
+  assert.equal(pCalls, 1)
+  // Once a new turn advances revision to R+2, pressure compaction resumes
+  pAppend('u5', 'user')
+  pAppend('a5', 'assistant')
+  const second = await pm.compactSession({ sessionId: sid, trigger: 'pressure', signal: new AbortController().signal })
+  assert.ok(second && second.foldedCount > 0)
+  assert.equal(pCalls, 2)
+
+  // Invalid non-zero getter values warn and disable; 0 and undefined stay silent
+  for (const okVal of [undefined, 0]) {
+    pm.setAutoCompactThresholdTokens({ get: () => okVal })
+    assert.equal(await pm.compactSession({ sessionId: sid, trigger: 'pressure', signal: new AbortController().signal }), null)
+  }
+  assert.equal(warnings.length, 0)
+  for (const badVal of [-5, 1.5, Number.NaN, '100' as unknown as number]) {
+    const before = warnings.length
+    pm.setAutoCompactThresholdTokens({ get: () => badVal })
+    assert.equal(await pm.compactSession({ sessionId: sid, trigger: 'pressure', signal: new AbortController().signal }), null)
+    assert.equal(warnings.length, before + 1)
+    assert.match(warnings.at(-1)!, /Invalid autoCompactThresholdTokens/)
+  }
+  void append
 })
 
 test('agent/pre-step auto-compacts native sessions on threshold and never touches ACP providers', async (t) => {
@@ -351,4 +408,264 @@ test('agent/pre-step auto-compacts native sessions on threshold and never touche
   assert.equal(calls.length, 1)
   store.reload()
   assert.ok(Object.values(store.getGraph().nodes).some((node) => Boolean(node.compression)))
+})
+
+test('defense A: auto pressure compaction never swallows active turn cursor placement even with keepTurns=0', async (t) => {
+  const { manager, store, compact, calls } = fixture(t, 4)
+  manager.setCompactKeepRecentTurns(0)
+  manager.setAutoCompactThresholdTokens(1)
+  assert.equal(store.getActiveCursor().kind, 'placement')
+  const activePid = (store.getActiveCursor() as { kind: 'placement'; placementId: string }).placementId
+  assert.equal(activePid, 'p_a4')
+
+  // Simulate an active turn whose writeCursorId is p_a4
+  manager.prepareStep({
+    sessionId: sid,
+    turn: 1,
+    step: 1,
+    renderedSystemPrompt: 'system',
+    admittedMessages: [],
+    newUserMessages: [],
+  })
+
+  // Auto pressure compaction trims before p_a4 so p_a4 stays intact in graph.placements
+  const result = await compact('pressure')
+  assert.ok(result && result.foldedCount > 0)
+  assert.equal(calls.length, 1)
+  assert.ok(store.getGraph().placements['p_a4'], 'active cursor placement must not be swallowed by pressure compaction')
+
+  const mat = manager.materialize({
+    sessionId: sid,
+    cursorId: 'placement:p_a4',
+    provider: 'test',
+    model: 'default',
+    renderedSystemPrompt: 'system',
+  })
+  assert.equal(mat.cursorId, 'placement:p_a4')
+
+  // If the active turn cursor is the very first compressible placement, auto pressure skips with 0 LLM calls
+  const early = fixture(t, 1)
+  early.manager.setCompactKeepRecentTurns(0)
+  early.manager.setAutoCompactThresholdTokens(1)
+  early.manager.prepareStep({
+    sessionId: sid,
+    turn: 1,
+    step: 1,
+    cursorId: 'placement:p_u1',
+    renderedSystemPrompt: 'system',
+    admittedMessages: [],
+    newUserMessages: [],
+  })
+  assert.equal(await early.compact('pressure'), null)
+  assert.equal(early.calls.length, 0)
+  assert.ok(early.store.getGraph().placements['p_u1'])
+})
+
+test('defense B: manual mid-turn compression remaps and redirects active cursor through chained compressions while deleted placements still error', async (t) => {
+  const { manager, store, compact, append } = fixture(t, 4)
+  manager.setCompactKeepRecentTurns(0)
+  manager.prepareStep({
+    sessionId: sid,
+    turn: 1,
+    step: 1,
+    cursorId: 'placement:p_a4',
+    renderedSystemPrompt: 'system',
+    admittedMessages: [],
+    newUserMessages: [],
+  })
+
+  // Manual mid-turn compression with keepTurns=0 swallows p_a4 into a new group placement
+  const first = await compact('manual')
+  assert.equal(first?.foldedCount, 8)
+  assert.equal(store.getGraph().placements['p_a4'], undefined)
+  const firstGroupPlacementId = compressedGroup(store).placement.id
+
+  // Stale host cursorId "placement:p_a4" redirects transparently to the compression group
+  const mat1 = manager.materialize({
+    sessionId: sid,
+    cursorId: 'placement:p_a4',
+    provider: 'test',
+    model: 'default',
+    renderedSystemPrompt: 'system',
+  })
+  assert.equal(mat1.cursorId, `placement:${firstGroupPlacementId}`)
+
+  // Chained compression: fold the first group together with a newly appended turn
+  append('u5', 'user')
+  append('a5', 'assistant')
+  const second = await compact('manual')
+  assert.ok(second && second.foldedCount > 0)
+  const secondGroupPlacementId = compressedGroup(store).placement.id
+  assert.notEqual(secondGroupPlacementId, firstGroupPlacementId)
+
+  const mat2 = manager.materialize({
+    sessionId: sid,
+    cursorId: 'placement:p_a4',
+    provider: 'test',
+    model: 'default',
+    renderedSystemPrompt: 'system',
+  })
+  assert.equal(mat2.cursorId, `placement:${secondGroupPlacementId}`)
+
+  // Committing with the stale pre-compression cursorId attaches directly to the redirected group (not a recovery branch)
+  const commit = manager.onStepCommitted({
+    sessionId: sid,
+    turn: 1,
+    step: 1,
+    cursorId: 'placement:p_a4',
+    provider: 'test',
+    model: 'default',
+    requestMessages: [],
+    prefixHashes: [],
+    toolNames: [],
+    assistant: { id: 'm_cont', role: 'assistant', content: [{ type: 'text', text: 'continued reply' }], source: {} },
+    toolResults: [],
+    finishReason: 'stop',
+    startedAt: 1,
+    finishedAt: 2,
+  })
+  assert.ok(commit.nextCursorId?.startsWith('placement:'))
+  const committedPid = commit.nextCursorId!.slice('placement:'.length)
+  assert.equal(store.getGraph().placements[committedPid]?.parentId, secondGroupPlacementId)
+
+  // Decompressing root group with dissolve:true produces placementRemap as well
+  const decomp = store.applyOp({
+    type: 'group.decompress',
+    placementId: secondGroupPlacementId,
+    dissolve: true,
+  })
+  assert.ok(decomp.meta?.placementRemap?.[secondGroupPlacementId])
+  manager.recordPlacementRemap(sid, store, decomp.meta?.placementRemap)
+  const afterDecompMat = manager.materialize({
+    sessionId: sid,
+    cursorId: 'placement:p_a4',
+    provider: 'test',
+    model: 'default',
+    renderedSystemPrompt: 'system',
+  })
+  assert.equal(afterDecompMat.cursorId, `placement:${decomp.meta!.placementRemap![secondGroupPlacementId]}`)
+
+  // Truly deleted / unremapped placement still throws the original conflict error
+  assert.throws(
+    () => manager.materialize({
+      sessionId: sid,
+      cursorId: 'placement:p_truly_deleted',
+      provider: 'test',
+      model: 'default',
+      renderedSystemPrompt: 'system',
+    }),
+    /no longer exists/,
+  )
+})
+
+test('defense B: fork compression returns no placementRemap so original branch cursor stays untouched', async (t) => {
+  const { store } = fixture(t, 3)
+  // Add a sibling branch off p_u1 so compressing [p_u1, p_a1] requires fork
+  const altNode = store.applyOp({ type: 'node.create', kind: 'assistant', title: 'alt', text: 'alt branch' }).createdId!
+  store.applyOp({ type: 'placement.append', id: 'p_alt', nodeId: altNode, parentId: 'p_u1', moveCursor: false })
+  const res = store.applyOp({
+    type: 'group.compress',
+    placementIds: ['p_u1', 'p_a1'],
+    summaryTitle: 'Forked',
+    summaryText: 'forked summary',
+    crossBranchStrategy: 'branchAndCompress',
+  })
+  assert.equal(res.meta?.placementRemap, undefined)
+  assert.ok(store.getGraph().placements['p_u1'])
+  assert.ok(store.getGraph().placements['p_a1'])
+})
+
+test('defense B: P -> G1 -> G2 -> undo stops at live G1 (never overshoots to dead G2) and reconciles active tracker', async (t) => {
+  const { manager, store, compact, append } = fixture(t, 4)
+  manager.setCompactKeepRecentTurns(0)
+  manager.prepareStep({
+    sessionId: sid,
+    turn: 1,
+    step: 1,
+    cursorId: 'placement:p_a4',
+    renderedSystemPrompt: 'system',
+    admittedMessages: [],
+    newUserMessages: [],
+  })
+
+  await compact('manual')
+  const g1Pid = compressedGroup(store).placement.id
+  append('u5', 'user')
+  append('a5', 'assistant')
+  await compact('manual')
+  const g2Pid = compressedGroup(store).placement.id
+  assert.notEqual(g2Pid, g1Pid)
+
+  // Undo second compression: G2 dies, G1 comes back to life, p_a4 remains dead
+  assert.equal(store.undo(), true)
+  manager.reconcileActiveCursorsAfterUndo(sid, store)
+  assert.equal(store.getGraph().placements[g2Pid], undefined)
+  assert.ok(store.getGraph().placements[g1Pid])
+
+  // Old p_a4 stops at live G1; dead G2 reverses back to the tip-most restored predecessor (p_a5)
+  assert.equal(
+    manager.materialize({ sessionId: sid, cursorId: 'placement:p_a4', provider: 'test', model: 'default', renderedSystemPrompt: 'system' }).cursorId,
+    `placement:${g1Pid}`,
+  )
+  assert.equal(
+    manager.materialize({ sessionId: sid, cursorId: `placement:${g2Pid}`, provider: 'test', model: 'default', renderedSystemPrompt: 'system' }).cursorId,
+    'placement:p_a5',
+  )
+  // Tracker without explicit cursorId also reconciles cleanly to live p_a5 (restored tip)
+  const prep = manager.prepareStep({
+    sessionId: sid,
+    turn: 1,
+    step: 2,
+    renderedSystemPrompt: 'system',
+    admittedMessages: [],
+    newUserMessages: [],
+  })
+  assert.equal(prep.cursorId, 'placement:p_a5')
+
+  // Redo second compression: G1 dies again, G2 comes back to life
+  assert.equal(store.redo(), true)
+  manager.reconcileActiveCursorsAfterUndo(sid, store)
+  assert.equal(
+    manager.materialize({ sessionId: sid, cursorId: 'placement:p_a4', provider: 'test', model: 'default', renderedSystemPrompt: 'system' }).cursorId,
+    `placement:${g2Pid}`,
+  )
+})
+
+test('defense B: reverse undo resolution picks true deepest chain tail D regardless of Map key overwrite order', async (t) => {
+  const { manager, store } = fixture(t, 2)
+  // Active chain after fixture(t, 2): p_system -> p_runtime -> p_u1 (A) -> p_a1 (B) -> p_u2 (C) -> p_a2 (D)
+  // 1. Compress [C, D] -> G1, record remap, then undo
+  const g1 = store.applyOp({
+    type: 'group.compress',
+    placementIds: ['p_u2', 'p_a2'],
+    summaryTitle: 'G1',
+    summaryText: 'g1',
+  })
+  manager.recordPlacementRemap(sid, store, g1.meta?.placementRemap)
+  assert.equal(store.undo(), true)
+  manager.reconcileActiveCursorsAfterUndo(sid, store)
+
+  // 2. Compress [A, B, C, D] -> G2 (overwrites C, D keys and appends A, B), record remap, then undo G2
+  const g2 = store.applyOp({
+    type: 'group.compress',
+    placementIds: ['p_u1', 'p_a1', 'p_u2', 'p_a2'],
+    summaryTitle: 'G2',
+    summaryText: 'g2',
+  })
+  const g2Pid = g2.createdId!
+  manager.recordPlacementRemap(sid, store, g2.meta?.placementRemap)
+  assert.equal(store.undo(), true)
+  manager.reconcileActiveCursorsAfterUndo(sid, store)
+
+  // Must resolve to true chain tail p_a2 (D), NOT p_a1 (B)
+  assert.equal(
+    manager.materialize({
+      sessionId: sid,
+      cursorId: `placement:${g2Pid}`,
+      provider: 'test',
+      model: 'default',
+      renderedSystemPrompt: 'system',
+    }).cursorId,
+    'placement:p_a2',
+  )
 })
