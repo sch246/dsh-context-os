@@ -2521,13 +2521,27 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
     const hasContainerChildren = tableSet.has('container_children')
     const hasBodyFiles = tableSet.has('node_body_files')
 
+function isMissingSchemaError(err) {
+  const msg = err instanceof Error ? err.message : String(err || '')
+  return /no such (?:table|column):/i.test(msg)
+}
+
+function queryLegacyTable(tableName, fn) {
+  try {
+    return fn()
+  } catch (err) {
+    if (isMissingSchemaError(err)) return undefined
+    throw err
+  }
+}
+
     // 1. workspace_meta
     let activeCursor = { kind: 'empty', placementId: null, sliceId: null }
     let revision = 0
     let projectRoot = null
     let workspaceTitle = ''
     if (tableSet.has('workspace_meta')) {
-      try {
+      queryLegacyTable('workspace_meta', () => {
         const meta = db.prepare('select * from workspace_meta limit 1').get()
         if (meta) {
           revision = Number(meta.revision) || 0
@@ -2542,7 +2556,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
             }
           }
         }
-      } catch {}
+      })
     }
 
     const activeCursorPlacementId = activeCursor.kind === 'placement' ? activeCursor.placementId : null
@@ -2550,19 +2564,19 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
     // 2. branch_heads
     const branchHeadSet = new Set()
     if (tableSet.has('branch_heads')) {
-      try {
+      queryLegacyTable('branch_heads', () => {
         for (const r of db.prepare('select * from branch_heads').all()) {
           const tip = r.tip_placement_id ?? r.placement_id ?? r.id
           if (tip != null) branchHeadSet.add(String(tip))
         }
-      } catch {}
+      })
     }
 
     // 3. active_view_cache (verify active model entries for current cursor)
     const activeViewPlacementSet = new Set()
     let activeViewCount = 0
     if (tableSet.has('active_view_cache') && activeCursorPlacementId) {
-      try {
+      queryLegacyTable('active_view_cache', () => {
         const expectedKey = `v3:placement:${activeCursorPlacementId}`
         const avRows = db
           .prepare('select placement_id, node_id, entry_kind from active_view_cache where cache_key = ? order by position asc')
@@ -2573,42 +2587,42 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
             if (r.placement_id != null) activeViewPlacementSet.add(String(r.placement_id))
           }
         }
-      } catch {}
+      })
     }
 
     // 4. Legacy folds / placement_folded_ids (backward compat only)
     const legacyFoldedItemSet = new Set()
     const legacyFoldedChildrenCount = new Map()
     if (tableSet.has('placement_folded_ids')) {
-      try {
+      queryLegacyTable('placement_folded_ids', () => {
         for (const r of db.prepare('select placement_id, folded_placement_id from placement_folded_ids').all()) {
           const pid = String(r.placement_id)
           const fid = String(r.folded_placement_id)
           legacyFoldedItemSet.add(fid)
           legacyFoldedChildrenCount.set(pid, (legacyFoldedChildrenCount.get(pid) || 0) + 1)
         }
-      } catch {}
+      })
     }
     const legacyFoldSummaryNodeIds = new Set()
     let legacyFoldCount = 0
     if (tableSet.has('folds')) {
-      try {
+      queryLegacyTable('folds', () => {
         const foldRows = db.prepare('select id, summary_node_id from folds').all()
         legacyFoldCount = foldRows.length
         for (const r of foldRows) {
           if (r.summary_node_id != null) legacyFoldSummaryNodeIds.add(String(r.summary_node_id))
         }
-      } catch {}
+      })
     }
 
     // 5. Load body byte sizes
     const bodyBytesByNode = new Map()
     if (hasBodyFiles) {
-      try {
+      queryLegacyTable('node_body_files', () => {
         for (const r of db.prepare('select node_id, byte_size from node_body_files').all()) {
           bodyBytesByNode.set(String(r.node_id), Number(r.byte_size) || 0)
         }
-      } catch {}
+      })
     }
 
     // 6. Load all nodes (handling both v4 P5R5 columns and older schemas gracefully)
@@ -2691,7 +2705,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
     // 7. Load container_children ordered by position (preserving slot_id!)
     const childrenByContainer = new Map()
     if (hasContainerChildren) {
-      try {
+      queryLegacyTable('container_children', () => {
         for (const r of db
           .prepare('select container_id, position, child_id, slot_id from container_children order by container_id asc, position asc')
           .all()) {
@@ -2703,7 +2717,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
             slotId: r.slot_id != null ? String(r.slot_id) : null,
           })
         }
-      } catch {}
+      })
     }
 
     // Build recursive container subtree for a node, keeping slot identity distinct
@@ -3410,13 +3424,18 @@ function readContextSummary(sid, sessionFilePath, deferLog) {
   }
 }
 
+const MAX_FALLBACK_HEADER_FILE_BYTES = 8 * 1024 * 1024
+const MAX_FALLBACK_HEADER_OUTPUT_BYTES = 32 * 1024 * 1024
+
 // v4 appends independently compressed records. Never follow an incomplete
 // frame into a large body; a small legacy single-frame log also fits here.
+// Returns `null` (distinct from `[]`) when no complete frame fits inside `limit`.
 function readPrefix(file, size, limit = 4096) {
   const fd = fs.openSync(file, 'r')
   try {
     const buf = Buffer.allocUnsafe(Math.min(size, limit))
     const bytes = fs.readSync(fd, buf)
+    if (bytes <= 0) return []
     let end = bytes === size ? bytes : buf.subarray(0, bytes).lastIndexOf(ZSTD_MAGIC)
     while (end > 0) {
       try {
@@ -3427,7 +3446,7 @@ function readPrefix(file, size, limit = 4096) {
         end = buf.lastIndexOf(ZSTD_MAGIC, Math.floor(end / 2))
       }
     }
-    return []
+    return null
   } finally { fs.closeSync(fd) }
 }
 
@@ -3451,8 +3470,9 @@ const metadataTypes = new Set(['session', 'session/title', 'title', 'subagent/de
 const timelineTypes = new Set(['session', 'session/title', 'title', 'turn/start', 'turn/end', 'user/message', 'assistant/message', 'tool/call', 'tool/result', 'agent/inbox', 'subagent/message', 'agent/message'])
 const timingTypes = new Set(['step/start', 'step/end', 'user/message', 'tool/call', 'tool/result'])
 
-function readZstdJsonLines(file, types, includeTimeline = false) {
-  return decodeJsonLines(zlib.zstdDecompressSync(fs.readFileSync(file)), types, includeTimeline)
+function readZstdJsonLines(file, types, includeTimeline = false, maxOutputLength = undefined) {
+  const opts = Number.isFinite(maxOutputLength) && maxOutputLength > 0 ? { maxOutputLength } : undefined
+  return decodeJsonLines(zlib.zstdDecompressSync(fs.readFileSync(file), opts), types, includeTimeline)
 }
 
 function decodeJsonLines(raw, types, includeTimeline = false) {
@@ -3496,8 +3516,27 @@ function parseSessionFile(file, fallbackId, lightweight, prefixLimit = 4096) {
   const includeTimeline = !lightweight && !resolveContextSqlitePath(fallbackId)
   let events
   try {
-    events = lightweight ? readPrefix(file, st.size, prefixLimit) : readZstdJsonLines(file, metadataTypes, includeTimeline)
+    if (lightweight) {
+      events = readPrefix(file, st.size, prefixLimit)
+      if (events === null) {
+        if (st.size > prefixLimit && prefixLimit < 49152) {
+          return parseSessionFile(file, fallbackId, true, 49152)
+        }
+        // First zstd frame exceeds the 49152B prefix window (e.g., large header or single-frame log):
+        // fall back to a bounded full decompress (both input and output capped) instead of emitting a ghost node.
+        if (st.size <= MAX_FALLBACK_HEADER_FILE_BYTES) {
+          events = readZstdJsonLines(file, metadataTypes, false, MAX_FALLBACK_HEADER_OUTPUT_BYTES)
+        } else {
+          return null
+        }
+      }
+    } else {
+      events = readZstdJsonLines(file, metadataTypes, includeTimeline)
+    }
   } catch {
+    return null
+  }
+  if (!Array.isArray(events) || (lightweight && events.length === 0)) {
     return null
   }
 

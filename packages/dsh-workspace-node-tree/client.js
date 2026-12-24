@@ -11766,14 +11766,21 @@ window.__ModuleLoader__.load({
 				if (!snapRes.ok) {
 					failCount += 1;
 					disabledUntil = Date.now() + Math.min(disabledTtlMs, 15e3 * Math.pow(2, Math.min(failCount, 5)));
+					console.warn(`[dsh-workspace-node-tree] loadFromSnapshot HTTP ${snapRes.status} for ${ws}`);
+					return prev?.data ?? null;
+				}
+				const body = await snapRes.json();
+				if (body && body.ok === false) {
+					failCount += 1;
+					disabledUntil = Date.now() + Math.min(disabledTtlMs, 15e3 * Math.pow(2, Math.min(failCount, 5)));
+					console.warn(`[dsh-workspace-node-tree] loadFromSnapshot returned ok=false for ${ws}:`, body.error || "unknown error");
 					return prev?.data ?? null;
 				}
 				failCount = 0;
-				const body = await snapRes.json();
 				const derived = deriveIntentLinksFromSnapshot(body) || {};
 				const hier = deriveIntentHierarchyFromSnapshot(body);
-				if (hier) hierarchyCache.set(ws, hier);
-				cache.set(ws, {
+				if (hier && Object.keys(hier.nodesById || {}).length > 0) hierarchyCache.set(ws, hier);
+				if (Object.keys(derived).length > 0) cache.set(ws, {
 					etag: "",
 					data: derived
 				});
@@ -11791,19 +11798,38 @@ window.__ModuleLoader__.load({
 							credentials: "same-origin",
 							cache: "no-store"
 						});
-						if (!snapRes.ok) return hierarchyCache.get(ws) ?? null;
+						if (snapRes.status === 404 || snapRes.status === 405 || snapRes.status === 501) {
+							disabledUntil = Date.now() + disabledTtlMs;
+							return hierarchyCache.get(ws) ?? null;
+						}
+						if (!snapRes.ok) {
+							failCount += 1;
+							disabledUntil = Date.now() + Math.min(disabledTtlMs, 15e3 * Math.pow(2, Math.min(failCount, 5)));
+							console.warn(`[dsh-workspace-node-tree] loadHierarchy HTTP ${snapRes.status} for ${ws}`);
+							return hierarchyCache.get(ws) ?? null;
+						}
 						const body = await snapRes.json();
+						if (body && body.ok === false) {
+							failCount += 1;
+							disabledUntil = Date.now() + Math.min(disabledTtlMs, 15e3 * Math.pow(2, Math.min(failCount, 5)));
+							console.warn(`[dsh-workspace-node-tree] loadHierarchy returned ok=false for ${ws}:`, body.error || "unknown error");
+							return hierarchyCache.get(ws) ?? null;
+						}
+						failCount = 0;
 						const hier = deriveIntentHierarchyFromSnapshot(body);
-						if (hier) hierarchyCache.set(ws, hier);
+						if (hier && Object.keys(hier.nodesById || {}).length > 0) hierarchyCache.set(ws, hier);
 						if (!cache.has(ws)) {
 							const derived = deriveIntentLinksFromSnapshot(body);
-							if (derived) cache.set(ws, {
+							if (derived && Object.keys(derived).length > 0) cache.set(ws, {
 								etag: "",
 								data: derived
 							});
 						}
 						return hier;
-					} catch {
+					} catch (err) {
+						failCount += 1;
+						disabledUntil = Date.now() + Math.min(disabledTtlMs, 15e3 * Math.pow(2, Math.min(failCount, 5)));
+						console.warn(`[dsh-workspace-node-tree] loadHierarchy failed for ${ws}:`, err);
 						return hierarchyCache.get(ws) ?? null;
 					} finally {
 						if (hierarchyFlights.get(ws) === task) hierarchyFlights.delete(ws);
@@ -13854,6 +13880,8 @@ window.__ModuleLoader__.load({
 			const [expandedContainers, setExpandedContainers] = (0, react.useState)({});
 			const [expandedRuns, setExpandedRuns] = (0, react.useState)({});
 			const [selectedBranchTipBySession, setSelectedBranchTipBySession] = (0, react.useState)({});
+			const branchSwitchSeqRef = (0, react.useRef)({});
+			const confirmedBranchTipRef = (0, react.useRef)({});
 			const [windowOffsets, setWindowOffsets] = (0, react.useState)({});
 			const [expandedWindowGroups, setExpandedWindowGroups] = (0, react.useState)({});
 			const [expandedSessionChildren, setExpandedSessionChildren] = (0, react.useState)({});
@@ -16429,7 +16457,37 @@ window.__ModuleLoader__.load({
 				if (!pid) return null;
 				const ownToken = !scrollOpts.token;
 				const token = scrollOpts.token || jumpCoordinatorRef.current.begin(`branch:${pid}`);
-				const tipPlacementId = findBranchLeafForPlacement(expandedTreesForLayout[sessionId]?.placements || [], pid) || pid;
+				const tree = expandedTreesForLayout[sessionId];
+				const tipPlacementId = findBranchLeafForPlacement(tree?.placements || [], pid) || pid;
+				const reqSeq = (branchSwitchSeqRef.current[sessionId] || 0) + 1;
+				branchSwitchSeqRef.current[sessionId] = reqSeq;
+				const rollbackToConfirmedTip = () => {
+					if (branchSwitchSeqRef.current[sessionId] !== reqSeq) return;
+					const confirmed = confirmedBranchTipRef.current[sessionId];
+					const serverTip = tree?.activeCursorPlacementId || null;
+					setSelectedBranchTipBySession((prev) => {
+						if (prev[sessionId] !== tipPlacementId) return prev;
+						if (confirmed && confirmed !== serverTip) return {
+							...prev,
+							[sessionId]: confirmed
+						};
+						const next = { ...prev };
+						delete next[sessionId];
+						return next;
+					});
+				};
+				const notifyBranchSwitchError = (msg) => {
+					const toast = {
+						text: msg,
+						error: true,
+						canUndo: false
+					};
+					if (actionToastTimerRef.current) clearTimeout(actionToastTimerRef.current);
+					setActionToast(toast);
+					actionToastTimerRef.current = setTimeout(() => {
+						setActionToast((cur) => cur === toast ? null : cur);
+					}, 4e3);
+				};
 				setSelectedBranchTipBySession((prev) => ({
 					...prev,
 					[sessionId]: tipPlacementId
@@ -16438,6 +16496,7 @@ window.__ModuleLoader__.load({
 					...scrollOpts,
 					token
 				});
+				let switchErrorMsg = "";
 				try {
 					const resp = await fetch("/api/context-os.op", {
 						method: "POST",
@@ -16453,23 +16512,27 @@ window.__ModuleLoader__.load({
 							}
 						})
 					});
-					if (token.isCancelled()) return null;
 					const data = await resp.json().catch(() => null);
-					if (token.isCancelled()) return null;
 					if (resp.ok && data && data.ok !== false) {
 						const targetRevision = data.state?.revision;
+						const confirmedTip = data.state?.activeCursor?.placementId || tipPlacementId;
+						if (branchSwitchSeqRef.current[sessionId] === reqSeq) confirmedBranchTipRef.current[sessionId] = confirmedTip;
 						fetchSessionTreeData(sessionId, {
 							silent: true,
 							refresh: true,
 							invalidate: true
-						}).finally(() => {
+						}).then((refreshedTree) => {
+							if (branchSwitchSeqRef.current[sessionId] !== reqSeq) return;
+							if (!refreshedTree || typeof refreshedTree !== "object") return;
+							delete confirmedBranchTipRef.current[sessionId];
 							setSelectedBranchTipBySession((prev) => {
-								if (!prev[sessionId]) return prev;
+								if (prev[sessionId] !== tipPlacementId) return prev;
 								const next = { ...prev };
 								delete next[sessionId];
 								return next;
 							});
 						});
+						if (token.isCancelled()) return null;
 						if (getCurrentLiveSessionId() !== sessionId) {
 							emitContextOsChanged(sessionId);
 							if ((await ensureTargetSessionActive(sessionId, {
@@ -16499,12 +16562,17 @@ window.__ModuleLoader__.load({
 						});
 						return waitRes.el;
 					}
-				} catch {}
-				if (token.isCancelled()) return null;
-				return jumpToChatForPlacement(p, sessionId, {
-					...scrollOpts,
-					token
-				});
+					switchErrorMsg = data?.error || `切换分支失败 (HTTP ${resp.status})`;
+				} catch (err) {
+					switchErrorMsg = err instanceof Error ? `切换分支失败：${err.message}` : `切换分支失败：${String(err)}`;
+				}
+				rollbackToConfirmedTip();
+				if (switchErrorMsg && branchSwitchSeqRef.current[sessionId] === reqSeq) {
+					console.warn("[dsh-workspace-node-tree] switchBranchAndJump failed:", switchErrorMsg);
+					notifyBranchSwitchError(switchErrorMsg);
+				}
+				if (ownToken) token.finish();
+				return null;
 			}, [
 				expandedTreesForLayout,
 				emitContextOsChanged,
@@ -16920,6 +16988,7 @@ window.__ModuleLoader__.load({
 						text: initialText,
 						pinned: false,
 						loading: Boolean(sumNodeId),
+						loadFailed: false,
 						error: "",
 						canBranch: false,
 						isSummaryMember: true
@@ -16927,23 +16996,35 @@ window.__ModuleLoader__.load({
 					if (sumNodeId) try {
 						const resp = await fetch(`/api/context-os.node?sessionId=${encodeURIComponent(sid)}&nodeId=${encodeURIComponent(sumNodeId)}`);
 						const data = await resp.json().catch(() => null);
-						if (resp.ok && data && data.ok !== false) {
-							const loadedText = data.body?.text ?? data.node?.inlineText ?? initialText;
+						const loadedText = resp.ok && data && data.ok !== false ? data.body?.text ?? data.node?.inlineText ?? null : null;
+						if (loadedText !== null) {
 							const loadedTitle = data.node?.title || initialTitle;
 							setDraftEditor((cur) => cur && cur.id === draftId ? {
 								...cur,
-								title: loadedTitle,
-								text: loadedText,
-								loading: false
+								...cur.userEdited ? {} : {
+									title: loadedTitle,
+									text: loadedText
+								},
+								loading: false,
+								loadFailed: false,
+								error: ""
 							} : cur);
-						} else setDraftEditor((cur) => cur && cur.id === draftId ? {
-							...cur,
-							loading: false
-						} : cur);
-					} catch {
+						} else {
+							const reason = data?.error || `HTTP ${resp.status}`;
+							setDraftEditor((cur) => cur && cur.id === draftId ? {
+								...cur,
+								loading: false,
+								loadFailed: true,
+								error: `加载摘要全文失败（${reason}），为防止覆盖长正文已禁止保存`
+							} : cur);
+						}
+					} catch (err) {
+						const reason = err instanceof Error ? err.message : String(err);
 						setDraftEditor((cur) => cur && cur.id === draftId ? {
 							...cur,
-							loading: false
+							loading: false,
+							loadFailed: true,
+							error: `加载摘要全文失败（${reason}），为防止覆盖长正文已禁止保存`
 						} : cur);
 					}
 					return;
@@ -16957,6 +17038,8 @@ window.__ModuleLoader__.load({
 				const isSum = Boolean(selectionAnalysis.isSingleSummaryMember);
 				const canBranch = Boolean(!isSum && selectionAnalysis.hasTailAfterSingle);
 				const draftId = `edit-body::${Date.now()}`;
+				const isNestedChild = item.kind === "container-child" || path.length > 0;
+				const needsFetch = Boolean(nodeId || !isNestedChild && placementId && baseRevision !== void 0);
 				setDraftEditor({
 					id: draftId,
 					mode: "edit-body",
@@ -16969,40 +17052,66 @@ window.__ModuleLoader__.load({
 					title: initialTitle,
 					text: initialText,
 					pinned: Boolean(item.kind === "context" ? item.placement?.pinned : item.item?.pinned),
-					loading: Boolean(nodeId || placementId),
-					error: "",
+					loading: needsFetch,
+					loadFailed: isNestedChild && !nodeId,
+					userEdited: false,
+					error: isNestedChild && !nodeId ? "缺少子节点 nodeId，为防止误用父容器正文已禁止保存" : "",
 					canBranch,
 					isSummaryMember: isSum
 				});
+				if (!needsFetch) return;
 				try {
 					let loadedText = null;
 					let loadedTitle = null;
+					let lastReason = "";
 					if (nodeId) {
 						const resp = await fetch(`/api/context-os.node?sessionId=${encodeURIComponent(sid)}&nodeId=${encodeURIComponent(String(nodeId))}`);
 						const data = await resp.json().catch(() => null);
 						if (resp.ok && data && data.ok !== false) {
-							loadedText = data.body?.text ?? data.node?.inlineText ?? null;
-							loadedTitle = data.node?.title ?? null;
-						}
+							const returnedNodeId = data.node?.id != null && String(data.node.id).trim() !== "" ? String(data.node.id) : null;
+							if (!returnedNodeId) lastReason = `返回缺少节点 ID（期望 ${nodeId}）`;
+							else if (returnedNodeId !== String(nodeId)) lastReason = `返回节点 ID 不匹配（期望 ${nodeId}，实际 ${returnedNodeId}）`;
+							else {
+								loadedText = data.body?.text ?? data.node?.inlineText ?? null;
+								loadedTitle = data.node?.title ?? null;
+							}
+						} else lastReason = data?.error || `HTTP ${resp.status}`;
 					}
-					if (loadedText === null && placementId && baseRevision !== void 0) {
+					if (loadedText === null && !isNestedChild && placementId && baseRevision !== void 0) {
 						const resp = await fetch(`/api/context-os.detail?sessionId=${encodeURIComponent(sid)}&placementId=${encodeURIComponent(placementId)}&revision=${encodeURIComponent(String(baseRevision))}`);
 						const data = await resp.json().catch(() => null);
 						if (resp.ok && data && data.ok !== false && data.node) {
-							loadedText = data.node.effectiveText ?? data.node.body?.text ?? null;
-							loadedTitle = data.node.title ?? null;
-						}
+							const returnedNodeId = data.node.id != null && String(data.node.id).trim() !== "" ? String(data.node.id) : null;
+							if (nodeId && (!returnedNodeId || returnedNodeId !== String(nodeId))) lastReason = returnedNodeId ? `返回节点 ID 不匹配（期望 ${nodeId}，实际 ${returnedNodeId}）` : `返回缺少节点 ID（期望 ${nodeId}）`;
+							else {
+								loadedText = data.node.effectiveText ?? data.node.body?.text ?? null;
+								loadedTitle = data.node.title ?? null;
+							}
+						} else lastReason = data?.error || `HTTP ${resp.status}`;
 					}
-					setDraftEditor((cur) => cur && cur.id === draftId ? {
+					if (loadedText !== null) setDraftEditor((cur) => cur && cur.id === draftId ? {
 						...cur,
-						...loadedText !== null ? { text: loadedText } : {},
-						...loadedTitle ? { title: loadedTitle } : {},
-						loading: false
+						...cur.userEdited ? {} : {
+							text: loadedText,
+							...loadedTitle ? { title: loadedTitle } : {}
+						},
+						loading: false,
+						loadFailed: false,
+						error: ""
 					} : cur);
-				} catch {
+					else setDraftEditor((cur) => cur && cur.id === draftId ? {
+						...cur,
+						loading: false,
+						loadFailed: true,
+						error: `加载消息全文失败（${lastReason || "未返回正文"}），为防止覆盖长正文已禁止保存`
+					} : cur);
+				} catch (err) {
+					const reason = err instanceof Error ? err.message : String(err);
 					setDraftEditor((cur) => cur && cur.id === draftId ? {
 						...cur,
-						loading: false
+						loading: false,
+						loadFailed: true,
+						error: `加载消息全文失败（${reason}），为防止覆盖长正文已禁止保存`
 					} : cur);
 				}
 			}, [selectionAnalysis]);
@@ -17035,7 +17144,14 @@ window.__ModuleLoader__.load({
 			}, [selectionAnalysis]);
 			const handleCommitDraft = (0, react.useCallback)(async ({ mode = "save", triggerRun = false } = {}) => {
 				const draft = draftEditorRef.current;
-				if (!draft || editBusy) return;
+				if (!draft || editBusy || draft.loading) return;
+				if (draft.loadFailed) {
+					setDraftEditor((cur) => cur ? {
+						...cur,
+						error: cur.error || "加载原文失败，为防止覆盖长正文已禁止保存"
+					} : cur);
+					return;
+				}
 				if (draft.isSummaryMember && mode !== "save") {
 					setDraftEditor((cur) => cur ? {
 						...cur,
@@ -19238,10 +19354,11 @@ window.__ModuleLoader__.load({
 					"data-nt-draft-title-input": "1",
 					value: draftEditor.title || "",
 					placeholder: "摘要标题",
-					disabled: editBusy,
+					disabled: editBusy || draftEditor.loading || draftEditor.loadFailed,
 					onChange: (e) => setDraftEditor((cur) => cur ? {
 						...cur,
 						title: e.target.value,
+						userEdited: true,
 						error: ""
 					} : cur)
 				}), (0, react.createElement)("textarea", {
@@ -19249,10 +19366,11 @@ window.__ModuleLoader__.load({
 					"data-nt-draft-textarea": "1",
 					value: draftEditor.text || "",
 					placeholder: draftEditor.mode === "insert" ? "输入要插入的消息内容…" : draftEditor.mode === "edit-summary" ? "编辑摘要正文…" : "编辑消息正文…",
-					disabled: editBusy,
+					disabled: editBusy || draftEditor.loading || draftEditor.loadFailed,
 					onChange: (e) => setDraftEditor((cur) => cur ? {
 						...cur,
 						text: e.target.value,
+						userEdited: true,
 						error: ""
 					} : cur)
 				}), draftEditor.isSummaryMember && (0, react.createElement)("div", {
@@ -19276,7 +19394,7 @@ window.__ModuleLoader__.load({
 					type: "button",
 					className: "nt-btn nt-btn-primary",
 					"data-nt-draft-action": "save",
-					disabled: editBusy || draftEditor.loading,
+					disabled: editBusy || draftEditor.loading || draftEditor.loadFailed,
 					onClick: () => {
 						handleCommitDraft({
 							mode: "save",
@@ -19287,7 +19405,7 @@ window.__ModuleLoader__.load({
 					type: "button",
 					className: "nt-btn",
 					"data-nt-draft-action": "branch",
-					disabled: editBusy || draftEditor.loading,
+					disabled: editBusy || draftEditor.loading || draftEditor.loadFailed,
 					onClick: () => {
 						handleCommitDraft({
 							mode: "branch",
@@ -19298,7 +19416,7 @@ window.__ModuleLoader__.load({
 					type: "button",
 					className: "nt-btn",
 					"data-nt-draft-action": draftEditor.canBranch ? "branch-run" : "save-run",
-					disabled: editBusy || draftEditor.loading,
+					disabled: editBusy || draftEditor.loading || draftEditor.loadFailed,
 					onClick: () => {
 						handleCommitDraft({
 							mode: draftEditor.canBranch ? "branch" : "save",

@@ -417,10 +417,11 @@ test('Counter-example 2b: parseSessionLogAsTree attaches materialization penetra
   }
 })
 
-test('Counter-example 3: real context-workspaces SQLite reconciliation against active_view_cache (strictly readOnly)', () => {
+test('Counter-example 3: real context-workspaces SQLite reconciliation against active_view_cache (strictly readOnly)', (t) => {
   clearGraphCaches()
   const baseDir = process.env.DSH_HOME ? path.join(process.env.DSH_HOME, 'context-workspaces') : ''
   if (!baseDir || !fs.existsSync(baseDir)) {
+    t.skip('DSH_HOME/context-workspaces not available')
     return
   }
 

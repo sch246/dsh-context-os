@@ -24,18 +24,24 @@ function listAgentsFromService(agents) {
     try {
       const res = agents.list()
       if (res && typeof res[Symbol.iterator] === 'function') return [...res]
-    } catch {}
+    } catch (err) {
+      console.warn('[dsh-workspace-node-tree] agents.list() failed:', err)
+    }
   }
   if (agents instanceof Map || agents instanceof Set) return [...agents.values()]
   if (typeof agents.values === 'function') {
     try {
       return [...agents.values()]
-    } catch {}
+    } catch (err) {
+      console.warn('[dsh-workspace-node-tree] agents.values() failed:', err)
+    }
   }
   if (typeof agents[Symbol.iterator] === 'function') {
     try {
       return [...agents]
-    } catch {}
+    } catch (err) {
+      console.warn('[dsh-workspace-node-tree] iterating agents failed:', err)
+    }
   }
   return []
 }
@@ -74,23 +80,65 @@ function isAgentRunningStatus(agentOrPayload, statusArg) {
 
 export function createRunningSessionObserver({ ctx = null, rootCtx = null } = {}) {
   const runningSessionIds = new Set()
+  const activeAgents = new Set()
+  const suppressedAgents = new Set()
   const eventDisposers = []
   let sawAgentsAtSync = false
 
   const getAgentsService = () => readService(ctx, 'agents') || readService(rootCtx, 'agents') || null
 
+  const unwrapAgent = (payload) =>
+    payload && typeof payload === 'object' && payload.agent && typeof payload.agent === 'object'
+      ? payload.agent
+      : payload && typeof payload === 'object'
+        ? payload
+        : null
+
   const syncFromAgents = () => {
     const agents = getAgentsService()
     if (!agents) return false
     sawAgentsAtSync = true
+    const current = listAgentsFromService(agents)
+    const currentSet = new Set(current)
+    // Prune suppressed instances that the registry has finished removing so memory stays bounded,
+    // while continuing to ignore any stopped/disposed instance still lingering in `agents.list()`.
+    for (const inst of suppressedAgents) {
+      if (!currentSet.has(inst)) suppressedAgents.delete(inst)
+    }
     runningSessionIds.clear()
-    for (const agent of listAgentsFromService(agents)) {
+    activeAgents.clear()
+    for (const agent of current) {
+      if (suppressedAgents.has(agent)) continue
       const sid = extractAgentSessionId(agent)
       if (sid && isAgentRunningStatus(agent)) {
+        activeAgents.add(agent)
         runningSessionIds.add(sid)
       }
     }
     return true
+  }
+
+  const hasOtherRunningAgent = (sid) => {
+    const agents = getAgentsService()
+    if (agents) {
+      const current = listAgentsFromService(agents)
+      const currentSet = new Set(current)
+      for (const inst of suppressedAgents) {
+        if (!currentSet.has(inst)) suppressedAgents.delete(inst)
+      }
+      for (const agent of current) {
+        if (suppressedAgents.has(agent)) continue
+        if (extractAgentSessionId(agent) === sid && isAgentRunningStatus(agent)) {
+          return true
+        }
+      }
+      return false
+    }
+    for (const agent of activeAgents) {
+      if (suppressedAgents.has(agent)) continue
+      if (extractAgentSessionId(agent) === sid) return true
+    }
+    return false
   }
 
   const handleUpsert = (payload, statusArg) => {
@@ -99,18 +147,22 @@ export function createRunningSessionObserver({ ctx = null, rootCtx = null } = {}
       syncFromAgents()
       return
     }
+    const agentObj = unwrapAgent(payload)
     if (isAgentRunningStatus(payload, statusArg)) {
+      if (agentObj) {
+        suppressedAgents.delete(agentObj)
+        activeAgents.add(agentObj)
+      }
       runningSessionIds.add(sid)
     } else {
-      runningSessionIds.delete(sid)
-      const agents = getAgentsService()
-      if (agents) {
-        for (const agent of listAgentsFromService(agents)) {
-          if (extractAgentSessionId(agent) === sid && isAgentRunningStatus(agent)) {
-            runningSessionIds.add(sid)
-            break
-          }
-        }
+      if (agentObj) {
+        activeAgents.delete(agentObj)
+        suppressedAgents.add(agentObj)
+      }
+      if (hasOtherRunningAgent(sid)) {
+        runningSessionIds.add(sid)
+      } else {
+        runningSessionIds.delete(sid)
       }
     }
   }
@@ -121,15 +173,17 @@ export function createRunningSessionObserver({ ctx = null, rootCtx = null } = {}
       syncFromAgents()
       return
     }
-    runningSessionIds.delete(sid)
-    const agents = getAgentsService()
-    if (agents) {
-      for (const agent of listAgentsFromService(agents)) {
-        if (extractAgentSessionId(agent) === sid && isAgentRunningStatus(agent)) {
-          runningSessionIds.add(sid)
-          break
-        }
-      }
+    const agentObj = unwrapAgent(payload)
+    // Remember the disposed instance until it leaves `agents.list()` (or resumes running),
+    // so interleaved stops across multiple agents of the same session never leave stale `running`.
+    if (agentObj) {
+      activeAgents.delete(agentObj)
+      suppressedAgents.add(agentObj)
+    }
+    if (hasOtherRunningAgent(sid)) {
+      runningSessionIds.add(sid)
+    } else {
+      runningSessionIds.delete(sid)
     }
   }
 
@@ -152,7 +206,9 @@ export function createRunningSessionObserver({ ctx = null, rootCtx = null } = {}
       try {
         const d = emitter.on(evt, fn)
         if (typeof d === 'function') eventDisposers.push(d)
-      } catch {}
+      } catch (err) {
+        console.warn(`[dsh-workspace-node-tree] failed to subscribe to ${evt}:`, err)
+      }
     }
   }
 
@@ -169,9 +225,13 @@ export function createRunningSessionObserver({ ctx = null, rootCtx = null } = {}
       for (const d of eventDisposers.reverse()) {
         try {
           if (typeof d === 'function') d()
-        } catch {}
+        } catch (err) {
+          console.warn('[dsh-workspace-node-tree] observer disposer failed:', err)
+        }
       }
       eventDisposers.length = 0
+      activeAgents.clear()
+      suppressedAgents.clear()
       runningSessionIds.clear()
     },
   }

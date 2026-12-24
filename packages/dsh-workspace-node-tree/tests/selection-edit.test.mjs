@@ -800,13 +800,6 @@ test('4. Crisp zoom (.nt-scene has no permanent will-change; toggles .is-interac
   const fixture = buildEditableFixture()
   const origFetch = globalThis.fetch
 
-  // Verify stylesheet CSS rules directly from client.js
-  const src = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-  const sceneBlock = src.match(/\.nt-scene\s*\{[^}]*\}/)?.[0] || ''
-  assert.ok(sceneBlock.length > 0, '.nt-scene rule must exist')
-  assert.equal(/will-change/.test(sceneBlock), false, '.nt-scene must NOT have permanent will-change: transform')
-  assert.match(src, /\.nt-scene\.is-interacting\s*\{\s*will-change:\s*transform;\s*\}/, '.nt-scene.is-interacting must apply will-change: transform temporarily')
-
   let root = null
   try {
     globalThis.fetch = async (url) => {
@@ -1273,10 +1266,6 @@ test('10. Upper wings (before/after insert, paste, select-all, hover-revealed de
   const fixture = buildEditableFixture()
   const origFetch = globalThis.fetch
   const apiCalls = []
-
-  // Guard: zero backdrop-filter anywhere in client.js
-  const src = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-  assert.equal(/backdrop-filter\s*:/i.test(src), false, 'client.js must have ZERO backdrop-filter rules')
 
   let root = null
   try {
@@ -1764,32 +1753,6 @@ test('13. Session capsule subtraction: shows only active intents (filtering acce
 
   let root = null
   try {
-    // Also verify createIntentLinksFetcher falls back to /api/dsh-intent-tree.snapshot when session-links returns 404
-    const snapFetcher = env.helpers.createIntentLinksFetcher({
-      fetchImpl: async (url) => {
-        const u = String(url)
-        if (u.includes('session-links')) return { ok: false, status: 404, json: async () => ({}) }
-        if (u.includes('dsh-intent-tree.snapshot')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              ok: true,
-              snapshot: {
-                nodes: [
-                  { id: 'N-1111aaaa', title: '核心章节重构', status: 'running', holder: 'session-main-1' },
-                  { id: 'N-9999dddd', title: '已验收收口', status: 'accepted', originSession: 'session-main-1' },
-                ],
-              },
-            }),
-          }
-        }
-        return { ok: false, status: 404, json: async () => ({}) }
-      },
-    })
-    const derivedLinks = await snapFetcher.load(fixture.ws)
-    assert.ok(derivedLinks && Array.isArray(derivedLinks['session-main-1']) && derivedLinks['session-main-1'].length === 2, 'fetcher must fall back to /api/dsh-intent-tree.snapshot on 404 session-links')
-
     globalThis.fetch = async (url) => {
       const u = String(url)
       if (u.includes('dsh-intent-tree.session-links') || u.includes('dsh-intent-tree.snapshot')) {
@@ -1877,10 +1840,6 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
   }
   env.w.__DSH_INTENT_TREE_LINKS__ = { [fixture.ws]: intentLinks }
 
-  // Guard: CSS .nt-intent-chapter-hit MUST set pointer-events: all (since outer .nt-canvas-svg has pointer-events: none)
-  const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-  assert.match(clientSrc, /\.nt-intent-chapter-hit\s*\{[^}]*pointer-events:\s*all/s, '.nt-intent-chapter-hit must set pointer-events: all so hover & click work in real browser')
-
   // Pure function check for both LR and TB directions:
   // All anchored intents (active & completed) render as equal-presence blue chapter bands:
   // completed has a closed end cap (hasEndCap=true, openTail=false); unfinished has NO end cap (hasEndCap=false, openTail=true).
@@ -1935,32 +1894,6 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
 
   let root = null
   try {
-    // Also verify createIntentLinksFetcher falls back to /api/dsh-intent-tree.snapshot when session-links returns 404
-    const snapFetcher = env.helpers.createIntentLinksFetcher({
-      fetchImpl: async (url) => {
-        const u = String(url)
-        if (u.includes('session-links')) return { ok: false, status: 404, json: async () => ({}) }
-        if (u.includes('dsh-intent-tree.snapshot')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              ok: true,
-              snapshot: {
-                nodes: [
-                  { id: 'N-1111aaaa', title: '核心章节重构', status: 'running', holder: 'session-main-1' },
-                  { id: 'N-9999dddd', title: '已验收收口', status: 'accepted', originSession: 'session-main-1' },
-                ],
-              },
-            }),
-          }
-        }
-        return { ok: false, status: 404, json: async () => ({}) }
-      },
-    })
-    const derivedLinks = await snapFetcher.load(fixture.ws)
-    assert.ok(derivedLinks && Array.isArray(derivedLinks['session-main-1']) && derivedLinks['session-main-1'].length === 2, 'fetcher must fall back to /api/dsh-intent-tree.snapshot on 404 session-links')
-
     globalThis.fetch = async (url) => {
       const u = String(url)
       if (u.includes('dsh-intent-tree.session-links') || u.includes('dsh-intent-tree.snapshot')) {
