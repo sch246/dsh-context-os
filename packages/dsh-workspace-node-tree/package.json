@@ -5,8 +5,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node --check index.js && node --check src/http.js && node --check src/graph.js && node --check client.js",
-    "test": "node --test tests/node-tree.test.mjs tests/materialization.test.mjs tests/perf-backend.test.mjs tests/client-focus-perf.test.mjs tests/live-lineage.test.mjs tests/selection-edit.test.mjs tests/swimlane-lens.test.mjs"
+    "build": "pnpm exec tsdown --config tsdown.config.ts",
+    "check": "node --check index.js && node --check src/http.js && node --check src/graph.js && node --check src/client/index.js && node --check src/client/runtime.js && node --check src/client/timeline-dag.js && node --check src/client/viewport-overlay.js && node --check client.js",
+    "test": "node --test tests/materialization.test.mjs tests/perf-backend.test.mjs tests/live-lineage.test.mjs tests/timeline-dag.test.mjs tests/viewport-sync.test.mjs tests/client-focus-perf.test.mjs tests/selection-edit.test.mjs tests/swimlane-lens.test.mjs",
+    "test:legacy": "node --test tests/node-tree.test.mjs"
   },
   "exports": {
     ".": "./index.js",

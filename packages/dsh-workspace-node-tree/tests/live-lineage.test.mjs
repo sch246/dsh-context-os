@@ -544,11 +544,12 @@ test('Frontend: breathing blue lamp, multi-intent tags + focus-node/focus-sessio
   // 3. Clean by default: ZERO lineage overlay before hovering
   assert.equal(mount.querySelector('.dsh-nt-lineage-overlay'), null)
 
-  // 4. Expand s-fork's context rail -> inherited prefix ticks & fork divider notch appear
-  const forkExpandBtn = mount.querySelectorAll('[data-session-id="s-fork"] .nt-sess-mini-btn')
-  await act(async () => {
-    forkExpandBtn[forkExpandBtn.length - 1].click()
-  })
+  // 4. Mounted subagent s-fork auto-expands inline rail without a redundant expand/collapse mini button
+  assert.equal(
+    mount.querySelectorAll('[data-session-id="s-fork"] .nt-sess-mini-btn').length,
+    0,
+    'mounted subagent floating pill must not render redundant expand/collapse mini button',
+  )
   await flush()
   const inheritedTicks = mount.querySelectorAll('[data-inherited="1"]')
   assert.ok(inheritedTicks.length >= 2, `expected >= 2 inherited ticks on forked child rail, got ${inheritedTicks.length}`)
@@ -574,7 +575,8 @@ test('Frontend: breathing blue lamp, multi-intent tags + focus-node/focus-sessio
   const spawnOverlay = mount.querySelector('.dsh-nt-lineage-overlay')
   assert.ok(spawnOverlay, 'expected hover lineage overlay on s-spawn')
   assert.ok(spawnOverlay.querySelector('[data-lineage-kind="spawn"]'), 'expected curved spawn lineage connector')
-  assert.ok(spawnOverlay.querySelector('[data-comm-arc="1"][data-comm-peer="s-fork"]'), 'expected send_message directional arc to s-fork')
+  assert.equal(spawnOverlay.querySelector('[data-comm-arc="1"]'), null, 'legacy diagonal hover commArcs should be retired')
+  assert.equal(mount.querySelector('.nt-comm-badge'), null, 'legacy floating comm badges should be retired')
 
   // Case A Rail Edge Portal appears docked at parent rail's left edge because p_2 is hidden in collapsed window!
   const railPortalBtn = mount.querySelector('[data-edge-portal="rail"]')
@@ -622,5 +624,75 @@ test('Frontend: breathing blue lamp, multi-intent tags + focus-node/focus-sessio
     cam: { x: 0, y: 0, zoom: 1 },
   })
   assert.ok(vpOverlay.viewportPortals.some((p) => p.edge === 'top' && p.targetSessionId === 's-main'))
-  assert.ok(vpOverlay.viewportPortals.some((p) => p.edge === 'bottom' && p.targetSessionId === 's-fork'))
+  assert.equal(vpOverlay.commArcs.length, 0, 'legacy hover commArcs should be empty')
+})
+
+test('Backend: structured agent-message / subagent-settled user records survive host-reminder filtering', (t) => {
+  const home = makeTempHome(t)
+  const workspace = join(home, 'ws-structured-lineage')
+  const sParent = 'session-parent-structured'
+  const sChild = 'child-uuid-structured'
+  const T0 = 1766500000000
+
+  writeZstdLog(join(home, 'sessions', encodeWorkspace(workspace), sParent, 'session.v4.jsonl.zstd'), [
+    { type: 'session', id: sParent, cwd: workspace, createdAt: T0 },
+    { type: 'turn/start', time: T0 + 100, data: { turn: 1 } },
+    { type: 'user/message', time: T0 + 200, data: { turn: 1, id: 'u1', content: 'Investigate desync' } },
+    {
+      type: 'tool/call',
+      time: T0 + 300,
+      data: {
+        turn: 1,
+        callId: 'c1',
+        name: 'bash',
+        arguments: JSON.stringify({
+          ServerName: 'dshteam_test',
+          ToolName: 'subagent',
+          Arguments: { name: 'astra-investigate', prompt: 'Inspect viewport sync' },
+        }),
+      },
+    },
+    {
+      type: 'tool/result',
+      time: T0 + 400,
+      data: { turn: 1, callId: 'c1', content: JSON.stringify({ sessionId: sChild }) },
+    },
+    {
+      type: 'user/message',
+      time: T0 + 1500,
+      data: {
+        turn: 2,
+        id: 'u2',
+        content: 'Agent astra-investigate sent a message: Found stale offset hold.',
+        source: { kind: 'agent-message', senderSessionId: sChild },
+      },
+    },
+    { type: 'assistant/message', time: T0 + 1800, data: { turn: 2, content: 'Noted finding.' } },
+    {
+      type: 'user/message',
+      time: T0 + 2500,
+      data: {
+        turn: 3,
+        id: 'u3',
+        content: 'Background subagent astra-investigate finished.',
+        source: { kind: 'subagent-settled', senderSessionId: sChild, stopReason: 'completed' },
+      },
+    },
+    { type: 'assistant/message', time: T0 + 2800, data: { turn: 3, content: 'Subagent done.' } },
+  ])
+
+  const tree = sessionTree(sParent)
+  assert.equal(tree.spawnEvents.length, 1)
+  assert.equal(tree.spawnEvents[0].toolName, 'subagent')
+  assert.equal(tree.spawnEvents[0].childName, 'astra-investigate')
+  assert.equal(tree.spawnEvents[0].childSessionId, sChild)
+
+  assert.equal(tree.commEvents.length, 1)
+  assert.equal(tree.commEvents[0].direction, 'in')
+  assert.equal(tree.commEvents[0].targetSessionId, sChild)
+
+  assert.equal(tree.returnEvents.length, 1)
+  assert.equal(tree.returnEvents[0].childSessionId, sChild)
+  assert.equal(tree.returnEvents[0].source, 'subagent-settled')
+  assert.equal(tree.returnEvents[0].status, 'completed')
 })

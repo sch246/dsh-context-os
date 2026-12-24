@@ -721,6 +721,11 @@ function loadAcpSidecarActivities(sidecarPath, sessionId, { refresh = false } = 
         ? cleanSnippet(`${name}(${e.inputStr.slice(0, 120)})`, 140)
         : cleanSnippet(name, 140)
       const resultPreview = resultText ? cleanSnippet(resultText, 120) : ''
+      const isLineageCandidate =
+        SPAWN_TOOL_NAMES.has(normalizeToolShortName(name)) ||
+        normalizeToolShortName(name) === 'send_message' ||
+        normalizeToolShortName(name) === 'wait_agent' ||
+        (e.inputStr && /"ToolName"\s*:\s*"(?:[^"]*(?:subagent|send_message|wait_agent)[^"]*)"/i.test(e.inputStr))
       return {
         callId: e.callId,
         anchorMessageId: e.anchorMessageId,
@@ -732,6 +737,8 @@ function loadAcpSidecarActivities(sidecarPath, sessionId, { refresh = false } = 
         hasResult: Boolean(e.hasResult || resultBytes > 0),
         preview,
         resultPreview,
+        rawArgsStr: isLineageCandidate ? e.inputStr : '',
+        rawResultText: isLineageCandidate ? String(resultText || '').slice(0, 1200) : '',
         timeMs: callTimeMs,
         resultTimeMs: e.resultTimeMs || 0,
         fromAcpSidecar: true,
@@ -1056,15 +1063,35 @@ function extractSessionIdFromTextOrJson(raw) {
 }
 
 function extractLineageFromToolCall({ name, argsRaw, resultText, placementId, turn, timeMs }) {
-  const shortName = normalizeToolShortName(name)
+  let shortName = normalizeToolShortName(name)
   if (!shortName) return { spawn: null, comm: null }
 
-  const argsObj =
+  let argsObj =
     argsRaw && typeof argsRaw === 'object'
       ? argsRaw
       : typeof argsRaw === 'string'
         ? safeJsonParse(argsRaw)
         : null
+
+  // Unwrap ACP-bridged MCP calls (e.g. sidecar logs `{ toolName: 'bash', rawInput: { ServerName: 'dshteam_...', ToolName: 'subagent', Arguments: {...} } }`)
+  let effectiveName = String(name || shortName)
+  if (
+    argsObj &&
+    typeof argsObj === 'object' &&
+    typeof argsObj.ToolName === 'string' &&
+    argsObj.ToolName.trim() &&
+    (argsObj.ServerName || shortName === 'bash' || shortName === 'call_mcp_tool' || shortName === 'mcp')
+  ) {
+    effectiveName = String(argsObj.ToolName).trim()
+    shortName = normalizeToolShortName(effectiveName)
+    const innerArgs = argsObj.Arguments
+    argsObj =
+      innerArgs && typeof innerArgs === 'object'
+        ? innerArgs
+        : typeof innerArgs === 'string'
+          ? safeJsonParse(innerArgs)
+          : null
+  }
 
   if (SPAWN_TOOL_NAMES.has(shortName)) {
     const isFork =
@@ -1092,7 +1119,7 @@ function extractLineageFromToolCall({ name, argsRaw, resultText, placementId, tu
         placementId: placementId || null,
         turn: Number(turn) || 0,
         timeMs: Number(timeMs) || 0,
-        toolName: String(name || shortName),
+        toolName: effectiveName,
         isFork,
         childSessionId: childSessionId || null,
         childName: childNameRaw ? cleanSnippet(String(childNameRaw), 80) : null,
@@ -1222,6 +1249,40 @@ function applyForkInheritedMetadata(placements, { isSeeded, createdAtMs, parentS
  * Parses real turns from session.v4.jsonl.zstd / session.jsonl.zstd into standard placements:
  *   user prompt -> [optional auto-group for tool calls] -> assistant reply
  */
+function stampCanonicalTimelineEvents(sessionId, spawnEvents, commEvents, returnEvents) {
+  const sid = String(sessionId || '')
+  if (Array.isArray(spawnEvents)) {
+    for (let i = 0; i < spawnEvents.length; i++) {
+      const ev = spawnEvents[i]
+      if (!ev) continue
+      if (!ev.eventId) ev.eventId = `ev::${sid}::spawn::${ev.placementId || 'na'}::${ev.turn || 0}::${i}`
+      if (!ev.sessionId) ev.sessionId = sid
+      if (!ev.peerSessionId && ev.childSessionId) ev.peerSessionId = ev.childSessionId
+      if (!ev.peerName && ev.childName) ev.peerName = ev.childName
+    }
+  }
+  if (Array.isArray(commEvents)) {
+    for (let i = 0; i < commEvents.length; i++) {
+      const ev = commEvents[i]
+      if (!ev) continue
+      if (!ev.eventId) ev.eventId = `ev::${sid}::comm::${ev.direction || 'out'}::${ev.placementId || 'na'}::${ev.turn || 0}::${i}`
+      if (!ev.sessionId) ev.sessionId = sid
+      if (!ev.peerSessionId && ev.targetSessionId) ev.peerSessionId = ev.targetSessionId
+      if (!ev.peerName && ev.targetAgent) ev.peerName = ev.targetAgent
+    }
+  }
+  if (Array.isArray(returnEvents)) {
+    for (let i = 0; i < returnEvents.length; i++) {
+      const ev = returnEvents[i]
+      if (!ev) continue
+      if (!ev.eventId) ev.eventId = `ev::${sid}::return::${ev.placementId || 'na'}::${ev.turn || 0}::${i}`
+      if (!ev.sessionId) ev.sessionId = sid
+      if (!ev.peerSessionId && ev.childSessionId) ev.peerSessionId = ev.childSessionId
+      if (!ev.peerName && (ev.childName || ev.childAgent)) ev.peerName = ev.childName || ev.childAgent
+    }
+  }
+}
+
 export function parseSessionLogAsTree(filePath, sessionId = '', options = {}) {
   return parseLog(filePath, sessionId, options)
 }
@@ -1375,6 +1436,42 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
 
     if (type === 'user/message') {
       const text = extractMessageText(d.content ?? d.message?.content ?? d.text)
+      const srcKind = d?.source?.kind ? String(d.source.kind).toLowerCase() : ''
+      const senderSessionId =
+        (typeof d?.source?.senderSessionId === 'string' && d.source.senderSessionId.trim()) ||
+        (typeof d?.source?.fromSessionId === 'string' && d.source.fromSessionId.trim()) ||
+        null
+      const explicitTurn = Number(d.turn) > 0 ? Number(d.turn) : 0
+      // Extract structured subagent relay / settlement notices BEFORE host-injection filtering drops them!
+      if (srcKind === 'agent-message') {
+        const agentMatch = /Agent\s+([^\s.,:;!?()]+)\s+sent a message:/i.exec(text || '')
+        const senderName =
+          (typeof d?.source?.sender === 'string' && d.source.sender.trim()) ||
+          (typeof d?.source?.fromAgent === 'string' && d.source.fromAgent.trim()) ||
+          (typeof d?.source?.agent === 'string' && d.source.agent.trim()) ||
+          (agentMatch ? cleanSnippet(agentMatch[1], 80) : null)
+        incomingCommRaw.push({
+          turn: explicitTurn,
+          timeMs,
+          direction: 'in',
+          toolName: 'agent/message',
+          targetAgent: senderName,
+          targetSessionId: senderSessionId || extractSessionIdFromTextOrJson(text) || null,
+          preview: cleanSnippet(String(text || '').replace(/^Agent\s+[^\s]+\s+sent a message:\s*/i, ''), 120),
+        })
+      } else if (srcKind === 'subagent-settled') {
+        const summaryTxt = String(d?.source?.summary || text || '')
+        const bgMatch = /Background subagent\s+([^\s.,:;!?()]+)\s+(finished|failed|stopped|completed)/i.exec(summaryTxt)
+        incomingReturnRaw.push({
+          turn: explicitTurn,
+          timeMs,
+          source: 'subagent-settled',
+          status: String(d?.source?.stopReason || bgMatch?.[2] || 'completed'),
+          childAgent: bgMatch ? cleanSnippet(bgMatch[1], 80) : null,
+          childSessionId: senderSessionId || extractSessionIdFromTextOrJson(text) || null,
+          preview: cleanSnippet(summaryTxt, 120),
+        })
+      }
       if (isInjectedHostUserMessage(d, text)) continue
       const t = Number(d.turn) || currentTurn || 1
       currentTurn = Math.max(currentTurn, t)
@@ -1387,8 +1484,8 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
         timeMs,
       }
       rec.users.push(userObj)
-      // Detect subagent return/message notifications carried inside user-turn delivery text
-      if (text) {
+      // Detect subagent return/message notifications carried inside legacy user-turn delivery text
+      if (text && srcKind !== 'agent-message' && srcKind !== 'subagent-settled') {
         const bgFinishRe = /Background subagent\s+([^\s.,:;!?()]+)\s+(finished|failed|stopped|completed)/gi
         let fm
         while ((fm = bgFinishRe.exec(text)) !== null) {
@@ -1396,8 +1493,9 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
             turn: t,
             timeMs,
             source: 'subagent-finish-notice',
+            status: fm[2],
             childAgent: cleanSnippet(fm[1], 80),
-            childSessionId: extractSessionIdFromTextOrJson(text) || null,
+            childSessionId: senderSessionId || extractSessionIdFromTextOrJson(text) || null,
             preview: cleanSnippet(text.slice(fm.index, fm.index + 160), 120),
           })
         }
@@ -1410,7 +1508,7 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
             direction: 'in',
             toolName: 'agent/message',
             targetAgent: cleanSnippet(am[1], 80),
-            targetSessionId: extractSessionIdFromTextOrJson(text) || null,
+            targetSessionId: senderSessionId || extractSessionIdFromTextOrJson(text) || null,
             preview: cleanSnippet(text.slice(am.index, am.index + 160), 120),
           })
         }
@@ -2054,22 +2152,34 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
     }
   }
 
-  // Attach incoming inter-agent comm events to nearest placement by time/turn
-  for (const inc of incomingCommRaw) {
-    let matchedPid = null
-    if (placements.length > 0) {
-      if (inc.timeMs > 0) {
-        for (const p of placements) {
-          if (p.createdAt > 0 && p.createdAt <= inc.timeMs) matchedPid = p.id
-          else if (p.createdAt > inc.timeMs) break
-        }
+  const resolveIncomingPlacementId = (ev, fallbackLast = false) => {
+    if (placements.length === 0) return null
+    const hasTs = Number.isFinite(ev.timeMs) && ev.timeMs > 0
+    // Strictly causal attachment: when arrival time is known, ONLY attach to a placement
+    // with valid timestamp createdAt >= ev.timeMs (never attach backwards into the past
+    // or to an untimestamped/earlier atom; leave pending tail events unattached as null).
+    if (hasTs) {
+      if (ev.turn > 0) {
+        const causalInTurn = placements.find(
+          (p) => p.turn === ev.turn && p.createdAt > 0 && p.createdAt >= ev.timeMs,
+        )
+        if (causalInTurn) return causalInTurn.id
       }
-      if (!matchedPid && inc.turn > 0) {
-        const byTurn = placements.find((p) => p.turn === inc.turn)
-        if (byTurn) matchedPid = byTurn.id
-      }
-      if (!matchedPid) matchedPid = placements[0].id
+      const firstAtOrAfter = placements.find((p) => p.createdAt > 0 && p.createdAt >= ev.timeMs)
+      return firstAtOrAfter ? firstAtOrAfter.id : null
     }
+    if (ev.turn > 0) {
+      const byExactTurn = placements.find((p) => p.turn === ev.turn)
+      if (byExactTurn) return byExactTurn.id
+      const firstAfterTurn = placements.find((p) => p.turn > ev.turn)
+      if (firstAfterTurn) return firstAfterTurn.id
+    }
+    return fallbackLast ? placements[placements.length - 1].id : null
+  }
+
+  // Attach incoming inter-agent comm events to the receiving turn/placement (causally >= arrival)
+  for (const inc of incomingCommRaw) {
+    const matchedPid = resolveIncomingPlacementId(inc, false)
     commEvents.push({
       placementId: matchedPid,
       turn: inc.turn,
@@ -2078,26 +2188,15 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
       toolName: inc.toolName,
       targetAgent: inc.targetAgent,
       targetSessionId: inc.targetSessionId,
+      peerSessionId: inc.targetSessionId || null,
+      peerName: inc.targetAgent || null,
       preview: inc.preview,
     })
   }
 
-  // Attach subagent return/completion events to nearest parent placement by time/turn
+  // Attach subagent return/completion events to the receiving turn/placement (causally >= settlement)
   for (const ret of incomingReturnRaw) {
-    let matchedPid = null
-    if (placements.length > 0) {
-      if (ret.timeMs > 0) {
-        for (const p of placements) {
-          if (p.createdAt > 0 && p.createdAt <= ret.timeMs) matchedPid = p.id
-          else if (p.createdAt > ret.timeMs) break
-        }
-      }
-      if (!matchedPid && ret.turn > 0) {
-        const byTurn = placements.find((p) => p.turn === ret.turn)
-        if (byTurn) matchedPid = byTurn.id
-      }
-      if (!matchedPid) matchedPid = placements[placements.length - 1].id
-    }
+    const matchedPid = resolveIncomingPlacementId(ret, true)
     returnEvents.push({
       placementId: matchedPid,
       turn: ret.turn,
@@ -2107,9 +2206,13 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
       childName: ret.childAgent,
       childAgent: ret.childAgent,
       childSessionId: ret.childSessionId,
+      peerSessionId: ret.childSessionId || null,
+      peerName: ret.childAgent || null,
       preview: ret.preview,
     })
   }
+
+  stampCanonicalTimelineEvents(resolvedSid, spawnEvents, commEvents, returnEvents)
 
   const forkMeta = applyForkInheritedMetadata(placements, {
     isSeeded,
@@ -2610,6 +2713,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
     const wsDir = path.dirname(sqlitePath)
     const sqliteSpawnEvents = []
     const sqliteCommEvents = []
+    const sqliteReturnEvents = []
     let hasToolPairNodes = false
     for (const m of nodesById.values()) {
       if (m.kind === 'tool-pair') {
@@ -2767,6 +2871,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
             })
             if (lineage.spawn) sqliteSpawnEvents.push(lineage.spawn)
             if (lineage.comm) sqliteCommEvents.push(lineage.comm)
+            if (lineage.ret) sqliteReturnEvents.push(lineage.ret)
 
             const callChild = {
               ...childObj,
@@ -3165,6 +3270,45 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
       }
     }
 
+    // Extract structured incoming commEvents strictly from SQLite nodes' message_source_json
+    // (never infer sender identity from free-form title or body/preview text)
+    const existingInCommPids = new Set(
+      sqliteCommEvents.filter((ev) => ev?.direction === 'in' && ev?.placementId).map((ev) => String(ev.placementId)),
+    )
+    for (const item of list) {
+      if (!item || existingInCommPids.has(String(item.id))) continue
+      const meta = item.nodeId ? nodesById.get(String(item.nodeId)) : null
+      const msgSrc = meta?.messageSource && typeof meta.messageSource === 'object' ? meta.messageSource : null
+      const srcKind = msgSrc?.kind ? String(msgSrc.kind).toLowerCase() : ''
+      if (srcKind !== 'agent-message') continue
+      const senderSessionId =
+        (typeof msgSrc?.senderSessionId === 'string' && msgSrc.senderSessionId.trim()) ||
+        (typeof msgSrc?.fromSessionId === 'string' && msgSrc.fromSessionId.trim()) ||
+        null
+      const senderName =
+        (typeof msgSrc?.sender === 'string' && msgSrc.sender.trim()) ||
+        (typeof msgSrc?.fromAgent === 'string' && msgSrc.fromAgent.trim()) ||
+        (typeof msgSrc?.senderName === 'string' && msgSrc.senderName.trim()) ||
+        (typeof msgSrc?.agent === 'string' && msgSrc.agent.trim()) ||
+        null
+      if (!senderSessionId && !senderName) continue
+      const previewText = String(meta?.inlinePreview || item.summary || '').trim()
+      sqliteCommEvents.push({
+        placementId: String(item.id),
+        turn: Number(item.turn || 0) || 0,
+        timeMs: Number(item.createdAt || 0) || 0,
+        direction: 'in',
+        toolName: 'agent/message',
+        targetAgent: senderName,
+        targetSessionId: senderSessionId,
+        peerName: senderName,
+        peerSessionId: senderSessionId,
+        preview: cleanSnippet(previewText.replace(/^Agent\s+[^\s]+\s+sent a message:\s*/i, ''), 120),
+      })
+    }
+
+    stampCanonicalTimelineEvents(sessionId, sqliteSpawnEvents, sqliteCommEvents, sqliteReturnEvents)
+
     const parsed = {
       sessionId,
       hasContextTree: list.length > 0,
@@ -3180,6 +3324,7 @@ export function parseContextSqliteFile(sqlitePath, sessionId = '', { refresh = f
       forkMeta: sqliteForkMeta,
       spawnEvents: sqliteSpawnEvents,
       commEvents: sqliteCommEvents,
+      returnEvents: sqliteReturnEvents,
       placements: list,
       summary,
     }
@@ -3830,6 +3975,7 @@ export function sessionTree(sessionId, { refresh = false, homeDir = getHome() } 
     forkMeta: null,
     spawnEvents: [],
     commEvents: [],
+    returnEvents: [],
     placements: [],
     summary: { ...EMPTY_CONTEXT_SUMMARY },
   }
