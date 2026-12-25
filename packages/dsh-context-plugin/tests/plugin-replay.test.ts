@@ -604,8 +604,21 @@ describe('dsh-context-plugin atomic steps, replayState & provider serialization'
           { agent: { session: { id: sid } } },
         )
         const prunedView = manager.getWorkspaceViewState(sid).chain.find((c) => c.kind === 'tool-exchange')
-        assert.equal(prunedView?.body.toolExchange?.results[0]?.content, '[pruned legacy]')
+        // Non-destructive prune preserves raw content & toolMeta while projecting the model view
+        assert.equal(prunedView?.body.toolExchange?.results[0]?.content, 'legacy output')
         assert.equal(prunedView?.body.toolExchange?.results[0]?.pruned, true)
+        assert.equal(prunedView?.body.toolExchange?.results[0]?.projection?.source, 'explicit')
+        assert.equal(prunedView?.body.toolExchange?.results[0]?.projection?.text, '[pruned legacy]')
+        const prunedMat = manager.materialize({
+          sessionId: sid,
+          turn: 1,
+          step: 3,
+          renderedSystemPrompt: 'Sys',
+          provider: 'p',
+          model: 'm',
+        })
+        const prunedToolMsg = prunedMat.messages.find((m) => m.role === 'tool')
+        assert.deepEqual(prunedToolMsg?.content, [{ type: 'text', text: '[pruned legacy]' }])
       } finally {
         manager.close()
       }

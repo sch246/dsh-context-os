@@ -27,7 +27,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ChatFlowSlotProps } from './host-kit.tsx'
 import { RunToolButton } from './RunToolButton.tsx'
-import { fetchAvailableTools, readWorkspaceFile } from './api.ts'
+import { fetchAvailableTools, readWorkspaceFile, setToolResultProjection } from './api.ts'
 import type {
   AvailableToolInfo,
   BlockEditPayload,
@@ -43,6 +43,7 @@ import type {
   SerializedBlock,
   ToolCallDisplayMeta,
   ToolCallView,
+  ToolResultProjectionView,
   ToolExchangeBody,
   ToolPairBody,
 } from './types.ts'
@@ -1236,9 +1237,65 @@ function filterAvailableTools(
  * Specialized U14 Field Editors
  * ============================================================================ */
 
+function ToolResultProjectionPreview({
+  sessionId,
+  nodeId,
+  placementId,
+  callId,
+  projection,
+}: {
+  sessionId?: string | undefined
+  nodeId?: string | undefined
+  placementId?: string | undefined
+  callId: string
+  projection?: ToolResultProjectionView | undefined
+}): ReactElement | null {
+  const [restoring, setRestoring] = useState(false)
+  if (!projection || (projection.source !== 'explicit' && projection.source !== 'overlay')) {
+    return null
+  }
+  const label = projection.source === 'explicit' ? '当前模型收到显式投影' : '当前模型收到自动精简投影'
+  return (
+    <div className={css.projectionPreviewBox} data-testid={`editor-projection-preview-${callId}`}>
+      <div className={css.projectionPreviewHead}>
+        <span>
+          {label}
+          {projection.rule ? `（${projection.rule}）` : ''}
+          {' · 约 '}
+          {projection.projectedTokens} / 原文 {projection.rawTokens} tok
+        </span>
+        {sessionId && (
+          <button
+            type="button"
+            className={css.toolMiniBtn}
+            disabled={restoring}
+            onClick={() => {
+              setRestoring(true)
+              void setToolResultProjection({
+                sessionId,
+                nodeId,
+                placementId,
+                callId,
+                action: 'expand',
+                overlayKey: projection.overlayKey,
+              }).finally(() => setRestoring(false))
+            }}
+          >
+            {restoring ? '恢复中…' : '恢复原文进上下文'}
+          </button>
+        )}
+      </div>
+      <pre className={css.projectionPreviewText}>{projection.text}</pre>
+    </div>
+  )
+}
+
 function ToolPairEditorBody({
   toolPair,
   toolMeta,
+  sourceNodeId,
+  sourcePlacementId,
+  sourceProjection,
   sessionId,
   onChange,
   autoFocusName = false,
@@ -1247,6 +1304,9 @@ function ToolPairEditorBody({
 }: {
   toolPair: ToolPairBody
   toolMeta?: Readonly<Record<string, ToolCallDisplayMeta>>
+  sourceNodeId?: string
+  sourcePlacementId?: string
+  sourceProjection?: ToolResultProjectionView
   sessionId?: string
   onChange: (next: ToolPairBody) => void
   autoFocusName?: boolean
@@ -1557,6 +1617,13 @@ function ToolPairEditorBody({
             </label>
           </div>
         </div>
+        <ToolResultProjectionPreview
+          sessionId={sessionId}
+          nodeId={sourceNodeId}
+          placementId={sourcePlacementId}
+          callId={result.callId}
+          projection={sourceProjection}
+        />
         <AutoGrowTextarea
           className={`${css.editorTextarea} ${css.toolOutputTextarea}`}
           minRows={2}
@@ -1573,12 +1640,18 @@ function ToolPairEditorBody({
 
 function ToolExchangeEditorBody({
   toolExchange,
+  sourceNodeId,
+  sourcePlacementId,
+  sourceProjections,
   sessionId,
   onChange,
   initialFocus,
   t,
 }: {
   toolExchange: ToolExchangeBody
+  sourceNodeId?: string
+  sourcePlacementId?: string
+  sourceProjections?: ReadonlyMap<string, ToolResultProjectionView>
   sessionId?: string
   onChange: (next: ToolExchangeBody) => void
   initialFocus?: ToolExchangeEditFocus
@@ -1999,6 +2072,13 @@ function ToolExchangeEditorBody({
 
             <div className={css.editorField}>
               <label className={css.toolSectionLabel}>输出</label>
+              <ToolResultProjectionPreview
+                sessionId={sessionId}
+                nodeId={sourceNodeId}
+                placementId={sourcePlacementId}
+                callId={call.callId}
+                projection={sourceProjections?.get(call.callId)}
+              />
               <AutoGrowTextarea
                 textareaRef={(el) => {
                   if (el) resultRefs.current.set(call.callId, el)
@@ -2745,6 +2825,11 @@ export function BlockEditor({
         <ToolPairEditorBody
           toolPair={fields.toolPair ?? createDefaultToolPair()}
           {...(node.toolMeta !== undefined ? { toolMeta: node.toolMeta } : {})}
+          sourceNodeId={node.nodeId}
+          {...(node.placementId !== undefined ? { sourcePlacementId: node.placementId } : {})}
+          {...(node.body.toolPair?.result.projection !== undefined
+            ? { sourceProjection: node.body.toolPair.result.projection }
+            : {})}
           {...(sessionId !== undefined ? { sessionId } : {})}
           onChange={(nextToolPair) => setFields((prev) => ({ ...prev, toolPair: nextToolPair }))}
           autoFocusName
@@ -2808,6 +2893,13 @@ export function BlockEditor({
         {thinkingNode}
         <ToolExchangeEditorBody
           toolExchange={fields.toolExchange ?? { calls: [], results: [] }}
+          sourceNodeId={node.nodeId}
+          {...(node.placementId !== undefined ? { sourcePlacementId: node.placementId } : {})}
+          sourceProjections={new Map(
+            (node.body.toolExchange?.results ?? [])
+              .filter((r) => r.projection !== undefined)
+              .map((r) => [r.callId, r.projection!] as const),
+          )}
           {...(sessionId !== undefined ? { sessionId } : {})}
           onChange={(nextToolExchange) => setFields((prev) => ({ ...prev, toolExchange: nextToolExchange }))}
           {...(initialToolFocus !== undefined ? { initialFocus: initialToolFocus } : {})}

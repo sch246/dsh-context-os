@@ -23,7 +23,10 @@ import {
   ingestModelStep,
   readSafeWorkspaceFile,
   resolvePlacementChain,
+  resolveToolCallProjection,
+  resolveToolResultProjection,
   type AutoGroupMeta,
+  type AutoProjectionState,
   type CanonicalMessage,
   type CompiledActiveView,
   type ContextCursor,
@@ -52,6 +55,27 @@ import { normalizeDefaultPinRules, type DefaultPinRule } from './default-pin-rul
 import { collectLlmTextStream, isValidModelSelection, parseSummarizeProtocolOutput, type HostRuntimeBridge } from './http.ts'
 import { askTask, isolatedTurn, compressionPrompt, type ContextAnnotation, type ContextAskInput, type ContextAskResult } from './context-ask.ts'
 import { renderAskMap } from './ask-map.ts'
+import { detectExternalArchiveMarker } from './competing-compressors.ts'
+import {
+  DEFAULT_INGRESS_PROJECTION_POLICY,
+  planStepIngressProjections,
+  type IngressProjectionPolicy,
+} from './ingress-projection.ts'
+import {
+  CompressionRuleStore,
+  toIngressProjectionPolicy,
+  type CompressionRulesPatch,
+  type UnifiedCompressionRules,
+} from './compression-rules.ts'
+import {
+  CompressionTelemetryLog,
+  type CompressionAuditReport,
+} from './regret-telemetry.ts'
+import {
+  detectSilentMisses,
+  evaluateAndFlushL2Batch,
+  type L2BatchEvaluation,
+} from './l2-projector.ts'
 
 export type ContextCompactionTrigger = 'manual' | 'pressure' | 'context-overflow'
 
@@ -789,6 +813,114 @@ export class DshContextManager {
   }
 
   private defaultPinRules: readonly DefaultPinRule[] | { get(): readonly DefaultPinRule[] | undefined } = normalizeDefaultPinRules(undefined)
+  private ingressProjectionPolicy: Partial<IngressProjectionPolicy> | { get(): Partial<IngressProjectionPolicy> | undefined } | undefined = undefined
+  private readonly compressionRuleStore: CompressionRuleStore
+  private readonly compressionTelemetry: CompressionTelemetryLog
+
+  setIngressProjectionPolicy(
+    policy: Partial<IngressProjectionPolicy> | { get(): Partial<IngressProjectionPolicy> | undefined } | undefined,
+  ): void {
+    this.ingressProjectionPolicy = policy
+  }
+
+  getIngressProjectionPolicy(): IngressProjectionPolicy {
+    const rulePolicy = toIngressProjectionPolicy(this.compressionRuleStore.get())
+    const raw =
+      typeof this.ingressProjectionPolicy === 'object'
+      && this.ingressProjectionPolicy !== null
+      && 'get' in this.ingressProjectionPolicy
+      && typeof this.ingressProjectionPolicy.get === 'function'
+        ? this.ingressProjectionPolicy.get()
+        : (this.ingressProjectionPolicy as Partial<IngressProjectionPolicy> | undefined)
+    if (!raw) return rulePolicy
+    return {
+      ...DEFAULT_INGRESS_PROJECTION_POLICY,
+      ...rulePolicy,
+      ...raw,
+      // Plugin-level toggles act as hard kill switches (false disables); when true/unset, respect unified rule store.
+      ingressArchiveEnabled: raw.ingressArchiveEnabled === false ? false : rulePolicy.ingressArchiveEnabled,
+      callArgFoldEnabled: raw.callArgFoldEnabled === false ? false : rulePolicy.callArgFoldEnabled,
+    }
+  }
+
+  getCompressionRules(): UnifiedCompressionRules {
+    return this.compressionRuleStore.get()
+  }
+
+  updateCompressionRules(patch: CompressionRulesPatch): UnifiedCompressionRules {
+    return this.compressionRuleStore.update(patch)
+  }
+
+  revertCompressionRules(version: number, actor = 'agent', reason?: string): UnifiedCompressionRules {
+    return this.compressionRuleStore.revertToVersion(version, actor, reason)
+  }
+
+  getCompressionAuditReport(windowHours = 24): CompressionAuditReport {
+    return this.compressionTelemetry.buildAuditReport(this.compressionRuleStore.get(), windowHours)
+  }
+
+  recordReflectionAudit(actor: string, note: string, changes?: readonly string[]): void {
+    const rules = this.compressionRuleStore.get()
+    this.compressionTelemetry.record({
+      kind: 'reflection_audit',
+      timestamp: Date.now(),
+      actor,
+      ruleVersion: rules.version,
+      note,
+      ...(changes !== undefined ? { changes } : {}),
+    })
+  }
+
+  recordFrozenReadback(
+    sessionId: string,
+    info: {
+      readonly callId: string
+      readonly toolName: string
+      readonly target: 'result' | 'arguments' | 'both'
+      readonly hadQuery: boolean
+      readonly hadLines: boolean
+    },
+  ): void {
+    let rule: string | undefined
+    let policyVersion: string | undefined
+    if (this.hasWorkspace(sessionId)) {
+      const overlay = this.getStore(sessionId).getProjectionOverlay()
+      for (const entry of overlay.values()) {
+        if (entry.callId === info.callId && entry.state === 'projected') {
+          rule = entry.rule
+          policyVersion = entry.policyVersion
+          break
+        }
+      }
+    }
+    this.compressionTelemetry.record({
+      kind: 'frozen_readback',
+      timestamp: Date.now(),
+      sessionId,
+      callId: info.callId,
+      toolName: info.toolName,
+      target: info.target,
+      ...(rule !== undefined ? { rule } : {}),
+      ...(policyVersion !== undefined ? { policyVersion } : {}),
+      hadQuery: info.hadQuery,
+      hadLines: info.hadLines,
+    })
+  }
+
+  runL2BatchPass(
+    sessionId: string,
+    opts?: { readonly naturalInvalidation?: boolean; readonly forceFlush?: boolean },
+  ): L2BatchEvaluation {
+    const store = this.getStore(sessionId)
+    return evaluateAndFlushL2Batch({
+      store,
+      sessionId,
+      rules: this.compressionRuleStore.get(),
+      telemetry: this.compressionTelemetry,
+      ...(opts?.naturalInvalidation !== undefined ? { naturalInvalidation: opts.naturalInvalidation } : {}),
+      ...(opts?.forceFlush !== undefined ? { forceFlush: opts.forceFlush } : {}),
+    })
+  }
   private hostInspector: HostSessionInspector | undefined
   private readonly logger: { warn(msg: string): void } | undefined
 
@@ -801,6 +933,8 @@ export class DshContextManager {
     this.logger = logger
     this.sessionsRoot = reading.sessionsRoot ?? resolve(rootDir, '../sessions')
     if (!reading.readOnly) mkdirSync(this.rootDir, { recursive: true })
+    this.compressionRuleStore = new CompressionRuleStore(this.rootDir)
+    this.compressionTelemetry = new CompressionTelemetryLog(this.rootDir)
   }
 
   readingProjectRoot(sessionId: string) {
@@ -1818,6 +1952,13 @@ export class DshContextManager {
       !hadWorkspaceBefore && store.getActiveCursor().kind === 'empty' && store.getRevision() === 0
     this.ensureSystemRoot(store, input.sessionId, input.renderedSystemPrompt)
 
+    if (isFreshWorkspace && input.lineage?.parentSessionId && this.hasWorkspace(input.lineage.parentSessionId)) {
+      try {
+        this.getStore(input.lineage.parentSessionId).copyProjectionOverlayTo(store.dir)
+      } catch {
+        // Best-effort overlay inheritance for derived/forked sessions
+      }
+    }
     if (isFreshWorkspace && input.seedMessages && input.seedMessages.length > 0) {
       this.seedWorkspaceFromMessages(store, input.sessionId, input.seedMessages)
     }
@@ -2657,6 +2798,55 @@ export class DshContextManager {
       const committed = store.applyOps(ops)
       const committedRevision = committed.graph.revision ?? 0
       const committedAt = Date.now()
+      if (toolCalls.length > 0 || normalizedToolResults.length > 0) {
+        if (toolCalls.length > 0) {
+          detectSilentMisses({
+            store,
+            sessionId: input.sessionId,
+            newCalls: toolCalls,
+            telemetry: this.compressionTelemetry,
+          })
+        }
+        const pinnedCallIds = new Set<string>()
+        for (const entry of atomEntries) {
+          const metaNode = committed.graph.nodes[entry.nodeId]
+          if (metaNode?.pinned && entry.atom.toolPair?.call.callId) {
+            pinnedCallIds.add(entry.atom.toolPair.call.callId)
+          }
+        }
+        const plan = planStepIngressProjections({
+          calls: toolCalls,
+          results: normalizedToolResults,
+          toolMeta: toolEventMetaForIngest,
+          pinnedCallIds,
+          replayState,
+          policy: this.getIngressProjectionPolicy(),
+        })
+        for (const cp of plan.callProjections) {
+          store.upsertToolCallOverlay({
+            callId: cp.callId,
+            rawArguments: cp.rawArguments,
+            text: cp.text,
+            rule: cp.rule,
+            policyVersion: cp.policyVersion,
+          })
+        }
+        for (const rp of plan.resultProjections) {
+          store.upsertToolResultOverlay({
+            callId: rp.callId,
+            rawContent: rp.rawContent,
+            text: rp.text,
+            rule: rp.rule,
+            policyVersion: rp.policyVersion,
+          })
+        }
+        evaluateAndFlushL2Batch({
+          store,
+          sessionId: input.sessionId,
+          rules: this.compressionRuleStore.get(),
+          telemetry: this.compressionTelemetry,
+        })
+      }
       if (tracker) {
         if (shouldDetachFollowing) {
           tracker.following = false
@@ -3132,33 +3322,40 @@ export class DshContextManager {
     }
     const allRows: MapRow[] = []
 
+    const overlay = store.getProjectionOverlay()
     const formatToolMeta = (nodeId: string, kind: ContextNodeKind) => {
       if (kind === 'tool-pair') {
         const pair = store.getNodeBody(nodeId)?.toolPair
         if (!pair) return undefined
         const name = pair.result.name || pair.call.name || 'tool'
-        const tokens = estimateTokens(pair.result.content)
+        const resolved = resolveToolResultProjection(pair.result, overlay)
+        const tokens = estimateTokens(resolved.text)
+        const isProjected = resolved.source !== 'raw'
         const toolCallsMeta = [
           {
             callId: pair.call.callId,
             name,
             tokens,
-            ...(pair.result.pruned ? { pruned: true } : {}),
+            ...(pair.result.pruned || isProjected ? { pruned: true } : {}),
           },
         ]
-        const suffix = ` | call:${pair.call.name}(${pair.call.callId})${pair.result.pruned ? ' [pruned]' : ''}`
+        const suffix = ` | call:${pair.call.name}(${pair.call.callId})${pair.result.pruned || isProjected ? ' [pruned]' : ''}`
         return { toolCallsMeta, suffix }
       }
       if (kind === 'tool-exchange') {
         const ex = store.getNodeBody(nodeId)?.toolExchange
         if (!ex) return undefined
         const callNameById = new Map(ex.calls.map((c) => [c.callId, c.name]))
-        const toolCallsMeta = ex.results.map((r) => ({
-          callId: r.callId,
-          name: r.name || callNameById.get(r.callId) || 'tool',
-          tokens: estimateTokens(r.content),
-          ...(r.pruned ? { pruned: true } : {}),
-        }))
+        const toolCallsMeta = ex.results.map((r) => {
+          const resolved = resolveToolResultProjection(r, overlay)
+          const isProjected = resolved.source !== 'raw'
+          return {
+            callId: r.callId,
+            name: r.name || callNameById.get(r.callId) || 'tool',
+            tokens: estimateTokens(resolved.text),
+            ...(r.pruned || isProjected ? { pruned: true } : {}),
+          }
+        })
         const callsSummary = toolCallsMeta
           .map((c) => `${c.callId}:${c.name}(~${c.tokens}${c.pruned ? ',pruned' : ''})`)
           .join(',')
@@ -4089,25 +4286,108 @@ export class DshContextManager {
     visited?: Set<string>,
   ) => WorkspaceNodeView {
     const { store, graph, projection, activeByNode, activeByPlacementNode, branchOptions, branchCounts } = input
+    const overlay = store.getProjectionOverlay()
+    const formatToolCallView = (
+      c: ToolCallEntry,
+    ): NonNullable<WorkspaceNodeView['body']['toolPair']>['call'] => {
+      const resolved = resolveToolCallProjection(c, overlay)
+      const rawTokens = estimateTokens(c.arguments)
+      const effectiveTokens = estimateTokens(resolved.text)
+      const overlayEntry = overlay.get(resolved.overlayKey)
+      let projectionView: ToolResultProjectionView | undefined
+      if (resolved.source === 'overlay') {
+        projectionView = {
+          source: 'overlay',
+          text: resolved.text,
+          overlayKey: resolved.overlayKey,
+          ...(resolved.rule !== undefined ? { rule: resolved.rule } : {}),
+          ...(resolved.policyVersion !== undefined ? { policyVersion: resolved.policyVersion } : {}),
+          projectedTokens: effectiveTokens,
+          rawTokens,
+          ...(resolved.updatedAt !== undefined ? { updatedAt: resolved.updatedAt } : {}),
+        }
+      } else if (overlayEntry && overlayEntry.state === 'expanded') {
+        projectionView = {
+          source: 'expanded',
+          text: overlayEntry.text,
+          overlayKey: overlayEntry.key,
+          rule: overlayEntry.rule,
+          policyVersion: overlayEntry.policyVersion,
+          projectedTokens: estimateTokens(overlayEntry.text),
+          rawTokens,
+          updatedAt: overlayEntry.updatedAt,
+        }
+      }
+      return {
+        callId: c.callId,
+        name: c.name,
+        arguments: c.arguments,
+        ...(projectionView !== undefined ? { rawEstimatedTokens: rawTokens, projection: projectionView } : {}),
+      }
+    }
+    const formatToolResultView = (
+      r: ToolResultEntry,
+      fallbackName: string,
+    ): NonNullable<WorkspaceNodeView['body']['toolPair']>['result'] => {
+      const resolved = resolveToolResultProjection(r, overlay)
+      const rawTokens = estimateTokens(r.content)
+      const effectiveTokens = estimateTokens(resolved.text)
+      const externalArchive = detectExternalArchiveMarker(r.content)
+      const overlayEntry = overlay.get(resolved.overlayKey)
+      let projectionView: ToolResultProjectionView | undefined
+      if (resolved.source === 'explicit') {
+        projectionView = {
+          source: 'explicit',
+          text: resolved.text,
+          overlayKey: resolved.overlayKey,
+          ...(resolved.rule !== undefined ? { rule: resolved.rule } : {}),
+          ...(resolved.policyVersion !== undefined ? { policyVersion: resolved.policyVersion } : {}),
+          projectedTokens: effectiveTokens,
+          rawTokens,
+          ...(resolved.updatedAt !== undefined ? { updatedAt: resolved.updatedAt } : {}),
+        }
+      } else if (resolved.source === 'overlay') {
+        projectionView = {
+          source: 'overlay',
+          text: resolved.text,
+          overlayKey: resolved.overlayKey,
+          ...(resolved.rule !== undefined ? { rule: resolved.rule } : {}),
+          ...(resolved.policyVersion !== undefined ? { policyVersion: resolved.policyVersion } : {}),
+          projectedTokens: effectiveTokens,
+          rawTokens,
+          ...(resolved.updatedAt !== undefined ? { updatedAt: resolved.updatedAt } : {}),
+        }
+      } else if (overlayEntry && overlayEntry.state === 'expanded') {
+        projectionView = {
+          source: 'expanded',
+          text: overlayEntry.text,
+          overlayKey: overlayEntry.key,
+          rule: overlayEntry.rule,
+          policyVersion: overlayEntry.policyVersion,
+          projectedTokens: estimateTokens(overlayEntry.text),
+          rawTokens,
+          updatedAt: overlayEntry.updatedAt,
+        }
+      }
+      return {
+        callId: r.callId,
+        name: r.name || fallbackName || 'tool',
+        content: r.content,
+        ...(r.isError ? { isError: true } : {}),
+        ...(r.pruned ? { pruned: true } : {}),
+        estimatedTokens: effectiveTokens,
+        ...(projectionView !== undefined ? { rawEstimatedTokens: rawTokens, projection: projectionView } : {}),
+        ...(externalArchive ? { externalArchive: true } : {}),
+      }
+    }
     const formatBody = (nodeId: string, loaded: LoadedNodeContent | undefined) => {
       const node = graph.nodes[nodeId]
       if (node?.kind === 'tool-pair' && loaded?.toolPair) {
         const pair = loaded.toolPair
         return {
           toolPair: {
-            call: {
-              callId: pair.call.callId,
-              name: pair.call.name,
-              arguments: pair.call.arguments,
-            },
-            result: {
-              callId: pair.result.callId,
-              name: pair.result.name || pair.call.name || 'tool',
-              content: pair.result.content,
-              ...(pair.result.isError ? { isError: true } : {}),
-              ...(pair.result.pruned ? { pruned: true } : {}),
-              estimatedTokens: estimateTokens(pair.result.content),
-            },
+            call: formatToolCallView(pair.call),
+            result: formatToolResultView(pair.result, pair.call.name),
           },
         }
       }
@@ -4118,15 +4398,8 @@ export class DshContextManager {
           toolExchange: {
             ...(ex.assistantText ? { assistantText: ex.assistantText } : {}),
             ...(ex.reasoning ? { reasoning: ex.reasoning } : {}),
-            calls: ex.calls,
-            results: ex.results.map((r) => ({
-              callId: r.callId,
-              name: r.name || callNameById.get(r.callId) || 'tool',
-              content: r.content,
-              ...(r.isError ? { isError: true } : {}),
-              ...(r.pruned ? { pruned: true } : {}),
-              estimatedTokens: estimateTokens(r.content),
-            })),
+            calls: ex.calls.map((c) => formatToolCallView(c)),
+            results: ex.results.map((r) => formatToolResultView(r, callNameById.get(r.callId) ?? 'tool')),
           },
         }
       }
@@ -4171,7 +4444,9 @@ export class DshContextManager {
         const loaded = store.getNodeBody(nodeId)
         if (node.kind === 'tool-pair' && loaded?.toolPair) {
           const pair = loaded.toolPair
-          estimatedTokens = estimateTokens(`${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`)
+          const resolvedCall = resolveToolCallProjection(pair.call, overlay)
+          const resolved = resolveToolResultProjection(pair.result, overlay)
+          estimatedTokens = estimateTokens(`${pair.call.name}:${resolvedCall.text}\n${resolved.text}`)
         } else {
           const rawText = loaded?.text ?? node.inlineText ?? ''
           if (rawText) estimatedTokens = estimateTokens(rawText)
@@ -4263,7 +4538,9 @@ export class DshContextManager {
       } else if (estimatedTokens === 0) {
         if (node.kind === 'tool-pair' && loaded?.toolPair) {
           const pair = loaded.toolPair
-          estimatedTokens = estimateTokens(`${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`)
+          const resolvedCall = resolveToolCallProjection(pair.call, overlay)
+          const resolved = resolveToolResultProjection(pair.result, overlay)
+          estimatedTokens = estimateTokens(`${pair.call.name}:${resolvedCall.text}\n${resolved.text}`)
         } else {
           const rawText = opts.effectiveTextOverride ?? loaded?.text ?? node.inlineText ?? ''
           if (rawText) estimatedTokens = estimateTokens(rawText)
@@ -4403,7 +4680,8 @@ export class DshContextManager {
         const loaded = store.getNodeBody(node.id)
         if (node.kind === 'tool-pair' && loaded?.toolPair) {
           const pair = loaded.toolPair
-          estimatedTokens = estimateTokens(`${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`)
+          const resolved = resolveToolResultProjection(pair.result, store.getProjectionOverlay())
+          estimatedTokens = estimateTokens(`${pair.call.name}:${pair.call.arguments}\n${resolved.text}`)
         } else {
           const rawText = loaded?.text ?? node.inlineText ?? ''
           if (rawText) estimatedTokens = estimateTokens(rawText)
@@ -4826,6 +5104,107 @@ export class DshContextManager {
       rawProjection,
     }
     })
+  }
+
+  setToolResultProjectionState(input: {
+    sessionId: string
+    nodeId?: string
+    callId: string
+    side?: 'result' | 'call'
+    action: 'expand' | 'project' | 'clear-explicit'
+    overlayKey?: string
+    placementId?: string
+    ownerPlacementId?: string
+    childPath?: string[]
+  }): { changed: boolean; source: 'overlay' | 'explicit' | 'none' } {
+    const store = this.getStore(input.sessionId)
+    const body = input.nodeId ? store.getNodeBody(input.nodeId) : undefined
+    const targetCall = body?.toolPair?.call.callId === input.callId
+      ? body.toolPair.call
+      : body?.toolExchange?.calls.find((c) => c.callId === input.callId)
+    if (input.side === 'call') {
+      const nextState: AutoProjectionState = input.action === 'expand' ? 'expanded' : 'projected'
+      const updated = input.overlayKey
+        ? store.setToolResultOverlayState(input.overlayKey, nextState)
+        : targetCall !== undefined
+          ? store.setToolCallOverlayStateForCall(input.callId, targetCall.arguments, nextState)
+          : undefined
+      if (updated && input.action === 'expand') {
+        this.compressionTelemetry.record({
+          kind: 'human_expand',
+          timestamp: Date.now(),
+          sessionId: input.sessionId,
+          callId: input.callId,
+          ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
+          side: 'call',
+          ...(targetCall?.name !== undefined ? { toolName: targetCall.name } : {}),
+          rule: updated.rule,
+          policyVersion: updated.policyVersion,
+          ...(targetCall?.arguments !== undefined ? { rawTokens: estimateTokens(targetCall.arguments) } : {}),
+          projectedTokens: estimateTokens(updated.text),
+        })
+      }
+      return { changed: updated !== undefined, source: updated !== undefined ? 'overlay' : 'none' }
+    }
+    const targetResult = body?.toolPair?.result.callId === input.callId
+      ? body.toolPair.result
+      : body?.toolExchange?.results.find((r) => r.callId === input.callId)
+
+    if (input.action === 'clear-explicit' || (input.action === 'expand' && targetResult?.projection !== undefined)) {
+      if (!input.nodeId || !targetResult || targetResult.projection === undefined) {
+        return { changed: false, source: 'none' }
+      }
+      const prevProj = targetResult.projection
+      store.applyOp({
+        type: 'tool.rewriteResult',
+        nodeId: input.nodeId,
+        callId: input.callId,
+        projection: null,
+        pruned: false,
+        ...(input.placementId !== undefined ? { placementId: input.placementId } : {}),
+        ...(input.ownerPlacementId !== undefined ? { ownerPlacementId: input.ownerPlacementId } : {}),
+        ...(input.childPath !== undefined ? { childPath: input.childPath } : {}),
+      })
+      if (input.action === 'expand') {
+        this.compressionTelemetry.record({
+          kind: 'human_expand',
+          timestamp: Date.now(),
+          sessionId: input.sessionId,
+          callId: input.callId,
+          nodeId: input.nodeId,
+          side: 'result',
+          ...(targetCall?.name !== undefined ? { toolName: targetCall.name } : {}),
+          ...(prevProj.rule !== undefined ? { rule: prevProj.rule } : {}),
+          ...(prevProj.policyVersion !== undefined ? { policyVersion: prevProj.policyVersion } : {}),
+          rawTokens: estimateTokens(targetResult.content),
+          projectedTokens: estimateTokens(prevProj.text),
+        })
+      }
+      return { changed: true, source: 'explicit' }
+    }
+
+    const nextState: AutoProjectionState = input.action === 'expand' ? 'expanded' : 'projected'
+    const updated = input.overlayKey
+      ? store.setToolResultOverlayState(input.overlayKey, nextState)
+      : targetResult !== undefined
+        ? store.setToolResultOverlayStateForResult(input.callId, targetResult.content, nextState)
+        : undefined
+    if (updated && input.action === 'expand') {
+      this.compressionTelemetry.record({
+        kind: 'human_expand',
+        timestamp: Date.now(),
+        sessionId: input.sessionId,
+        callId: input.callId,
+        ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
+        side: 'result',
+        ...(targetCall?.name !== undefined ? { toolName: targetCall.name } : {}),
+        rule: updated.rule,
+        policyVersion: updated.policyVersion,
+        ...(targetResult?.content !== undefined ? { rawTokens: estimateTokens(targetResult.content) } : {}),
+        projectedTokens: estimateTokens(updated.text),
+      })
+    }
+    return { changed: updated !== undefined, source: updated !== undefined ? 'overlay' : 'none' }
   }
 
   /**
@@ -5371,6 +5750,17 @@ interface ChainPlanEntry {
   effectiveTextOverride?: string
 }
 
+export interface ToolResultProjectionView {
+  source: 'explicit' | 'overlay' | 'expanded'
+  text: string
+  overlayKey: string
+  rule?: string
+  policyVersion?: string
+  projectedTokens: number
+  rawTokens: number
+  updatedAt?: number
+}
+
 export interface WorkspaceNodeView {
   /** Read projection hint: full content must be fetched through the detail route. */
   deferred?: 'frozen' | 'tool'
@@ -5415,7 +5805,13 @@ export interface WorkspaceNodeView {
     text?: string
     reasoning?: string
     toolPair?: {
-      call: { callId: string; name: string; arguments: string }
+      call: {
+        callId: string
+        name: string
+        arguments: string
+        rawEstimatedTokens?: number
+        projection?: ToolResultProjectionView
+      }
       result: {
         callId: string
         name: string
@@ -5423,12 +5819,21 @@ export interface WorkspaceNodeView {
         isError?: boolean
         pruned?: boolean
         estimatedTokens: number
+        rawEstimatedTokens?: number
+        projection?: ToolResultProjectionView
+        externalArchive?: boolean
       }
     }
     toolExchange?: {
       assistantText?: string
       reasoning?: string
-      calls: Array<{ callId: string; name: string; arguments: string }>
+      calls: Array<{
+        callId: string
+        name: string
+        arguments: string
+        rawEstimatedTokens?: number
+        projection?: ToolResultProjectionView
+      }>
       results: Array<{
         callId: string
         name: string
@@ -5436,6 +5841,9 @@ export interface WorkspaceNodeView {
         isError?: boolean
         pruned?: boolean
         estimatedTokens: number
+        rawEstimatedTokens?: number
+        projection?: ToolResultProjectionView
+        externalArchive?: boolean
       }>
     }
   }

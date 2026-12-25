@@ -27,6 +27,11 @@ import {
   type MaterializeOptions,
 } from './materialize.ts'
 import { applyNestedEditPath, planNestedEdit } from './nested-edit.ts'
+import {
+  ProjectionOverlayStore,
+  type UpsertAutoProjectionInput,
+  type UpsertCallAutoProjectionInput,
+} from './projection-overlay.ts'
 import { allocateSlotId, ensureGraphSlotIds, isValidSlotId } from './slot-ids.ts'
 import { computeCompiledAssistantReplayHash } from './step-translator.ts'
 import { parseRawBodyFile } from './sqlite/sqlite-backend.ts'
@@ -43,6 +48,8 @@ import {
 import {
   CONTEXT_GRAPH_VERSION,
   type AutoGroupMeta,
+  type AutoProjectionEntry,
+  type AutoProjectionState,
   type ChildStepRef,
   type ContextCursor,
   type EditCommitMode,
@@ -63,6 +70,7 @@ import {
   type ToolCallDisplayMeta,
   type ToolExchangeBody,
   type ToolPairBody,
+  type ToolResultEntry,
 } from './types.ts'
 import {
   ContextValidationError,
@@ -996,7 +1004,7 @@ function invalidateStaleToolMeta(
       || pr?.name !== nr.name
       || pr?.content !== nr.content
       || pr?.isError !== nr.isError
-      || pr?.pruned !== nr.pruned
+      || (pr?.pruned !== nr.pruned && !pr?.projection && !nr.projection)
     ) {
       delete node.toolMeta[callId]
     }
@@ -1027,7 +1035,7 @@ function invalidateStaleToolPairMeta(
       || prevPair.result.name !== nextPair.result.name
       || prevPair.result.content !== nextPair.result.content
       || prevPair.result.isError !== nextPair.result.isError
-      || prevPair.result.pruned !== nextPair.result.pruned
+      || (prevPair.result.pruned !== nextPair.result.pruned && !prevPair.result.projection && !nextPair.result.projection)
     ) {
       delete node.toolMeta[callId]
     }
@@ -1964,7 +1972,9 @@ export class ContextWorkspaceStore {
   private snapshotFrozenIds: Set<string> | undefined
   // Keep read-only bodies out of edit drafts and undo history.
   private verifiedBodies = new Map<string, { stamp: string; body: LoadedNodeContent }>()
-  private projectionCache: { graph: ContextWorkspaceGraph; result: MaterializedContext } | undefined
+  private projectionCache: { graph: ContextWorkspaceGraph; overlayStamp: number; result: MaterializedContext } | undefined
+  private readonly projectionOverlay: ProjectionOverlayStore
+  private overlayStamp = 0
 
   private constructor(
     dir: string,
@@ -1980,6 +1990,94 @@ export class ContextWorkspaceStore {
     this.bodies = bodies
     this.diskStamps = diskStamps
     this.bodyContentHashes = bodyContentHashes
+    this.projectionOverlay = new ProjectionOverlayStore(this.dir)
+  }
+
+  getProjectionOverlay(): ReadonlyMap<string, AutoProjectionEntry> {
+    if (this.projectionOverlay.reloadIfChanged()) {
+      this.overlayStamp += 1
+    }
+    return this.projectionOverlay.getAll()
+  }
+
+  getToolResultOverlay(callId: string, rawContent: string): AutoProjectionEntry | undefined {
+    return this.projectionOverlay.getForResult(callId, rawContent)
+  }
+
+  getToolCallOverlay(callId: string, rawArguments: string): AutoProjectionEntry | undefined {
+    return this.projectionOverlay.getForCall(callId, rawArguments)
+  }
+
+  upsertToolResultOverlay(input: UpsertAutoProjectionInput): AutoProjectionEntry {
+    const entry = this.projectionOverlay.upsert(input)
+    this.overlayStamp += 1
+    this.projectionCache = undefined
+    return entry
+  }
+
+  upsertToolCallOverlay(input: UpsertCallAutoProjectionInput): AutoProjectionEntry {
+    const entry = this.projectionOverlay.upsertForCall(input)
+    this.overlayStamp += 1
+    this.projectionCache = undefined
+    return entry
+  }
+
+  setToolResultOverlayState(key: string, state: AutoProjectionState): AutoProjectionEntry | undefined {
+    const entry = this.projectionOverlay.setState(key, state)
+    if (entry) {
+      this.overlayStamp += 1
+      this.projectionCache = undefined
+    }
+    return entry
+  }
+
+  setToolResultOverlayStateForResult(
+    callId: string,
+    rawContent: string,
+    state: AutoProjectionState,
+  ): AutoProjectionEntry | undefined {
+    const entry = this.projectionOverlay.setStateForResult(callId, rawContent, state)
+    if (entry) {
+      this.overlayStamp += 1
+      this.projectionCache = undefined
+    }
+    return entry
+  }
+
+  setToolCallOverlayStateForCall(
+    callId: string,
+    rawArguments: string,
+    state: AutoProjectionState,
+  ): AutoProjectionEntry | undefined {
+    const entry = this.projectionOverlay.setStateForCall(callId, rawArguments, state)
+    if (entry) {
+      this.overlayStamp += 1
+      this.projectionCache = undefined
+    }
+    return entry
+  }
+
+  deleteToolResultOverlay(key: string): boolean {
+    const deleted = this.projectionOverlay.delete(key)
+    if (deleted) {
+      this.overlayStamp += 1
+      this.projectionCache = undefined
+    }
+    return deleted
+  }
+
+  exportProjectionOverlay(): AutoProjectionEntry[] {
+    return this.projectionOverlay.exportEntries()
+  }
+
+  importProjectionOverlay(entries: readonly AutoProjectionEntry[]): void {
+    this.projectionOverlay.importEntries(entries)
+    this.overlayStamp += 1
+    this.projectionCache = undefined
+  }
+
+  copyProjectionOverlayTo(targetDir: string): void {
+    this.projectionOverlay.copyTo(targetDir)
   }
 
   static create(dir: string, options: CreateWorkspaceOptions = {}): ContextWorkspaceStore {
@@ -2431,16 +2529,20 @@ export class ContextWorkspaceStore {
     onBodyFileRead?: (nodeId: string, relPath: string) => void
     onActiveViewCacheRead?: (info: { hit: boolean; cacheKey: string; rowCount: number }) => void
   } = {}): MaterializedContext {
+    const projectionOverlay = this.getProjectionOverlay()
     if (this.readSnapshotDepth > 0 && Object.keys(options).length === 0) {
-      if (this.projectionCache?.graph === this.graph) return structuredClone(this.projectionCache.result)
+      if (this.projectionCache?.graph === this.graph && this.projectionCache.overlayStamp === this.overlayStamp) {
+        return structuredClone(this.projectionCache.result)
+      }
       const result = materializeGraph(this.graph, {
         cursor: structuredClone(this.graph.activeCursor),
         workspaceRoot: this.dir,
+        projectionOverlay,
         readNodeBody: id => this.verifiedBodies.get(id)?.body ?? this.getNodeBody(id),
       })
       // A live file can change without a graph edit. Never cache that projection.
       this.projectionCache = result.items.some(item => this.graph.nodes[item.nodeId]?.fileRef?.mode === 'live')
-        ? undefined : { graph: this.graph, result }
+        ? undefined : { graph: this.graph, overlayStamp: this.overlayStamp, result }
       return structuredClone(result)
     }
     // Delegate directly to SqliteContextBackend.materialize() so hot-path materialization
@@ -2454,6 +2556,7 @@ export class ContextWorkspaceStore {
       ...(options.maxLiveFileBytes !== undefined ? { maxLiveFileBytes: options.maxLiveFileBytes } : {}),
       ...(options.onBodyFileRead !== undefined ? { onBodyFileRead: options.onBodyFileRead } : {}),
       ...(options.onActiveViewCacheRead !== undefined ? { onActiveViewCacheRead: options.onActiveViewCacheRead } : {}),
+      projectionOverlay,
       syncActiveFiles: this.readSnapshotDepth === 0,
       onExternalBodyAbsorbed: () => {
         externalAbsorbed = true
@@ -4793,21 +4896,42 @@ export class ContextWorkspaceStore {
           }
         }
         const node = nextGraph.nodes[targetNodeId]!
+        const projectionOnly = op.projection !== undefined && op.content === undefined
+        const applyTargetResult = (targetResult: ToolResultEntry): void => {
+          if (op.projection !== undefined) {
+            if (op.projection === null) {
+              delete targetResult.projection
+              if (op.pruned === undefined) {
+                delete targetResult.pruned
+              }
+            } else {
+              targetResult.projection = {
+                text: op.projection.text,
+                ...(op.projection.rule !== undefined ? { rule: op.projection.rule } : {}),
+                ...(op.projection.policyVersion !== undefined ? { policyVersion: op.projection.policyVersion } : {}),
+                updatedAt: op.projection.updatedAt ?? now,
+              }
+            }
+          }
+          if (op.content !== undefined) {
+            targetResult.content = op.content
+          }
+          if (op.pruned !== undefined) targetResult.pruned = op.pruned
+          if (op.isError !== undefined) targetResult.isError = op.isError
+        }
         if (node.kind === 'tool-pair') {
           const pair = nextBodies.get(targetNodeId)?.toolPair
           if (!pair) throw new Error(`Missing toolPair body for "${targetNodeId}"`)
           if (pair.result.callId !== op.callId) {
             throw new Error(`Tool result for callId "${op.callId}" not found in "${targetNodeId}"`)
           }
-          pair.result.content = op.content
-          if (op.pruned !== undefined) pair.result.pruned = op.pruned
-          if (op.isError !== undefined) pair.result.isError = op.isError
+          applyTargetResult(pair.result)
         } else {
           const body = nextBodies.get(targetNodeId)?.toolExchange
           if (!body) throw new Error(`Missing toolExchange body for "${targetNodeId}"`)
           const target = body.results.find((r) => r.callId === op.callId)
           if (!target) throw new Error(`Tool result for callId "${op.callId}" not found in "${targetNodeId}"`)
-          // Tool result edits never touch the assistant turn (assistantText/reasoning/calls),
+          // Tool result edits/projections never touch the assistant turn (assistantText/reasoning/calls),
           // so preserve replayState and upgrade any legacy full-JSON hash before mutating result.
           if (
             node.replayState !== undefined
@@ -4816,11 +4940,10 @@ export class ContextWorkspaceStore {
           ) {
             node.replayStateContentHash = computeToolExchangeReplayHash(body)
           }
-          target.content = op.content
-          if (op.pruned !== undefined) target.pruned = op.pruned
-          if (op.isError !== undefined) target.isError = op.isError
+          applyTargetResult(target)
         }
-        if (node.toolMeta && op.callId in node.toolMeta) {
+        // Only invalidate cached rich display metadata when raw result content/isError was actually rewritten.
+        if (!projectionOnly && node.toolMeta && op.callId in node.toolMeta) {
           delete node.toolMeta[op.callId]
           if (Object.keys(node.toolMeta).length === 0) {
             delete node.toolMeta

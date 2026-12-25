@@ -10,3 +10,5 @@ coverage/
 .env.*
 .DS_Store
 *.log
+.intent-tree/
+.skilltree/

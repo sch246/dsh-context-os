@@ -1,5 +1,16 @@
 export * from './types.ts'
 export {
+  PROJECTION_OVERLAY_FILENAME,
+  ProjectionOverlayStore,
+  computeToolCallOverlayKey,
+  computeToolResultOverlayKey,
+  isStrongSignatureReplayState,
+  resolveToolCallProjection,
+  resolveToolResultProjection,
+  type UpsertAutoProjectionInput,
+  type UpsertCallAutoProjectionInput,
+} from './projection-overlay.ts'
+export {
   MAX_SAFE_SLOT_SEQ,
   allocateSlotId,
   collectUsedSlotIds,

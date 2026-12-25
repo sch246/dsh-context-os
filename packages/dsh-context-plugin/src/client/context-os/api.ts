@@ -491,6 +491,30 @@ export async function requestContextualSummary(
   }
 }
 
+export async function setToolResultProjection(input: {
+  sessionId: string
+  nodeId?: string | undefined
+  callId: string
+  side?: 'result' | 'call' | undefined
+  action: 'expand' | 'project' | 'clear-explicit'
+  overlayKey?: string | undefined
+  placementId?: string | undefined
+  ownerPlacementId?: string | undefined
+  childPath?: readonly string[] | undefined
+}): Promise<{ ok: boolean; changed: boolean; source: 'overlay' | 'explicit' | 'none'; state: WorkspaceViewState }> {
+  const res = await requestJson<{
+    ok: boolean
+    changed: boolean
+    source: 'overlay' | 'explicit' | 'none'
+    state: WorkspaceViewState
+  }>('./api/context-os.projection', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+  notifyContextChanged(input.sessionId)
+  return res
+}
+
 export async function undoContextOp(sessionId: string): Promise<{ ok: boolean; state: WorkspaceViewState }> {
   const res = await requestJson<{ ok: boolean; state: WorkspaceViewState }>('./api/context-os.undo', {
     method: 'POST',

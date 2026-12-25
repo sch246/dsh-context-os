@@ -6,8 +6,14 @@ import {
   effectiveChildren,
   type CompiledActiveView,
 } from './active-view.ts'
+import {
+  isStrongSignatureReplayState,
+  resolveToolCallProjection,
+  resolveToolResultProjection,
+} from './projection-overlay.ts'
 import { computeCompiledAssistantReplayHash } from './step-translator.ts'
 import type {
+  AutoProjectionEntry,
   CanonicalMessage,
   ContextCursor,
   ContextNodeKind,
@@ -132,7 +138,13 @@ export function filterValidToolMeta(
     if (!call || !result) continue
     if (meta.contentHash !== undefined) {
       const actual = computeToolCallFingerprint(call, result)
-      if (actual !== meta.contentHash) continue
+      if (actual !== meta.contentHash) {
+        // Non-destructive projection preserves raw `result.content`; accept fingerprint captured before `pruned` was marked.
+        const rawUnpruned = result.projection !== undefined
+          ? computeToolCallFingerprint(call, { ...result, pruned: false })
+          : undefined
+        if (rawUnpruned !== meta.contentHash) continue
+      }
     }
     valid[callId] = meta
   }
@@ -258,6 +270,8 @@ export interface MaterializeOptions {
   allowExternalFileRefs?: boolean
   /** Optional byte ceiling for live file-ref reads (default 512 KiB). */
   maxLiveFileBytes?: number
+  /** Optional workspace automatic projection overlay applied to tool results during materialization. */
+  projectionOverlay?: ReadonlyMap<string, AutoProjectionEntry>
 }
 
 function isWithinRoot(rootReal: string, candidateReal: string): boolean {
@@ -559,14 +573,18 @@ export function estimateCanonicalMessageTokens(
  * (`reasoning`, `assistant`, `tool-pair`). Visual containers have already been
  * transparently flattened before this step.
  */
-function compileStepRun(run: readonly FlattenedLeaf[]): MaterializedItem[] {
+function compileStepRun(
+  run: readonly FlattenedLeaf[],
+  projectionOverlay?: ReadonlyMap<string, AutoProjectionEntry>,
+): MaterializedItem[] {
   const reasoningParts: string[] = []
   const contentParts: string[] = []
   const toolCalls: ToolCallEntry[] = []
-  const toolResultSlots: Array<{ itemIdx: number; result: ToolResultEntry; nodeId: string }> = []
+  const toolResultSlots: Array<{ itemIdx: number; result: ToolResultEntry; effectiveContent: string; projected: boolean; nodeId: string }> = []
   const replayCarriers: Array<{ itemIdx: number; node: ContextNodeMeta }> = []
   const items: MaterializedItem[] = []
 
+  let hasCallProjection = false
   for (let i = 0; i < run.length; i += 1) {
     const leaf = run[i]!
     const { node, body, placementId } = leaf
@@ -599,14 +617,27 @@ function compileStepRun(run: readonly FlattenedLeaf[]): MaterializedItem[] {
       if (!pair) {
         throw new Error(`Missing toolPair body for node "${node.id}"`)
       }
+      const resolvedCall = resolveToolCallProjection(pair.call, projectionOverlay)
+      if (resolvedCall.source !== 'raw') hasCallProjection = true
       toolCalls.push({
         callId: pair.call.callId,
         name: pair.call.name,
-        arguments: pair.call.arguments,
+        arguments: resolvedCall.text,
       })
-      toolResultSlots.push({ itemIdx: i, result: pair.result, nodeId: node.id })
-      const contentHash = hashContent(`tool-pair:${JSON.stringify(pair)}`)
-      const tokenSource = `${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`
+      const resolved = resolveToolResultProjection(pair.result, projectionOverlay)
+      toolResultSlots.push({
+        itemIdx: i,
+        result: pair.result,
+        effectiveContent: resolved.text,
+        projected: resolved.source !== 'raw',
+        nodeId: node.id,
+      })
+      const contentHash = hashContent(
+        resolved.source === 'raw' && resolvedCall.source === 'raw'
+          ? `tool-pair:${JSON.stringify(pair)}`
+          : `tool-pair:${JSON.stringify(pair)}:cproj:${resolvedCall.source}:${resolvedCall.text}:proj:${resolved.source}:${resolved.text}`,
+      )
+      const tokenSource = `${pair.call.name}:${resolvedCall.text}\n${resolved.text}`
       items.push({
         ...(placementId !== undefined ? { placementId } : {}),
         nodeId: node.id,
@@ -657,6 +688,7 @@ function compileStepRun(run: readonly FlattenedLeaf[]): MaterializedItem[] {
 
   let validReplayState: unknown
   let validContentBlocks: unknown[] | undefined
+  let dropReasoningForStrongSignature = false
   if (replayCarriers.length === 1) {
     const carrier = replayCarriers[0]!
     if (carrier.node.replayStateContentHash === actualReplayHash) {
@@ -666,6 +698,9 @@ function compileStepRun(run: readonly FlattenedLeaf[]): MaterializedItem[] {
       }
     } else {
       items[carrier.itemIdx]!.signatureStripped = true
+      if (hasCallProjection && isStrongSignatureReplayState(carrier.node.replayState)) {
+        dropReasoningForStrongSignature = true
+      }
     }
   } else if (replayCarriers.length > 1) {
     for (const carrier of replayCarriers) {
@@ -701,10 +736,11 @@ function compileStepRun(run: readonly FlattenedLeaf[]): MaterializedItem[] {
     return items
   }
 
+  const effectiveReasoning = dropReasoningForStrongSignature ? undefined : mergedReasoning
   const assistantMsg: CanonicalMessage = {
     role: 'assistant',
     content: mergedContent,
-    ...(mergedReasoning !== undefined ? { reasoning: mergedReasoning } : {}),
+    ...(effectiveReasoning !== undefined ? { reasoning: effectiveReasoning } : {}),
     ...(validReplayState !== undefined ? { replayState: validReplayState } : {}),
     ...(validReplayState !== undefined && validContentBlocks !== undefined
       ? { contentBlocks: validContentBlocks }
@@ -719,7 +755,7 @@ function compileStepRun(run: readonly FlattenedLeaf[]): MaterializedItem[] {
       role: 'tool',
       callId: slot.result.callId,
       name: slot.result.name,
-      content: slot.result.content,
+      content: slot.effectiveContent,
       ...(slot.result.isError !== undefined ? { isError: slot.result.isError } : {}),
       nodeId: slot.nodeId,
     })
@@ -741,8 +777,19 @@ function materializeStandaloneLeaf(
     if (!pair) {
       throw new Error(`Missing toolPair body for node "${node.id}"`)
     }
-    const contentHash = hashContent(`tool-pair:${JSON.stringify(pair)}`)
-    const expectedReplayHash = computeCompiledAssistantReplayHash({ toolCalls: [pair.call] })
+    const resolvedCall = resolveToolCallProjection(pair.call, options.projectionOverlay)
+    const resolved = resolveToolResultProjection(pair.result, options.projectionOverlay)
+    const contentHash = hashContent(
+      resolved.source === 'raw' && resolvedCall.source === 'raw'
+        ? `tool-pair:${JSON.stringify(pair)}`
+        : `tool-pair:${JSON.stringify(pair)}:cproj:${resolvedCall.source}:${resolvedCall.text}:proj:${resolved.source}:${resolved.text}`,
+    )
+    const effectiveCall: ToolCallEntry = {
+      callId: pair.call.callId,
+      name: pair.call.name,
+      arguments: resolvedCall.text,
+    }
+    const expectedReplayHash = computeCompiledAssistantReplayHash({ toolCalls: [effectiveCall] })
     let replayState = node.replayState
     let signatureStripped = false
     if (
@@ -764,19 +811,19 @@ function materializeStandaloneLeaf(
         content: '',
         ...(replayState !== undefined ? { replayState } : {}),
         ...(validContentBlocks !== undefined ? { contentBlocks: validContentBlocks } : {}),
-        toolCalls: [{ callId: pair.call.callId, name: pair.call.name, arguments: pair.call.arguments }],
+        toolCalls: [effectiveCall],
         nodeId: node.id,
       },
       {
         role: 'tool',
         callId: pair.result.callId,
         name: pair.result.name,
-        content: pair.result.content,
+        content: resolved.text,
         ...(pair.result.isError !== undefined ? { isError: pair.result.isError } : {}),
         nodeId: node.id,
       },
     ]
-    const tokenSource = `${pair.call.name}:${pair.call.arguments}\n${pair.result.content}`
+    const tokenSource = `${pair.call.name}:${resolvedCall.text}\n${resolved.text}`
     return {
       ...(placementId !== undefined ? { placementId } : {}),
       nodeId: node.id,
@@ -851,16 +898,49 @@ function materializeStandaloneLeaf(
       throw new Error(`Missing toolExchange body for node "${node.id}"`)
     }
     const serialized = JSON.stringify(exchange)
-    const contentHash = hashContent(`tool-exchange:${serialized}`)
-    const assistantReplayHash = computeToolExchangeReplayHash(exchange)
+    const rawContentHash = hashContent(`tool-exchange:${serialized}`)
+    const resolvedCalls = exchange.calls.map((c) => ({
+      call: c,
+      resolved: resolveToolCallProjection(c, options.projectionOverlay),
+    }))
+    const resolvedResults = exchange.results.map((r) => ({
+      result: r,
+      resolved: resolveToolResultProjection(r, options.projectionOverlay),
+    }))
+    const hasCallProj = resolvedCalls.some((entry) => entry.resolved.source !== 'raw')
+    const hasActiveProjection = hasCallProj || resolvedResults.some((entry) => entry.resolved.source !== 'raw')
+    const contentHash = hasActiveProjection
+      ? hashContent(
+          `tool-exchange:${serialized}:cproj:${JSON.stringify(
+            resolvedCalls.map((e) => [e.call.callId, e.resolved.source, e.resolved.text]),
+          )}:proj:${JSON.stringify(
+            resolvedResults.map((e) => [e.result.callId, e.resolved.source, e.resolved.text]),
+          )}`,
+        )
+      : rawContentHash
+    const effectiveExchange = hasCallProj
+      ? {
+          ...exchange,
+          calls: resolvedCalls.map(({ call, resolved }) => ({
+            callId: call.callId,
+            name: call.name,
+            arguments: resolved.text,
+          })),
+        }
+      : exchange
+    const assistantReplayHash = computeToolExchangeReplayHash(effectiveExchange)
     let replayState = node.replayState
     let signatureStripped = false
+    let dropReasoningForStrongSignature = false
     if (
       replayState !== undefined
       && node.replayStateContentHash !== undefined
       && node.replayStateContentHash !== assistantReplayHash
-      && node.replayStateContentHash !== contentHash
+      && node.replayStateContentHash !== rawContentHash
     ) {
+      if (hasCallProj && isStrongSignatureReplayState(replayState)) {
+        dropReasoningForStrongSignature = true
+      }
       replayState = undefined
       signatureStripped = true
     }
@@ -869,28 +949,33 @@ function materializeStandaloneLeaf(
       replayState !== undefined && Array.isArray(node.contentBlocks) && node.contentBlocks.length > 0
         ? structuredClone(node.contentBlocks)
         : undefined
+    const effectiveReasoning = dropReasoningForStrongSignature ? undefined : exchange.reasoning
     const assistantMsg: CanonicalMessage = {
       role: 'assistant',
       content: exchange.assistantText ?? '',
-      ...(exchange.reasoning !== undefined ? { reasoning: exchange.reasoning } : {}),
+      ...(effectiveReasoning !== undefined ? { reasoning: effectiveReasoning } : {}),
       ...(replayState !== undefined ? { replayState } : {}),
       ...(validContentBlocks !== undefined ? { contentBlocks: validContentBlocks } : {}),
-      toolCalls: exchange.calls.map((c) => ({ callId: c.callId, name: c.name, arguments: c.arguments })),
+      toolCalls: resolvedCalls.map(({ call, resolved }) => ({
+        callId: call.callId,
+        name: call.name,
+        arguments: resolved.text,
+      })),
       nodeId: node.id,
     }
-    const toolMsgs: CanonicalMessage[] = exchange.results.map((r) => ({
+    const toolMsgs: CanonicalMessage[] = resolvedResults.map(({ result: r, resolved }) => ({
       role: 'tool',
       callId: r.callId,
       name: r.name,
-      content: r.content,
+      content: resolved.text,
       ...(r.isError !== undefined ? { isError: r.isError } : {}),
       nodeId: node.id,
     }))
     const messages = [assistantMsg, ...toolMsgs]
     const tokenSource = [
       exchange.assistantText ?? '',
-      ...exchange.calls.map((c) => `${c.name}:${c.arguments}`),
-      ...exchange.results.map((r) => r.content),
+      ...resolvedCalls.map(({ call, resolved }) => `${call.name}:${resolved.text}`),
+      ...resolvedResults.map(({ resolved }) => resolved.text),
     ].join('\n')
 
     return {
@@ -1116,7 +1201,7 @@ function flushFlattenedLeaves(
         run.push(candidate)
         nextIdx += 1
       }
-      const stepItems = compileStepRun(run)
+      const stepItems = compileStepRun(run, options.projectionOverlay)
       enforceUniqueChainCallIds(stepItems, emittedCallIds)
       outItems.push(...stepItems)
       idx = nextIdx
@@ -1190,9 +1275,17 @@ export function materializeGraph(
       if (msg.role === 'tool') {
         const validToolMeta = getValidToolMeta(msg.nodeId)
         const lookupCallId = msg.originalCallId ?? msg.callId
+        const body = readBodyCached(msg.nodeId)
+        const matchingResult = body?.toolPair?.result.callId === lookupCallId
+          ? body.toolPair.result
+          : body?.toolExchange?.results.find((r) => r.callId === lookupCallId)
+        const isProjected = matchingResult
+          ? resolveToolResultProjection(matchingResult, options.projectionOverlay).source !== 'raw'
+          : false
         const blocks = validToolMeta?.[lookupCallId]?.contentBlocks
         if (
-          Array.isArray(blocks)
+          !isProjected
+          && Array.isArray(blocks)
           && blocks.length > 0
           && hasNonTextBlocks(blocks)
           && extractTextFromBlocks(blocks) === msg.content

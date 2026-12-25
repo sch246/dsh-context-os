@@ -13,7 +13,56 @@ import {
 import { DshContextManager, type DshMessage } from './manager.ts'
 import { normalizeDefaultPinRules, type DefaultPinRule } from './default-pin-rules.ts'
 import { createContextTools } from './tools.ts'
+import {
+  COMPETING_COMPRESSOR_NAMES,
+  detectCompetingCompressors,
+  detectExternalArchiveMarker,
+} from './competing-compressors.ts'
 export type { ContextAnnotation, ContextAskInput, ContextAskResult } from './context-ask.ts'
+export {
+  COMPETING_COMPRESSOR_NAMES,
+  detectCompetingCompressors,
+  detectExternalArchiveMarker,
+} from './competing-compressors.ts'
+export {
+  DEFAULT_INGRESS_PROJECTION_POLICY,
+  buildJsonSkeleton,
+  buildTextOutlineSkeleton,
+  planStepIngressProjections,
+  type IngressProjectionPolicy,
+  type PlannedCallProjection,
+  type PlannedResultProjection,
+  type StepIngressProjectionInput,
+  type StepIngressProjectionPlan,
+} from './ingress-projection.ts'
+export {
+  CompressionRuleStore,
+  DEFAULT_UNIFIED_COMPRESSION_RULES,
+  matchesToolPattern,
+  toIngressProjectionPolicy,
+  type CompressionRuleHistoryEntry,
+  type CompressionRulesPatch,
+  type CustomCompressionRule,
+  type UnifiedCallFoldRules,
+  type UnifiedCompressionRules,
+  type UnifiedL1Rules,
+  type UnifiedL2Rules,
+} from './compression-rules.ts'
+export {
+  CompressionTelemetryLog,
+  type CompressionAuditReport,
+  type CompressionTelemetryEvent,
+  type RuleRegretStats,
+} from './regret-telemetry.ts'
+export {
+  canonicalIdempotentKey,
+  detectSilentMisses,
+  evaluateAndFlushL2Batch,
+  parseReadToolRange,
+  parseShellCommandKey,
+  type L2BatchEvaluation,
+  type PendingL2Candidate,
+} from './l2-projector.ts'
 
 export {
   ContextForbiddenError,
@@ -46,6 +95,7 @@ export {
   type SessionCapabilities,
   type SiblingOption,
   type SummarizeTargetInput,
+  type ToolResultProjectionView,
   type WorkspaceGlobalTreePayload,
   type WorkspaceNodeView,
   type WorkspaceSessionHint,
@@ -82,8 +132,14 @@ export interface PluginConfig extends Partial<Record<InjectionKey, Audience>> {
   deleteSkipsPinned?: boolean
   /** Newly created system messages, user messages and compression groups default to pinned. */
   defaultPinRules?: readonly DefaultPinRule[]
-  /** If true, refuse activation when billion-context is detected in the same profile. Default true. */
+  /** If true, refuse activation when competing context compressors (e.g. dsh-live-compact, penro-loop, billion-context) are active in the same profile. Default true. */
+  refuseWithCompetingCompressors?: boolean
+  /** Backward-compatible alias for `refuseWithCompetingCompressors`. */
   refuseWithBillionContext?: boolean
+  /** Enable L1 automatic ingress archiving for oversized tool outputs (zero-cache-break overlay). Default true. */
+  autoIngressArchive?: boolean
+  /** Enable automatic call-side argument folding for context echo & large write/edit tools (mutually exclusive with output archiving). Default true. */
+  autoCallArgFold?: boolean
 }
 
 const pinKind = z.union([
@@ -121,7 +177,10 @@ export const Config: z<PluginConfig, ResolvedPluginConfig> = z.object({
   deleteSkipsPinned: z.boolean().default(false).description('删除会跳过钉住').volatile(),
   defaultPinRules: z.transform(z.array(z.object({ kind: pinKind })), normalizeDefaultPinRules)
     .default([...normalizeDefaultPinRules(undefined)]).description('新消息和压缩组的默认钉住规则，空列表关闭默认钉住').volatile(),
-  refuseWithBillionContext: z.boolean().default(true).description('检测到 billion-context 时拒绝启用'),
+  refuseWithCompetingCompressors: z.boolean().default(true).description('检测到竞品压缩插件（如 dsh-live-compact / penro-loop / billion-context）时拒绝启用'),
+  refuseWithBillionContext: z.boolean().description('兼容旧配置项：等同于 refuseWithCompetingCompressors'),
+  autoIngressArchive: z.boolean().default(true).description('L1 入站自动归档：超大工具输出自动写入零缓存破坏投影叠加表（原文完整保留，按需回读）'),
+  autoCallArgFold: z.boolean().default(true).description('调用侧参数自折叠：压缩工具去回声与大写入参数折叠（与输出归档严格互斥）'),
 }) as z<PluginConfig, ResolvedPluginConfig>
 
 interface CordisLikeContext {
@@ -527,27 +586,21 @@ function buildRuntimeBridge(
   }
 }
 
-function detectBillionContextConflict(ctx: CordisLikeContext): boolean {
-  const entries = ctx.loader?.entries?.()
-  if (!entries) return false
-  for (const entry of entries) {
-    if (entry.disabled) continue
-    if (entry.name === 'billion-context' || entry.id === 'bili-native') {
-      return true
-    }
-  }
-  return false
-}
-
 export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig | ResolvedPluginConfig = {}): void {
-  const refuseWithBili = rawConfig.refuseWithBillionContext ?? true
-  if (detectBillionContextConflict(ctx)) {
+  const refuseWithCompeting =
+    rawConfig.refuseWithCompetingCompressors
+    ?? rawConfig.refuseWithBillionContext
+    ?? true
+  const competingPlugins = detectCompetingCompressors(ctx.loader?.entries?.())
+  if (competingPlugins.length > 0) {
     const msg =
-      '[dsh-context-os] Detected active "billion-context" in the same profile. '
-      + 'billion-context intercepts wire fetch/WebSocket requests with its own proxy state, which conflicts with mutable ContextOS. '
-      + 'Skipping ContextProvider activation to prevent dual context corruption (remove billion-context from this profile to enable dsh-context-os).'
+      `[dsh-context-os] Detected active competing compressor plugin(s) in the same profile: ${competingPlugins.join(', ')}. `
+      + 'Competing compressors mutate tool outputs before ContextOS or intercept llm.stream / wire requests, which conflicts with mutable ContextOS. '
+      + (refuseWithCompeting
+        ? 'Skipping ContextProvider activation to prevent dual context corruption (disable the conflicting plugin or set refuseWithCompetingCompressors=false to override).'
+        : 'Proceeding because refuseWithCompetingCompressors=false; external archive markers will be flagged to prevent double-archiving.')
     ctx.logger?.warn(msg)
-    if (refuseWithBili) return
+    if (refuseWithCompeting) return
   }
 
   const dshHome = process.env['DSH_HOME'] || join(homedir(), '.dsh')
@@ -577,6 +630,10 @@ export function apply(ctx: CordisLikeContext, rawConfig: PluginConfig | Resolved
   manager.setRuntimeBridge(runtimeBridge)
   manager.setDefaultPinRules(rawConfig.defaultPinRules)
   manager.setDeleteSkipsPinned(rawConfig.deleteSkipsPinned)
+  manager.setIngressProjectionPolicy({
+    ingressArchiveEnabled: rawConfig.autoIngressArchive ?? true,
+    callArgFoldEnabled: rawConfig.autoCallArgFold ?? true,
+  })
   manager.setCompactKeepRecentTurns(rawConfig.compactKeepRecentTurns ?? 2)
   manager.setAutoCompactThresholdTokens(rawConfig.autoCompactThresholdTokens ?? 0)
   manager.compactInstruction = rawConfig.compactInstruction ?? ''

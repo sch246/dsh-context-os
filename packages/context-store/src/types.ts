@@ -36,6 +36,42 @@ export interface ToolCallEntry {
   arguments: string
 }
 
+export interface ToolResultProjection {
+  /** Compact or distilled text projected into the model request while preserving raw result.content. */
+  text: string
+  /** Rule or producer identifier (e.g. 'prune', 'l1-ingress', 'l2-superseded'). */
+  rule?: string
+  /** Policy version that produced this projection. */
+  policyVersion?: string
+  updatedAt?: number
+}
+
+export type AutoProjectionState = 'projected' | 'expanded'
+
+export interface AutoProjectionEntry {
+  /** Content-addressed key derived from callId + raw result.content. */
+  key: string
+  callId: string
+  text: string
+  rule: string
+  policyVersion: string
+  state: AutoProjectionState
+  updatedAt: number
+}
+
+export interface ResolvedToolResultProjection {
+  /** Effective text sent to the model. */
+  text: string
+  /** Active projection source, or 'raw' when unprojected / expanded. */
+  source: 'explicit' | 'overlay' | 'raw'
+  /** Content-addressed overlay key computed from callId + raw result.content. */
+  overlayKey: string
+  rule?: string
+  policyVersion?: string
+  state?: AutoProjectionState
+  updatedAt?: number
+}
+
 export interface ToolResultEntry {
   callId: string
   name: string
@@ -43,6 +79,8 @@ export interface ToolResultEntry {
   isError?: boolean
   /** Marked true when human or agent compacted/pruned the raw output. */
   pruned?: boolean
+  /** Explicit non-destructive model projection; raw `content` and `toolMeta` remain untouched. */
+  projection?: ToolResultProjection
 }
 
 export interface ToolExchangeBody {
@@ -617,7 +655,14 @@ export type ContextOp =
       type: 'tool.rewriteResult'
       nodeId: string
       callId: string
-      content: string
+      /** Replacement raw content when rewriting raw output (optional when using non-destructive `projection`). */
+      content?: string
+      /**
+       * Non-destructive explicit model projection:
+       * - object: sets `result.projection` without overwriting raw `result.content` or stripping `toolMeta`
+       * - null: clears `result.projection` so raw `result.content` is sent to the model again
+       */
+      projection?: ToolResultProjection | null
       isError?: boolean
       pruned?: boolean
       /** Optional placement/owner context for CoW isolation when the tool-exchange/tool-pair node is shared. */

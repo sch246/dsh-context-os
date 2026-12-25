@@ -2921,6 +2921,7 @@ export class SqliteContextBackend implements ContextStorageBackend {
         ...(options.managedOverrides !== undefined ? { managedOverrides: options.managedOverrides } : {}),
         ...(options.allowExternalFileRefs !== undefined ? { allowExternalFileRefs: options.allowExternalFileRefs } : {}),
         ...(options.maxLiveFileBytes !== undefined ? { maxLiveFileBytes: options.maxLiveFileBytes } : {}),
+        ...(options.projectionOverlay !== undefined ? { projectionOverlay: options.projectionOverlay } : {}),
         readNodeBody,
         workspaceRoot: this.dir,
       })

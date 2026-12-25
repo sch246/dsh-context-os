@@ -1,5 +1,6 @@
 import type { CompiledActiveView } from '../active-view.ts'
 import type {
+  AutoProjectionEntry,
   ContextCursor,
   ContextNodeKind,
   ContextNodeMeta,
@@ -98,6 +99,8 @@ export interface MaterializeBackendOptions {
   }
   allowExternalFileRefs?: boolean
   maxLiveFileBytes?: number
+  /** Optional workspace automatic projection overlay applied during materialization. */
+  projectionOverlay?: ReadonlyMap<string, AutoProjectionEntry>
   /**
    * Check active body files for external disk modifications before materializing.
    * Defaults to true so direct Agent `edit` calls on active files are immediately observed

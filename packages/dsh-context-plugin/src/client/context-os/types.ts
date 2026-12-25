@@ -126,6 +126,19 @@ export interface ToolCallView {
   readonly callId: string
   readonly name: string
   readonly arguments: string
+  readonly rawEstimatedTokens?: number
+  readonly projection?: ToolResultProjectionView
+}
+
+export interface ToolResultProjectionView {
+  readonly source: 'explicit' | 'overlay' | 'expanded'
+  readonly text: string
+  readonly overlayKey: string
+  readonly rule?: string
+  readonly policyVersion?: string
+  readonly projectedTokens: number
+  readonly rawTokens: number
+  readonly updatedAt?: number
 }
 
 export interface ToolResultView {
@@ -135,6 +148,9 @@ export interface ToolResultView {
   readonly isError?: boolean
   readonly pruned?: boolean
   readonly estimatedTokens: number
+  readonly rawEstimatedTokens?: number
+  readonly projection?: ToolResultProjectionView
+  readonly externalArchive?: boolean
 }
 
 export interface ToolPairBody {

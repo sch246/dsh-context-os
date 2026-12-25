@@ -1711,6 +1711,45 @@ export function registerContextHttpRoutes(
     return new Response(stream, { headers: { ...NO_STORE_HEADERS, 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' } })
   })
 
+  // POST /api/context-os.projection  toggle automatic projection overlay (expand/project) or clear explicit projection
+  mount('/api/context-os.projection', ['POST'], async (req, url) => {
+    const body = await readJsonBody<WriteGuardPayload & {
+      sessionId?: string
+      nodeId?: string
+      callId?: string
+      side?: 'result' | 'call'
+      action?: 'expand' | 'project' | 'clear-explicit'
+      overlayKey?: string
+      placementId?: string
+      ownerPlacementId?: string
+      childPath?: string[]
+    }>(req)
+    if (!body.sessionId) throw new Error('Missing sessionId')
+    if (!body.callId) throw new Error('Missing callId')
+    if (body.action !== 'expand' && body.action !== 'project' && body.action !== 'clear-explicit') {
+      throw new Error('Invalid projection action: expected expand, project, or clear-explicit')
+    }
+    const denied = await checkWritePermission(manager, runtime, body.sessionId, url, body)
+    if (denied) return denied
+    const res = manager.setToolResultProjectionState({
+      sessionId: body.sessionId,
+      ...(body.nodeId !== undefined ? { nodeId: body.nodeId } : {}),
+      callId: body.callId,
+      ...(body.side === 'call' || body.side === 'result' ? { side: body.side } : {}),
+      action: body.action,
+      ...(body.overlayKey !== undefined ? { overlayKey: body.overlayKey } : {}),
+      ...(body.placementId !== undefined ? { placementId: body.placementId } : {}),
+      ...(body.ownerPlacementId !== undefined ? { ownerPlacementId: body.ownerPlacementId } : {}),
+      ...(body.childPath !== undefined ? { childPath: body.childPath } : {}),
+    })
+    return jsonResponse({
+      ok: true,
+      changed: res.changed,
+      source: res.source,
+      state: manager.getWorkspaceViewState(body.sessionId),
+    })
+  })
+
   // POST /api/context-os.undo
   mount('/api/context-os.undo', ['POST'], async (req, url) => {
     const body = await readJsonBody<WriteGuardPayload & { sessionId?: string }>(req)
@@ -1910,6 +1949,48 @@ export function registerContextHttpRoutes(
       ...(limit !== undefined ? { limit } : {}),
     })
     return jsonResponse(res.data)
+  })
+
+  // GET/POST /api/context-os.compression-rules  read, update, or revert unified L1/call-fold/L2 adaptive rule table
+  mount('/api/context-os.compression-rules', ['GET', 'POST'], async (req) => {
+    if (req.method === 'GET') {
+      return jsonResponse({ ok: true, rules: manager.getCompressionRules() })
+    }
+    const body = await readJsonBody<{
+      action?: 'update' | 'revert'
+      revertVersion?: number
+      l1?: Record<string, unknown>
+      callFold?: Record<string, unknown>
+      l2?: Record<string, unknown>
+      upsertCustomRules?: unknown[]
+      removeCustomRuleIds?: string[]
+      actor?: string
+      reason?: string
+    }>(req)
+    if (body.action === 'revert') {
+      if (typeof body.revertVersion !== 'number') {
+        throw new Error('revert requires numeric revertVersion')
+      }
+      const rules = manager.revertCompressionRules(body.revertVersion, body.actor ?? 'http', body.reason)
+      return jsonResponse({ ok: true, rules })
+    }
+    const rules = manager.updateCompressionRules({
+      ...(body.l1 !== undefined ? { l1: body.l1 as never } : {}),
+      ...(body.callFold !== undefined ? { callFold: body.callFold as never } : {}),
+      ...(body.l2 !== undefined ? { l2: body.l2 as never } : {}),
+      ...(body.upsertCustomRules !== undefined ? { upsertCustomRules: body.upsertCustomRules as never } : {}),
+      ...(body.removeCustomRuleIds !== undefined ? { removeCustomRuleIds: body.removeCustomRuleIds } : {}),
+      ...(body.actor !== undefined ? { actor: body.actor } : {}),
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+    })
+    return jsonResponse({ ok: true, rules })
+  })
+
+  // GET /api/context-os.compression-audit  regret telemetry + L2 batch-flush completeness digest
+  mount('/api/context-os.compression-audit', ['GET'], (_req, url) => {
+    const rawHours = url.searchParams.get('windowHours')
+    const windowHours = rawHours !== null && Number.isFinite(Number(rawHours)) ? Number(rawHours) : 24
+    return jsonResponse({ ok: true, audit: manager.getCompressionAuditReport(windowHours) })
   })
 
   return () => {

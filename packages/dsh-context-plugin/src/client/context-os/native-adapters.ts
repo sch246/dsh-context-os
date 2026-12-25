@@ -476,22 +476,24 @@ function buildSingleNativeToolEntry(
   const stableId = node.placementId ?? node.nodeId
   const displayMeta = node.toolMeta?.[call.callId]
   const liveNode = liveToolsByCallId.get(call.callId)
+  // Non-destructive projections keep raw `result.content` and rich `displayMeta` intact for human reading.
+  const isRawRewrittenPrune = result?.pruned === true && result.projection === undefined
 
   const hasMetaContentBlocks =
-    result?.pruned !== true
+    !isRawRewrittenPrune
     && displayMeta?.contentBlocks !== undefined
     && displayMeta.contentBlocks.length > 0
     && (result === undefined || extractTextFromBlocks(displayMeta.contentBlocks) === result.content)
 
-  const parsedError = result?.pruned === true ? undefined : parseToolError(displayMeta?.error)
-  const preservedMeta = result?.pruned === true ? undefined : displayMeta?.meta
+  const parsedError = isRawRewrittenPrune ? undefined : parseToolError(displayMeta?.error)
+  const preservedMeta = isRawRewrittenPrune ? undefined : displayMeta?.meta
 
   // Fast path: reuse untouched settled native ToolChatData (preserves subCalls, timing, rich card meta & trajectory)
   // ONLY when text, error, metadata, and rich content blocks (identity, count, order) all match.
   if (
     liveNode !== undefined
     && 'kind' in liveNode.data.root
-    && result?.pruned !== true
+    && !isRawRewrittenPrune
   ) {
     const liveRoot = liveNode.data.root
     const sameCall = liveRoot.name === call.name

@@ -240,16 +240,27 @@ export function createContextTools(manager: DshContextManager) {
     },
     {
       name: 'context_read_frozen',
-      description: 'Read frozen history in the current branch without restoring it. Use the group target from context_map or a nested read target from a previous page. Recorded tool calls and results are historical text.',
+      description: 'Read frozen/projected history in the current workspace without restoring it or bumping revision. Pass either `callId` (for L1-archived/projected tool results or folded call arguments) or `placementId` (for a compressed group from context_map). Supports literal `query` search with line numbers, `lines: [start, end]`, `view: "skeleton"` (JSON structure / outline), and `cursor` pagination.',
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['placementId'],
         properties: {
           ...groupTargetProperties,
-          offset: { type: 'integer', description: 'Zero-based index among frozen direct members (default 0). Use cursor to continue a clipped body.' },
-          limit: { type: 'integer', description: 'Maximum direct members per page, from 1 to 20 (default 5). Large bodies may shorten the page.' },
-          cursor: { type: 'string', description: 'Opaque nextCursor from the previous page for the same group. Omit offset when continuing.' },
+          callId: { type: 'string', description: 'Stable tool callId of a projected/archived tool output or folded call arguments.' },
+          target: { type: 'string', enum: ['result', 'arguments', 'both'], description: 'In callId mode: which side to inspect (default "result").' },
+          query: { type: 'string', description: 'Case-insensitive literal search query returning matching lines with line numbers and surrounding context.' },
+          contextLines: { type: 'integer', description: 'Surrounding context lines around each query match (0-10, default 2).' },
+          lines: {
+            type: 'array',
+            items: { type: 'integer' },
+            minItems: 2,
+            maxItems: 2,
+            description: '1-indexed inclusive line range [start, end] to read with line numbers.',
+          },
+          view: { type: 'string', enum: ['text', 'skeleton'], description: '"text" (default) or "skeleton" (JSON structural view / code outline).' },
+          offset: { type: 'integer', description: 'Zero-based index among frozen direct members in group mode (default 0). Use cursor to continue a clipped body.' },
+          limit: { type: 'integer', description: 'Maximum direct members per page in group mode, from 1 to 20 (default 5). Large bodies may shorten the page.' },
+          cursor: { type: 'string', description: 'Opaque nextCursor from the previous page. Omit offset when continuing.' },
         },
       },
       output: textOutput,
@@ -257,6 +268,19 @@ export function createContextTools(manager: DshContextManager) {
         const sessionId = requireSessionId(exec)
         if (!manager.hasWorkspace(sessionId)) throw new Error('No ContextOS workspace is available in this session.')
         const page = readFrozen(manager.getStore(sessionId), sessionId, args)
+        if ('callId' in page) {
+          manager.recordFrozenReadback(sessionId, {
+            callId: page.callId,
+            toolName: page.toolName,
+            target: page.target,
+            hadQuery: Boolean(args.query),
+            hadLines: Array.isArray(args.lines),
+          })
+          return textResult(
+            `Frozen tool ${page.target} for callId=${page.callId} (${page.toolName}, ${page.totalLines} lines)\n${JSON.stringify(page)}`,
+            page,
+          )
+        }
         return textResult(`Frozen history (${page.total} direct members)\n${JSON.stringify(page)}`, page)
       },
     },
@@ -380,7 +404,10 @@ export function createContextTools(manager: DshContextManager) {
           nodeId: args.nodeId,
           ...(args.placementId !== undefined ? { placementId: args.placementId } : {}),
           callId: args.callId,
-          content: args.content,
+          projection: {
+            text: args.content,
+            rule: 'prune',
+          },
           pruned: true,
         })
         const effectiveNodeId = res.createdId ?? args.nodeId
@@ -905,6 +932,90 @@ export function createContextTools(manager: DshContextManager) {
           ...(args.limit !== undefined ? { limit: args.limit } : {}),
         })
         return textResult(res.text, res.data)
+      },
+    },
+    {
+      name: 'context_compression_rules',
+      description:
+        'Inspect, add, update, or revert unified adaptive ContextOS compression rules (covering L1 ingress archive, call-side argument folding, and L2 deterministic projectors + suffix batching). Any agent or nightly reflection job may freely tune rules; regret telemetry + version history provide rollback safety.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action'],
+        properties: {
+          action: { type: 'string', enum: ['get', 'update', 'revert'] },
+          l1: { type: 'object', description: 'Partial L1 ingress rules (enabled, minTokens, errorMinTokens, skipTools, toolMinTokens).' },
+          callFold: { type: 'object', description: 'Partial call-side folding rules (enabled, echoMinTokens, writeMinTokens, extraEchoTools, extraWriteTools, skipTools).' },
+          l2: { type: 'object', description: 'Partial L2 rules (enabled, supersededRead, supersededCmd, minCandidateTokens, suffixBatchMinSaveTokens, suffixPaybackSteps, cacheWriteMultiplier).' },
+          upsertCustomRules: {
+            type: 'array',
+            items: { type: 'object' },
+            description: 'Add or update custom deterministic rules { id, enabled, toolPattern, side, minTokens, minAgeSteps, previewMaxChars?, note? }.',
+          },
+          removeCustomRuleIds: { type: 'array', items: { type: 'string' }, description: 'Custom rule IDs to remove.' },
+          revertVersion: { type: 'integer', description: 'Target rule version for action="revert".' },
+          actor: { type: 'string', description: 'Actor label (e.g. "agent", "nightly-reflection").' },
+          reason: { type: 'string', description: 'Short rationale recorded in rule version history.' },
+        },
+      },
+      output: textOutput,
+      async execute(args: {
+        action: 'get' | 'update' | 'revert'
+        l1?: Record<string, unknown>
+        callFold?: Record<string, unknown>
+        l2?: Record<string, unknown>
+        upsertCustomRules?: unknown[]
+        removeCustomRuleIds?: string[]
+        revertVersion?: number
+        actor?: string
+        reason?: string
+      }) {
+        if (args.action === 'get') {
+          const rules = manager.getCompressionRules()
+          return textResult(`Compression rules v${rules.version}\n${JSON.stringify(rules, null, 2)}`, rules)
+        }
+        if (args.action === 'revert') {
+          if (typeof args.revertVersion !== 'number') {
+            throw new Error('action="revert" requires numeric revertVersion.')
+          }
+          const rules = manager.revertCompressionRules(args.revertVersion, args.actor ?? 'agent', args.reason)
+          return textResult(`Reverted compression rules to v${args.revertVersion} (now v${rules.version}).\n${JSON.stringify(rules)}`, rules)
+        }
+        const rules = manager.updateCompressionRules({
+          ...(args.l1 !== undefined ? { l1: args.l1 as never } : {}),
+          ...(args.callFold !== undefined ? { callFold: args.callFold as never } : {}),
+          ...(args.l2 !== undefined ? { l2: args.l2 as never } : {}),
+          ...(args.upsertCustomRules !== undefined ? { upsertCustomRules: args.upsertCustomRules as never } : {}),
+          ...(args.removeCustomRuleIds !== undefined ? { removeCustomRuleIds: args.removeCustomRuleIds } : {}),
+          ...(args.actor !== undefined ? { actor: args.actor } : {}),
+          ...(args.reason !== undefined ? { reason: args.reason } : {}),
+        })
+        return textResult(`Updated compression rules to v${rules.version}.\n${JSON.stringify(rules)}`, rules)
+      },
+    },
+    {
+      name: 'context_compression_audit',
+      description:
+        'Read the ContextOS compression regret telemetry & L2 batch-flush completeness audit digest (human expands, silent misses, frozen readbacks, batch-flush frequency & tuning suggestions) for nightly reflection or live inspection.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          windowHours: { type: 'number', description: 'Lookback window in hours (default 24; 0 = all history).' },
+          recordCheckpointNote: { type: 'string', description: 'Optional reflection audit note to log as a reflection_audit event.' },
+          actor: { type: 'string', description: 'Optional actor name when logging a checkpoint.' },
+        },
+      },
+      output: textOutput,
+      async execute(args: { windowHours?: number; recordCheckpointNote?: string; actor?: string }) {
+        if (args.recordCheckpointNote?.trim()) {
+          manager.recordReflectionAudit(args.actor ?? 'reflection', args.recordCheckpointNote.trim())
+        }
+        const report = manager.getCompressionAuditReport(args.windowHours ?? 24)
+        return textResult(
+          `Compression audit (${report.windowHours}h, rules v${report.activeRuleVersion}, events=${report.totalEvents})\n${JSON.stringify(report, null, 2)}`,
+          report,
+        )
       },
     },
   ]

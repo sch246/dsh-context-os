@@ -43,6 +43,8 @@ import type {
 import type { ChatNodeStore, UserMessageNode } from './host-kit.tsx'
 import { useHostKit } from './host-kit.tsx'
 import { useMessagePreview } from './CollapsibleUserBubble.tsx'
+import { setToolResultProjection } from './api.ts'
+import type { ToolResultProjectionView, ToolResultView } from './types.ts'
 import {
   ActionMatrix2x2,
   BlockEditor,
@@ -988,6 +990,161 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
   const handleCopyBlock = useCallback(() => {
     onCopyNodes([node.nodeId])
   }, [node.nodeId, onCopyNodes])
+
+  const [projectionBusyCallId, setProjectionBusyCallId] = useState<string | null>(null)
+  const formatCompactTokens = (tokens: number): string =>
+    tokens >= 1000 ? `${(tokens / 1000).toFixed(tokens >= 10000 ? 0 : 1)}k` : String(tokens)
+  const renderToolProjectionIndicator = (
+    result: ToolResultView | undefined,
+    call?: { readonly callId: string; readonly projection?: ToolResultProjectionView | undefined } | undefined,
+  ): ReactNode => {
+    if (result?.externalArchive) {
+      return (
+        <Tooltip label="此条输出已由外部压缩插件归档（原文位于外部 vault，不在 ContextOS 原文库内）" side="bottom">
+          <span
+            className={`${css.projectionPill} ${css.projectionPillExternal}`}
+            data-testid={`tool-external-archive-${result.callId}`}
+          >
+            外部归档
+          </span>
+        </Tooltip>
+      )
+    }
+    const resultProj = result?.projection
+    if (result && resultProj) {
+      const isPending = projectionBusyCallId === result.callId
+      const previewSnippet = resultProj.text.length > 180 ? `${resultProj.text.slice(0, 180)}…` : resultProj.text
+      if (resultProj.source === 'overlay' || resultProj.source === 'explicit') {
+        const ruleTag = resultProj.rule ? ` [${resultProj.rule}]` : ''
+        const tip = `模型当前收到精简投影${ruleTag}（约 ${formatCompactTokens(resultProj.projectedTokens)} / 原文 ${formatCompactTokens(resultProj.rawTokens)} tok），展开卡片仍看完整原文。\n点击放回模型上下文：\n${previewSnippet}`
+        return (
+          <Tooltip label={tip} side="bottom">
+            <button
+              type="button"
+              className={css.projectionPill}
+              data-testid={`tool-projection-pill-${result.callId}`}
+              disabled={!editable || busy || isPending}
+              onClick={() => {
+                if (!editable || busy || isPending) return
+                setProjectionBusyCallId(result.callId)
+                void setToolResultProjection({
+                  sessionId,
+                  nodeId: node.nodeId,
+                  callId: result.callId,
+                  side: 'result',
+                  action: 'expand',
+                  overlayKey: resultProj.overlayKey,
+                  placementId: node.placementId,
+                  ownerPlacementId,
+                  childPath,
+                }).finally(() => setProjectionBusyCallId(null))
+              }}
+            >
+              模型见 {formatCompactTokens(resultProj.projectedTokens)}t
+            </button>
+          </Tooltip>
+        )
+      }
+      if (resultProj.source === 'expanded') {
+        const tip = `已放回完整原文进模型上下文（原自动精简为 ${formatCompactTokens(resultProj.projectedTokens)}t）；点击恢复自动精简`
+        return (
+          <Tooltip label={tip} side="bottom">
+            <button
+              type="button"
+              className={`${css.projectionPill} ${css.projectionPillExpanded}`}
+              data-testid={`tool-projection-pill-${result.callId}`}
+              disabled={!editable || busy || isPending}
+              onClick={() => {
+                if (!editable || busy || isPending) return
+                setProjectionBusyCallId(result.callId)
+                void setToolResultProjection({
+                  sessionId,
+                  nodeId: node.nodeId,
+                  callId: result.callId,
+                  side: 'result',
+                  action: 'project',
+                  overlayKey: resultProj.overlayKey,
+                  placementId: node.placementId,
+                  ownerPlacementId,
+                  childPath,
+                }).finally(() => setProjectionBusyCallId(null))
+              }}
+            >
+              已放回
+            </button>
+          </Tooltip>
+        )
+      }
+    }
+    const callProj = call?.projection
+    if (call && callProj) {
+      const busyKey = `call:${call.callId}`
+      const isPending = projectionBusyCallId === busyKey
+      const previewSnippet = callProj.text.length > 180 ? `${callProj.text.slice(0, 180)}…` : callProj.text
+      if (callProj.source === 'overlay') {
+        const ruleTag = callProj.rule ? ` [${callProj.rule}]` : ''
+        const tip = `调用侧入参已折叠${ruleTag}（约 ${formatCompactTokens(callProj.projectedTokens)} / 原入参 ${formatCompactTokens(callProj.rawTokens)} tok），展开卡片仍看完整入参。\n点击放回完整入参进上下文：\n${previewSnippet}`
+        return (
+          <Tooltip label={tip} side="bottom">
+            <button
+              type="button"
+              className={css.projectionPill}
+              data-testid={`tool-call-projection-pill-${call.callId}`}
+              disabled={!editable || busy || isPending}
+              onClick={() => {
+                if (!editable || busy || isPending) return
+                setProjectionBusyCallId(busyKey)
+                void setToolResultProjection({
+                  sessionId,
+                  nodeId: node.nodeId,
+                  callId: call.callId,
+                  side: 'call',
+                  action: 'expand',
+                  overlayKey: callProj.overlayKey,
+                  placementId: node.placementId,
+                  ownerPlacementId,
+                  childPath,
+                }).finally(() => setProjectionBusyCallId(null))
+              }}
+            >
+              入参见 {formatCompactTokens(callProj.projectedTokens)}t
+            </button>
+          </Tooltip>
+        )
+      }
+      if (callProj.source === 'expanded') {
+        const tip = `已放回完整调用入参进模型上下文（原折叠为 ${formatCompactTokens(callProj.projectedTokens)}t）；点击恢复折叠`
+        return (
+          <Tooltip label={tip} side="bottom">
+            <button
+              type="button"
+              className={`${css.projectionPill} ${css.projectionPillExpanded}`}
+              data-testid={`tool-call-projection-pill-${call.callId}`}
+              disabled={!editable || busy || isPending}
+              onClick={() => {
+                if (!editable || busy || isPending) return
+                setProjectionBusyCallId(busyKey)
+                void setToolResultProjection({
+                  sessionId,
+                  nodeId: node.nodeId,
+                  callId: call.callId,
+                  side: 'call',
+                  action: 'project',
+                  overlayKey: callProj.overlayKey,
+                  placementId: node.placementId,
+                  ownerPlacementId,
+                  childPath,
+                }).finally(() => setProjectionBusyCallId(null))
+              }}
+            >
+              入参已放回
+            </button>
+          </Tooltip>
+        )
+      }
+    }
+    return null
+  }
 
   const handleDragStart = useCallback((e: DragEvent<HTMLElement>) => {
     if (!canDragBlock) {
@@ -1947,6 +2104,7 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
             )}
           </div>
           <div className={css.compactRowRight} data-text-interaction-exclude="" onClick={(e) => e.stopPropagation()}>
+            {renderToolProjectionIndicator(node.body.toolPair?.result, node.body.toolPair?.call)}
             {renderFragmentActionCluster('编辑工具')}
           </div>
         </div>
@@ -2049,6 +2207,10 @@ export const ContextBlock = memo(function ContextBlock(props: ContextBlockProps)
                       />
                     </div>
                     <div className={css.compactRowRight} data-text-interaction-exclude="" onClick={(e) => e.stopPropagation()}>
+                      {renderToolProjectionIndicator(
+                        node.body.toolExchange?.results.find((r) => r.callId === entry.callId),
+                        node.body.toolExchange?.calls.find((c) => c.callId === entry.callId),
+                      )}
                       {idx === 0 ? (
                         renderFragmentActionCluster('编辑工具', () => openEditorWithFocus({ section: 'call', callId: entry.callId }))
                       ) : canEditLocal ? (
