@@ -11,6 +11,12 @@ import {
   resolveDescriptorNode,
   stabilizeViewportOverlay,
 } from './viewport-overlay.js'
+import {
+  chatSnapshotPlacementsSignature,
+  mergeChatSnapshotTailPlacements,
+  projectChatSnapshotPlacements,
+  subscribeSessionChatSnapshot,
+} from './chat-snapshot-live.js'
 
 const PLUGIN_ID = '@local/dsh-workspace-node-tree'
 const TAB_KIND = 'workspace-node-tree'
@@ -3725,14 +3731,25 @@ function computeTidyTreeLayout(
           continue
         }
 
-        const hasVisibleSpawn = Boolean(spawnPid && acc.stepIndexById.has(spawnPid))
+        const resolveVisibleStepId = (pid, role) => {
+          if (!pid) return null
+          if (acc.stepIndexById.has(pid)) return pid
+          const kids = acc.expandedChildrenByOwnerPid.get(pid)
+          if (kids && kids.length > 0) {
+            return role === 'return' ? kids[0] : kids[kids.length - 1]
+          }
+          return null
+        }
+        const resolvedSpawnStepId = resolveVisibleStepId(spawnPid, 'spawn')
+        const hasVisibleSpawn = Boolean(resolvedSpawnStepId)
         let validReturnPid = null
         if (!isSessRunning(ch)) {
           const retPid = returnRes?.placementId ? String(returnRes.placementId) : null
-          if (retPid && retPid !== spawnPid && acc.stepIndexById.has(retPid)) {
-            const retStepIdx = acc.stepIndexById.get(retPid)
-            const spStepIdx = hasVisibleSpawn ? acc.stepIndexById.get(spawnPid) : -1
-            if (retStepIdx > spStepIdx) validReturnPid = retPid
+          const resolvedRetStepId = resolveVisibleStepId(retPid, 'return')
+          if (resolvedRetStepId && retPid !== spawnPid && resolvedRetStepId !== resolvedSpawnStepId) {
+            const retStepIdx = acc.stepIndexById.get(resolvedRetStepId)
+            const spStepIdx = hasVisibleSpawn ? acc.stepIndexById.get(resolvedSpawnStepId) : -1
+            if (retStepIdx > spStepIdx) validReturnPid = resolvedRetStepId
           }
         }
 
@@ -3744,7 +3761,7 @@ function computeTidyTreeLayout(
             spawnRes,
             returnRes,
             spawnParentLaneId: s.id,
-            spawnParentStepId: hasVisibleSpawn ? spawnPid : null,
+            spawnParentStepId: resolvedSpawnStepId,
             spawnOriginOffset: hasVisibleSpawn ? 0 : railAnchorBeforeEndOffset,
             spawnClippedBefore,
             returnParentLaneId: validReturnPid ? s.id : null,
@@ -3975,6 +3992,16 @@ function computeTidyTreeLayout(
       const hasMultiChildOrSpan = kids.length > 0 || (lane.commsPerPid.get(pid) || 0) > 1 || span > 20
       if (span <= 0 || !hasMultiChildOrSpan) {
         return { stepId: pid, side: dir === 'out' ? 'end' : 'start', offsetInStep: dir === 'out' ? span : 0 }
+      }
+      // For incoming messages (`dir === 'in'`), only bind to an interior port when the message
+      // genuinely arrived mid-execution strictly inside [startMs, endMs] (e.g. a correction arriving
+      // partway through a long multi-step tool container). If it arrived at/before startMs (triggering
+      // the container), bind cleanly to `side: 'start'` so the container box shifts with the arrow!
+      if (dir === 'in') {
+        const hasInteriorWindow = rawTs > 1e11 && startMs > 1e11 && endMs > startMs && rawTs > startMs + 500 && rawTs < endMs
+        if (!hasInteriorWindow) {
+          return { stepId: pid, side: 'start', offsetInStep: 0 }
+        }
       }
 
       let matchedKidIdx = -1
@@ -4263,10 +4290,33 @@ function computeTidyTreeLayout(
       )
       if (!fromPortSpec || !toPortSpec) continue
 
+      // Skip a child's initial turn-0/1 spawn assignment relay from its direct spawn parent
+      // when the parent has no separate outgoing `send_message` — the orange spawn arrow already
+      // represents this link, and duplicating it as a purple comm edge causes crooked spawn-jog
+      // arrows and phantom right-shifted gaps when ACP replays initial prompts later.
+      const isInitialChildSpawnRelay =
+        !senderEv &&
+        senderLane.laneId === receiverLane.spawnParentLaneId &&
+        receiverLane.order.length > 0 &&
+        toPortSpec.stepId === receiverLane.order[0] &&
+        Number(receiverEv?.turn || 0) <= 1
+      if (isInitialChildSpawnRelay) continue
+
+      // If a real parent->child message originates from the exact same collapsed container that
+      // spawned the child, align its outgoing port to the container's 'end' edge (matching LS(child))
+      // so the arrow drops cleanly instead of jogging horizontally across the spawn boundary.
+      const finalFromPortSpec =
+        senderLane.laneId === receiverLane.spawnParentLaneId &&
+        fromPortSpec.stepId &&
+        fromPortSpec.stepId === receiverLane.spawnParentStepId &&
+        fromPortSpec.side === 'interior'
+          ? { stepId: fromPortSpec.stepId, side: 'end', offsetInStep: senderLane.spanById.get(fromPortSpec.stepId) || 0 }
+          : fromPortSpec
+
       const fromPortId = `gp_out_${portSeq}`
       const toPortId = `gp_in_${portSeq}`
       portSeq++
-      senderLane.ports.push({ portId: fromPortId, ...fromPortSpec })
+      senderLane.ports.push({ portId: fromPortId, ...finalFromPortSpec })
       receiverLane.ports.push({ portId: toPortId, ...toPortSpec })
 
       const isPeer = !senderIsAnc && !receiverIsAnc
@@ -4906,6 +4956,8 @@ function computeTidyTreeLayout(
 
         const parentAtoms = []
         const atomByPid = new Map()
+        const firstAtomByOwnerPid = new Map()
+        const lastAtomByOwnerPid = new Map()
         let railAnchorBefore = null
         let railAnchorAfter = null
         for (let i = nodesBeforeRail; i < flatNodes.length; i++) {
@@ -4918,6 +4970,11 @@ function computeTidyTreeLayout(
             parentAtoms.push(fn)
             const pid = fn.placementId || fn.ownerPlacementId || (fn.placement ? resolvePlacementId(fn.placement) : '')
             if (pid && !atomByPid.has(String(pid))) atomByPid.set(String(pid), fn)
+            if (fn.kind === 'container-child' && fn.ownerPlacementId) {
+              const opid = String(fn.ownerPlacementId)
+              if (!firstAtomByOwnerPid.has(opid)) firstAtomByOwnerPid.set(opid, fn)
+              lastAtomByOwnerPid.set(opid, fn)
+            }
           }
         }
 
@@ -4986,8 +5043,9 @@ function computeTidyTreeLayout(
             const baseRailStartX = railAnchorBefore
               ? Math.round(railAnchorBefore.x + railAnchorBefore.w / 2 + itemGap)
               : ctxStartX
-            const spawnAtom = spawnPid ? (atomByPid.get(spawnPid) || null) : null
-            const returnAtom = returnRes?.placementId ? (atomByPid.get(String(returnRes.placementId)) || null) : null
+            const spawnAtom = spawnPid ? (atomByPid.get(spawnPid) || lastAtomByOwnerPid.get(spawnPid) || null) : null
+            const retPidStr = returnRes?.placementId ? String(returnRes.placementId) : null
+            const returnAtom = retPidStr ? (atomByPid.get(retPidStr) || firstAtomByOwnerPid.get(retPidStr) || null) : null
             // Orange dashed spawn line sits at the END (right edge) of spawnAtom -> seamless horizontal handoff!
             const anchorX = spawnAtom
               ? Math.round(spawnAtom.x + spawnAtom.w / 2)
@@ -5459,6 +5517,8 @@ function computeTidyTreeLayout(
 
         const parentAtoms = []
         const atomByPid = new Map()
+        const firstAtomByOwnerPid = new Map()
+        const lastAtomByOwnerPid = new Map()
         let railAnchorBefore = null
         let railAnchorAfter = null
         for (let i = nodesBeforeRail; i < flatNodes.length; i++) {
@@ -5471,6 +5531,11 @@ function computeTidyTreeLayout(
             parentAtoms.push(fn)
             const pid = fn.placementId || fn.ownerPlacementId || (fn.placement ? resolvePlacementId(fn.placement) : '')
             if (pid && !atomByPid.has(String(pid))) atomByPid.set(String(pid), fn)
+            if (fn.kind === 'container-child' && fn.ownerPlacementId) {
+              const opid = String(fn.ownerPlacementId)
+              if (!firstAtomByOwnerPid.has(opid)) firstAtomByOwnerPid.set(opid, fn)
+              lastAtomByOwnerPid.set(opid, fn)
+            }
           }
         }
 
@@ -5537,8 +5602,9 @@ function computeTidyTreeLayout(
             const baseRailStartY = railAnchorBefore
               ? Math.round(railAnchorBefore.y + railAnchorBefore.h / 2 + itemGap)
               : ctxStartY
-            const spawnAtom = spawnPid ? (atomByPid.get(spawnPid) || null) : null
-            const returnAtom = returnRes?.placementId ? (atomByPid.get(String(returnRes.placementId)) || null) : null
+            const spawnAtom = spawnPid ? (atomByPid.get(spawnPid) || lastAtomByOwnerPid.get(spawnPid) || null) : null
+            const retPidStr = returnRes?.placementId ? String(returnRes.placementId) : null
+            const returnAtom = retPidStr ? (atomByPid.get(retPidStr) || firstAtomByOwnerPid.get(retPidStr) || null) : null
             const anchorY = spawnAtom
               ? Math.round(spawnAtom.y + spawnAtom.h / 2)
               : (spawnClippedBefore ? baseRailStartY : Math.max(ctxStartY, railMinY))
@@ -6583,14 +6649,20 @@ function mergeDomLiveTailPlacements(existing, domLivePlacements, sessionId) {
   }
 
   const knownPids = new Set(existingPlacements.map((p) => resolvePlacementId(p)).filter(Boolean))
+  const knownNodeIds = new Set()
   const knownTurns = new Set()
   const knownAssistantTurns = new Set()
+  const knownProcessTurns = new Set()
   let maxKnownTurn = -Infinity
   for (const p of existingPlacements) {
-    if (p && p.turn != null && Number.isFinite(Number(p.turn))) {
+    if (!p) continue
+    if (p.nodeId) knownNodeIds.add(String(p.nodeId))
+    if (p.messageId) knownNodeIds.add(String(p.messageId))
+    if (p.turn != null && Number.isFinite(Number(p.turn))) {
       const t = Number(p.turn)
       knownTurns.add(t)
       if (p.kind === 'assistant') knownAssistantTurns.add(t)
+      else if (p.kind !== 'user' && p.kind !== 'system') knownProcessTurns.add(t)
       if (t > maxKnownTurn) maxKnownTurn = t
     }
   }
@@ -6601,7 +6673,11 @@ function mergeDomLiveTailPlacements(existing, domLivePlacements, sessionId) {
     if (!dp) continue
     const pid = resolvePlacementId(dp)
     const dpTurn = dp.turn != null && Number.isFinite(Number(dp.turn)) ? Number(dp.turn) : null
-    if ((pid && !pid.startsWith('dom_') && knownPids.has(pid)) || (dpTurn !== null && knownTurns.has(dpTurn))) {
+    if (
+      (pid && !pid.startsWith('dom_') && knownPids.has(pid)) ||
+      (dp.messageId && knownNodeIds.has(String(dp.messageId))) ||
+      (dpTurn !== null && knownTurns.has(dpTurn) && dp.kind === 'user')
+    ) {
       lastKnownDomIdx = idx
     }
   }
@@ -6613,6 +6689,7 @@ function mergeDomLiveTailPlacements(existing, domLivePlacements, sessionId) {
     if (!dp || isEmptyLiveStatusShell(dp)) continue
     const pid = resolvePlacementId(dp)
     if (pid && !pid.startsWith('dom_') && knownPids.has(pid)) continue
+    if (dp.messageId && knownNodeIds.has(String(dp.messageId))) continue
     const dpTurn = dp.turn != null && Number.isFinite(Number(dp.turn)) ? Number(dp.turn) : null
     if (dpTurn !== null) {
       const isStreamingCurrentTurnAssistant =
@@ -6620,7 +6697,14 @@ function mergeDomLiveTailPlacements(existing, domLivePlacements, sessionId) {
         dpTurn === maxKnownTurn &&
         dp.kind === 'assistant' &&
         !knownAssistantTurns.has(dpTurn)
-      if (!isStreamingCurrentTurnAssistant) {
+      const isStreamingCurrentTurnProcess =
+        Number.isFinite(maxKnownTurn) &&
+        dpTurn === maxKnownTurn &&
+        dp.kind !== 'user' &&
+        dp.kind !== 'system' &&
+        dp.kind !== 'assistant' &&
+        (!knownProcessTurns.has(dpTurn) || (dp.messageId && !knownNodeIds.has(String(dp.messageId))))
+      if (!isStreamingCurrentTurnAssistant && !isStreamingCurrentTurnProcess) {
         if (knownTurns.has(dpTurn)) continue
         // NEVER append historical turns (turn < maxKnownTurn) to the end of an existing timeline!
         if (Number.isFinite(maxKnownTurn) && dpTurn <= maxKnownTurn) continue
@@ -6673,9 +6757,10 @@ function normalizeDomRole(raw) {
   const k = String(raw || '').trim().toLowerCase()
   if (!k) return ''
   if (k === 'user' || k === 'human' || k === 'prompt' || k === 'me' || k === 'self' || k === 'steering') return 'user'
-  if (k === 'assistant' || k === 'model' || k === 'ai' || k === 'bot' || k === 'agent' || k === 'response') return 'assistant'
+  if (k === 'assistant' || k === 'assistant-step' || k === 'model' || k === 'ai' || k === 'bot' || k === 'agent' || k === 'response') return 'assistant'
   if (k === 'system' || k === 'runtime-context' || k === 'developer') return 'system'
   if (k === 'turn-process' || k === 'auto-group') return 'auto-group'
+  if (k === 'reasoning' || k === 'thinking') return 'thinking'
   if (
     k === 'tool' ||
     k === 'tool-pair' ||
@@ -6683,8 +6768,6 @@ function normalizeDomRole(raw) {
     k === 'tool-result' ||
     k === 'tool-exchange' ||
     k === 'function' ||
-    k === 'reasoning' ||
-    k === 'thinking' ||
     k === 'process'
   ) {
     return 'tool-pair'
@@ -6699,13 +6782,19 @@ function readRoleAttrs(el) {
   if (!el || typeof el.getAttribute !== 'function') return ''
   // 1. DSH native ui-chat attributes (highest accuracy!)
   const flowKind = String(el.getAttribute('data-chat-flow-kind') || '').trim().toLowerCase()
+  const groupPart = String(el.getAttribute('data-chat-group-part') || '').trim().toLowerCase()
   if (flowKind === 'user' || flowKind === 'steering') return 'user'
   if (flowKind === 'turn-process') return 'auto-group'
+  if (flowKind === 'assistant-step') {
+    if (groupPart === 'reasoning') return 'thinking'
+    return 'assistant'
+  }
+  if (flowKind === 'tool-call') return 'tool-pair'
   if (typeof el.hasAttribute === 'function' && el.hasAttribute('data-chat-group-key')) return 'auto-group'
 
-  const groupPart = String(el.getAttribute('data-chat-group-part') || '').trim().toLowerCase()
   if (groupPart === 'response') return 'assistant'
-  if (groupPart === 'reasoning' || groupPart === 'process' || groupPart === 'tool') return 'tool-pair'
+  if (groupPart === 'reasoning') return 'thinking'
+  if (groupPart === 'process' || groupPart === 'tool') return 'tool-pair'
 
   if (
     (typeof el.hasAttribute === 'function' && el.hasAttribute('data-chat-call-id')) ||
@@ -6905,7 +6994,32 @@ function scanLiveChatDomPlacements(sessionId) {
 
   let sourceEls
   if (placementEls.length > 0) {
-    sourceEls = placementEls
+    // Include trailing live-native ChatNodeSeat elements outside [data-context-block]/[data-placement-id]
+    // so actively streaming turns in ContextOS are captured alongside committed placements!
+    const liveNativeTail = anchors.filter((el) => {
+      if (typeof el.hasAttribute !== 'function') return false
+      if (el.hasAttribute('data-placement-id') || el.hasAttribute('data-context-block')) return false
+      if (typeof el.closest === 'function' && el.closest('[data-placement-id], [data-context-block]')) return false
+      const isFlowAnchor =
+        el.hasAttribute('data-chat-group-key') ||
+        el.hasAttribute('data-chat-flow-kind') ||
+        el.hasAttribute('data-chat-group-part')
+      if (!isFlowAnchor) return false
+      let cur = el.parentElement
+      while (cur) {
+        if (
+          cur.hasAttribute &&
+          (cur.hasAttribute('data-chat-group-key') ||
+            cur.hasAttribute('data-chat-flow-kind') ||
+            cur.hasAttribute('data-chat-group-part'))
+        ) {
+          return false
+        }
+        cur = cur.parentElement
+      }
+      return true
+    })
+    sourceEls = liveNativeTail.length > 0 ? [...placementEls, ...liveNativeTail] : placementEls
   } else if (hasNativeChatFlow) {
     sourceEls = anchors.filter((el) => {
       if (typeof el.hasAttribute !== 'function') return false
@@ -6971,6 +7085,7 @@ function scanLiveChatDomPlacements(sessionId) {
 
     const pidAttr = el.getAttribute('data-placement-id') || ''
     const nidAttr = el.getAttribute('data-context-node') || ''
+    const chatNodeKeyAttr = el.getAttribute('data-chat-node-key') || ''
     const groupKeyAttr = el.getAttribute('data-chat-group-key') || ''
     const turnHost = el.hasAttribute('data-chat-turn')
       ? el
@@ -6979,21 +7094,23 @@ function scanLiveChatDomPlacements(sessionId) {
     const turn = turnAttr != null && Number.isFinite(Number(turnAttr)) ? Number(turnAttr) : null
     let kind = inferDomElementKind(el)
     // If this is a non-user, non-group flow row in native DSH chat that wasn't explicitly labeled, classify as assistant/process sensibly
-    if (kind === 'node' && hasNativeChatFlow) {
+    if (kind === 'node' && (hasNativeChatFlow || el.hasAttribute('data-chat-flow-kind'))) {
       const flowAttr = String(el.getAttribute('data-chat-flow-kind') || '').toLowerCase()
       kind = flowAttr === 'turn-process' ? 'auto-group' : 'assistant'
     }
     const dedupKey = pidAttr
       ? `pid:${pidAttr}`
-      : groupKeyAttr
-        ? `grp:${groupKeyAttr}`
-        : nidAttr
-          ? `nid:${nidAttr}`
-          : `dom:${turn ?? i}:${kind}:${rawText.slice(0, 24)}:${i}`
+      : chatNodeKeyAttr
+        ? `cnk:${chatNodeKeyAttr}`
+        : groupKeyAttr
+          ? `grp:${groupKeyAttr}`
+          : nidAttr
+            ? `nid:${nidAttr}`
+            : `dom:${turn ?? i}:${kind}:${rawText.slice(0, 24)}:${i}`
     if (seenKeys.has(dedupKey)) continue
     seenKeys.add(dedupKey)
 
-    const id = pidAttr || (groupKeyAttr ? `dom_grp_${groupKeyAttr}` : `dom_${turn != null ? `t${turn}_` : ''}${kind}_${i}`)
+    const id = pidAttr || (groupKeyAttr ? `dom_grp_${groupKeyAttr}` : (chatNodeKeyAttr ? `dom_node_${chatNodeKeyAttr}` : `dom_${turn != null ? `t${turn}_` : ''}${kind}_${i}`))
     const isAutoGrp = kind === 'auto-group'
     const isManualGrp = kind === 'container'
     const isGroup = isAutoGrp || isManualGrp
@@ -7009,7 +7126,8 @@ function scanLiveChatDomPlacements(sessionId) {
     rawItems.push({
       id,
       placementId: id,
-      nodeId: nidAttr || groupKeyAttr || id,
+      nodeId: nidAttr || chatNodeKeyAttr || groupKeyAttr || id,
+      messageId: chatNodeKeyAttr || '',
       parentId: null,
       childIds: [],
       turn,
@@ -7098,8 +7216,12 @@ function scanLiveChatDomPlacements(sessionId) {
     })
   }
 
-  if (placementEls.length > 0) {
+  const hasLiveNativeTail = placementEls.length > 0 && rawItems.some((it) => it && String(it.id || '').startsWith('dom_'))
+  if (placementEls.length > 0 && !hasLiveNativeTail) {
     // Native ContextOS placements already carry authoritative server-side groups
+    placements.push(...rawItems)
+  } else if (placementEls.length > 0 && hasLiveNativeTail) {
+    // Committed ContextOS placements stay verbatim; trailing live-native streaming rows keep their own exact items
     placements.push(...rawItems)
   } else {
     // Group consecutive non-user items per turn: keep final assistant reply visible, fold earlier steps into auto-group
@@ -7324,10 +7446,11 @@ function extractChatElementDescriptor(el, viewBounds = null, pointerClientY = nu
     ? (pidHost.getAttribute('data-placement-id') || '')
     : ''
   const nodeId = el.getAttribute?.('data-context-node') || ''
+  const chatNodeKey = el.getAttribute?.('data-chat-node-key') || ''
   const messageId =
     el.getAttribute?.('data-chat-message-id') ||
     el.getAttribute?.('data-message-id') ||
-    el.getAttribute?.('data-chat-node-key') ||
+    chatNodeKey ||
     ''
   const callId = el.getAttribute?.('data-chat-call-id') || ''
   const groupHost = el.hasAttribute?.('data-chat-group-key')
@@ -7369,6 +7492,7 @@ function extractChatElementDescriptor(el, viewBounds = null, pointerClientY = nu
     occurrenceKey,
     placementId,
     nodeId,
+    chatNodeKey,
     messageId,
     callId,
     groupKey,
@@ -7473,9 +7597,9 @@ function findDeepestChatDescriptorFromTarget(target, pointerClientY = null) {
   if (pidRow && !isInsideNodeTreePanel(pidRow)) {
     return buildFromEl(pidRow)
   }
-  // 3. Native DSH chat flow items (individual call row inside expanded process group -> group/turn)
+  // 3. Native DSH chat flow items (individual call row, live assistant-step / tool-call ChatNodeSeat -> group/turn)
   const nativeEl = target.closest(
-    '[data-chat-call-id], [data-chat-group-part="response"], [data-chat-group-key], [data-chat-flow-kind="user"], [data-chat-flow-kind="steering"], [data-chat-flow-kind="turn-process"], [data-chat-turn]',
+    '[data-chat-call-id], [data-chat-group-part="response"], [data-chat-flow-kind="assistant-step"], [data-chat-flow-kind="tool-call"], [data-chat-node-key], [data-chat-group-key], [data-chat-flow-kind="user"], [data-chat-flow-kind="steering"], [data-chat-flow-kind="turn-process"], [data-chat-turn]',
   )
   if (nativeEl && !isInsideNodeTreePanel(nativeEl)) {
     return buildFromEl(nativeEl)
@@ -7528,7 +7652,41 @@ function queryViewportChatElements(root = globalThis.document) {
   const blockEls = Array.from(root.querySelectorAll('[data-context-block]'))
     .filter((el) => !isInsideNodeTreePanel(el))
   if (blockEls.length > 0) {
-    return blockEls
+    // CRITICAL: In ContextOS, actively streaming turns render as `live-native` ChatNodeSeat
+    // elements OUTSIDE any `[data-context-block]`. Always include them alongside committed blocks
+    // so scrolling into a live-generating turn never drops to 0 visible elements!
+    const liveNativeRaw = root.querySelectorAll(
+      '[data-chat-flow-kind], [data-chat-group-key], [data-chat-group-part], [data-chat-call-id]',
+    )
+    if (!liveNativeRaw || liveNativeRaw.length === 0) return blockEls
+    const seen = new Set(blockEls)
+    const liveExtras = []
+    for (const el of liveNativeRaw) {
+      if (!el || seen.has(el) || isInsideNodeTreePanel(el) || isElementEffectivelyHidden(el)) continue
+      if (typeof el.closest === 'function' && el.closest('[data-context-block]')) continue
+      const flowKind = String(el.getAttribute?.('data-chat-flow-kind') || '').toLowerCase()
+      if (flowKind === 'turn-trigger' || flowKind === 'turn-tail') continue
+      if (el.getAttribute?.('aria-hidden') === 'true') continue
+      // Skip non-call descendants inside a collapsed/grouped native container
+      if (!el.hasAttribute?.('data-chat-call-id') && typeof el.parentElement?.closest === 'function') {
+        const outerGrp = el.parentElement.closest('[data-chat-group-key]')
+        if (outerGrp && !isInsideNodeTreePanel(outerGrp)) continue
+      }
+      seen.add(el)
+      liveExtras.push(el)
+    }
+    if (liveExtras.length === 0) return blockEls
+    const combined = [...blockEls, ...liveExtras]
+    combined.sort((a, b) => {
+      if (a === b) return 0
+      if (typeof a.compareDocumentPosition === 'function') {
+        const pos = a.compareDocumentPosition(b)
+        if (pos & 4) return -1
+        if (pos & 2) return 1
+      }
+      return 0
+    })
+    return combined
   }
   // Native ui-chat fallback: include both top-level flow anchors and visible expanded call rows
   const anchors = queryChatAnchorElements(root)
@@ -8571,9 +8729,14 @@ function setNativeProcessExpandedState(p, wantExpanded, fallbackEl = null) {
 function findChatDomTargetForPlacement(p) {
   if (typeof document === 'undefined' || !p) return null
   const pid = resolvePlacementId(p)
-  if (pid && !pid.startsWith('log_') && !pid.startsWith('dom_')) {
+  if (pid && !pid.startsWith('log_') && !pid.startsWith('dom_') && !pid.startsWith('live_')) {
     const el = document.querySelector(`[data-placement-id="${escapeCssAttrValue(pid)}"]`)
     if (el && !isInsideNodeTreePanel(el)) return el
+  }
+  if (p.chatNodeKey) {
+    const escKey = escapeCssAttrValue(p.chatNodeKey)
+    const liveEl = document.querySelector(`[data-chat-node-key="${escKey}"]`)
+    if (liveEl && !isInsideNodeTreePanel(liveEl) && !isElementEffectivelyHidden(liveEl)) return liveEl
   }
   if (pid.startsWith('dom_grp_')) {
     const gk = pid.slice('dom_grp_'.length)
@@ -9988,7 +10151,12 @@ function normalizeIntentTag(item) {
   if (nodeId == null || !String(nodeId).trim()) return null
   const title = String(item.title ?? item.label ?? item.name ?? nodeId).trim()
   const status = String(item.status ?? item.state ?? 'open').trim().toLowerCase()
-  return { nodeId: String(nodeId), title: title || String(nodeId), status }
+  const out = { nodeId: String(nodeId), title: title || String(nodeId), status }
+  if (item.isActiveTurn === true) out.isActiveTurn = true
+  if (item.claimOnly === true) out.claimOnly = true
+  if (typeof item.role === 'string' && item.role.trim()) out.role = item.role.trim()
+  if (typeof item.note === 'string' && item.note.trim()) out.note = item.note.trim()
+  return out
 }
 
 function normalizeIntentLinksMap(raw) {
@@ -10162,9 +10330,12 @@ function deriveIntentHierarchyFromSnapshot(body) {
 function createIntentLinksFetcher({ fetchImpl = (...args) => fetch(...args), disabledTtlMs = 10 * 60 * 1000 } = {}) {
   const cache = new Map() // workspace -> { etag, data }
   const hierarchyCache = new Map() // workspace -> hierarchy
+  const activityCache = new Map() // workspace -> activity payload
   const flights = new Map() // workspace -> Promise
   const hierarchyFlights = new Map() // workspace -> Promise
+  const activityFlights = new Map() // workspace -> Promise
   let disabledUntil = 0
+  let activityDisabledUntil = 0
   let failCount = 0
   let useSnapshotFallback = false
 
@@ -10306,18 +10477,67 @@ function createIntentLinksFetcher({ fetchImpl = (...args) => fetch(...args), dis
     return task
   }
 
+  async function loadActivity(workspace, { force = false } = {}) {
+    const ws = String(workspace || '').trim()
+    if (!ws) return null
+    if (Date.now() < activityDisabledUntil) return activityCache.get(ws) ?? null
+    if (!force && activityFlights.has(ws)) return activityFlights.get(ws)
+
+    const url = `/api/dsh-intent-tree.activity?workspace=${encodeURIComponent(ws)}`
+    const task = (async () => {
+      try {
+        const res = await fetchImpl(url, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+        if (res.status === 404 || res.status === 405 || res.status === 501) {
+          // Graceful fallback when host hasn't reloaded the new .activity route yet
+          activityDisabledUntil = Date.now() + 60 * 1000
+          return activityCache.get(ws) ?? null
+        }
+        if (!res.ok) {
+          return activityCache.get(ws) ?? null
+        }
+        const body = await res.json()
+        if (!body || body.ok === false) return activityCache.get(ws) ?? null
+        const normalized = {
+          workspace: body.workspace || ws,
+          revision: typeof body.revision === 'number' ? body.revision : 0,
+          runningSessionIds: Array.isArray(body.runningSessionIds) ? body.runningSessionIds : [],
+          currentTurnBySession: (body.currentTurnBySession && typeof body.currentTurnBySession === 'object') ? body.currentTurnBySession : {},
+          activeSpanBySession: (body.activeSpanBySession && typeof body.activeSpanBySession === 'object') ? body.activeSpanBySession : {},
+          spansBySession: (body.spansBySession && typeof body.spansBySession === 'object') ? body.spansBySession : {},
+          touchesBySession: (body.touchesBySession && typeof body.touchesBySession === 'object') ? body.touchesBySession : {},
+        }
+        activityCache.set(ws, normalized)
+        return normalized
+      } catch {
+        return activityCache.get(ws) ?? null
+      } finally {
+        if (activityFlights.get(ws) === task) activityFlights.delete(ws)
+      }
+    })()
+    activityFlights.set(ws, task)
+    return task
+  }
+
   return {
     load,
     loadHierarchy,
+    loadActivity,
     peek: (ws) => cache.get(String(ws || '').trim())?.data ?? null,
     peekHierarchy: (ws) => hierarchyCache.get(String(ws || '').trim()) ?? null,
+    peekActivity: (ws) => activityCache.get(String(ws || '').trim()) ?? null,
     isDisabled: () => Date.now() < disabledUntil,
     reset() {
       cache.clear()
       hierarchyCache.clear()
+      activityCache.clear()
       flights.clear()
       hierarchyFlights.clear()
+      activityFlights.clear()
       disabledUntil = 0
+      activityDisabledUntil = 0
       failCount = 0
       useSnapshotFallback = false
     },
@@ -11897,6 +12117,7 @@ function computeIntentChapterOverlays({
   graph,
   expandedTrees = {},
   intentLinks = {},
+  intentActivity = null,
   direction = 'lr',
 }) {
   const empty = { bands: [], markers: [], atomIntentsByNodeId: new Map() }
@@ -11921,6 +12142,7 @@ function computeIntentChapterOverlays({
         title: String(tag.title || nid),
         status: String(tag.status || 'running'),
         isRunning: Boolean(tag.isRunning || String(tag.status || '').toLowerCase() === 'running'),
+        isActiveTurn: Boolean(tag.isActiveTurn),
       }
       if (!intentMetaById.has(nid)) intentMetaById.set(nid, meta)
       if (!seen.has(nid)) {
@@ -11937,6 +12159,50 @@ function computeIntentChapterOverlays({
   for (const gn of (graph?.nodes || [])) {
     if (gn && gn.kind === 'session' && Array.isArray(gn.intentTags)) {
       registerSessionTags(gn.id, gn.intentTags)
+    }
+  }
+  // Also register node metadata from authoritative event-sourced activity spans/touches
+  const activitySpansBySession = (intentActivity && typeof intentActivity.spansBySession === 'object')
+    ? intentActivity.spansBySession
+    : null
+  const activityTouchesBySession = (intentActivity && typeof intentActivity.touchesBySession === 'object')
+    ? intentActivity.touchesBySession
+    : null
+  if (activitySpansBySession) {
+    for (const [sid, spans] of Object.entries(activitySpansBySession)) {
+      if (!Array.isArray(spans)) continue
+      for (const sp of spans) {
+        if (!sp || !Array.isArray(sp.nodes)) continue
+        for (const ne of sp.nodes) {
+          if (!ne || !ne.nodeId) continue
+          const nid = String(ne.nodeId)
+          if (!intentMetaById.has(nid)) {
+            intentMetaById.set(nid, {
+              nodeId: nid,
+              title: String(ne.title || nid),
+              status: String(ne.status || 'running'),
+              isRunning: String(ne.status || '').toLowerCase() === 'running',
+            })
+          }
+        }
+      }
+    }
+  }
+  if (activityTouchesBySession) {
+    for (const touches of Object.values(activityTouchesBySession)) {
+      if (!Array.isArray(touches)) continue
+      for (const tc of touches) {
+        if (!tc || !tc.nodeId) continue
+        const nid = String(tc.nodeId)
+        if (!intentMetaById.has(nid)) {
+          intentMetaById.set(nid, {
+            nodeId: nid,
+            title: String(tc.title || nid),
+            status: String(tc.status || (tc.action === 'finish' ? 'accepted' : 'running')),
+            isRunning: String(tc.status || '').toLowerCase() === 'running',
+          })
+        }
+      }
     }
   }
   if (intentMetaById.size === 0) return empty
@@ -11965,8 +12231,265 @@ function computeIntentChapterOverlays({
     })
     if (atoms.length === 0) continue
 
-    // Precompute spawn-derived intents for child sessions of this parent session
     const parentTree = expandedTrees?.[sid] || null
+    const railMinFlow = Math.min(...atoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
+    const railMaxFlow = Math.max(...atoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
+    const defaultBaseRailCoord = isTB
+      ? (atoms[0].railX ?? (atoms[0].x + atoms[0].w / 2))
+      : (atoms[0].railY ?? (atoms[0].y - atoms[0].h / 2 + (atoms[0].valSpan || 0)))
+
+    // Authoritative Event-Sourced Span Path: when GET /api/dsh-intent-tree.activity has spans/touches for `sid`,
+    // drive chapter bands directly from turn spans & finish caps (zero regex guessing).
+    const sessionSpans = Array.isArray(activitySpansBySession?.[sid]) ? activitySpansBySession[sid] : []
+    const sessionTouches = Array.isArray(activityTouchesBySession?.[sid]) ? activityTouchesBySession[sid] : []
+    const hasAuthoritativeActivity = sessionSpans.length > 0 || sessionTouches.length > 0
+
+    let rawItems = []
+    if (hasAuthoritativeActivity) {
+      const resolvePlacementTurn = (p) => {
+        if (!p || typeof p !== 'object') return null
+        if (Number.isFinite(Number(p.turn)) && Number(p.turn) > 0) return Number(p.turn)
+        if (Number.isFinite(Number(p.autoGroup?.turn)) && Number(p.autoGroup.turn) > 0) return Number(p.autoGroup.turn)
+        return null
+      }
+
+      const placementTurns = []
+      const placementTurnByPid = new Map()
+      const placementIdxByPid = new Map()
+      let firstVisIdx = -1
+      let lastVisIdx = -1
+      const visiblePidSet = new Set()
+      for (const a of atoms) {
+        const pid = a.kind === 'context' ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || '')
+        if (pid) visiblePidSet.add(pid)
+      }
+
+      if (parentTree && Array.isArray(parentTree.placements) && parentTree.placements.length > 0) {
+        const nP = parentTree.placements.length
+        let lastKnown = null
+        for (let i = 0; i < nP; i++) {
+          const p = parentTree.placements[i]
+          const t = resolvePlacementTurn(p)
+          if (t != null) lastKnown = t
+          placementTurns.push(lastKnown)
+          const pid = resolvePlacementId(p)
+          if (pid) {
+            placementIdxByPid.set(pid, i)
+            if (visiblePidSet.has(pid)) {
+              if (firstVisIdx === -1) firstVisIdx = i
+              lastVisIdx = i
+            }
+          }
+        }
+        // Backfill leading placements before first explicit turn number
+        const firstKnown = placementTurns.find((t) => t != null) ?? 1
+        for (let i = 0; i < nP; i++) {
+          if (placementTurns[i] == null) placementTurns[i] = firstKnown
+          const pid = resolvePlacementId(parentTree.placements[i])
+          if (pid) placementTurnByPid.set(pid, placementTurns[i])
+        }
+      }
+
+      // Assign a turn number to every visible atom
+      const atomTurns = []
+      let lastAtomTurn = null
+      for (const a of atoms) {
+        const pid = a.kind === 'context' ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || '')
+        let t = null
+        if (a.kind === 'context') t = resolvePlacementTurn(a.placement)
+        else if (a.kind === 'container-child' && Number.isFinite(Number(a.item?.turn)) && Number(a.item.turn) > 0) {
+          t = Number(a.item.turn)
+        }
+        if (t == null && pid && placementTurnByPid.has(pid)) t = placementTurnByPid.get(pid)
+        if (t != null) lastAtomTurn = t
+        atomTurns.push(lastAtomTurn)
+      }
+      const firstAtomTurn = atomTurns.find((t) => t != null) ?? (placementTurns[0] ?? 1)
+      for (let i = 0; i < atomTurns.length; i++) {
+        if (atomTurns[i] == null) atomTurns[i] = firstAtomTurn
+      }
+      const maxSessionTurn = Math.max(
+        1,
+        ...atomTurns,
+        ...(placementTurns.length > 0 ? placementTurns : [1]),
+        Number(intentActivity?.currentTurnBySession?.[sid]) || 1,
+      )
+
+      const pushAuthoritativeBand = ({
+        nodeId,
+        title,
+        status,
+        startTurn,
+        endTurn,
+        isOpenSpan,
+        hasExplicitFinish,
+        finishTurn = null,
+        closeReason = null,
+        claimOnly = false,
+        note = '',
+      }) => {
+        const meta = intentMetaById.get(nodeId) || {
+          nodeId,
+          title: title || nodeId,
+          status: status || 'running',
+          isRunning: String(status || '').toLowerCase() === 'running',
+        }
+        const stTurn = Math.max(1, Number(startTurn) || 1)
+        const enTurn = Math.max(stTurn, Number(endTurn) || stTurn)
+
+        // Full-timeline placement index bounds for [stTurn, enTurn]
+        let spanFirstIdx = -1
+        let spanLastIdx = -1
+        for (let i = 0; i < placementTurns.length; i++) {
+          const pt = placementTurns[i]
+          if (pt >= stTurn && pt <= enTurn) {
+            if (spanFirstIdx === -1) spanFirstIdx = i
+            spanLastIdx = i
+          }
+        }
+
+        // Visible atoms inside [stTurn, enTurn]
+        const hitAtoms = []
+        for (let i = 0; i < atoms.length; i++) {
+          const at = atomTurns[i]
+          if (at >= stTurn && at <= enTurn) {
+            hitAtoms.push(atoms[i])
+            let aList = atomIntentsByNodeId.get(atoms[i].id)
+            if (!aList) {
+              aList = []
+              atomIntentsByNodeId.set(atoms[i].id, aList)
+            }
+            if (!aList.some((x) => x.nodeId === meta.nodeId)) aList.push(meta)
+          }
+        }
+
+        if (hitAtoms.length === 0) {
+          if (firstVisIdx < 0 || lastVisIdx < 0 || spanFirstIdx < 0 || spanLastIdx < 0) return
+          if (spanLastIdx < firstVisIdx || spanFirstIdx > lastVisIdx) return
+        }
+
+        const openLead = firstVisIdx > 0 && spanFirstIdx >= 0 && spanFirstIdx < firstVisIdx
+        const continuesAfterWindow = lastVisIdx >= 0 && spanLastIdx >= 0 && spanLastIdx > lastVisIdx
+        const first = hitAtoms[0] || atoms[0]
+        const last = hitAtoms[hitAtoms.length - 1] || atoms[atoms.length - 1]
+        const baseRailCoord = hitAtoms.length > 0
+          ? (isTB
+            ? (first.railX ?? (first.x + first.w / 2))
+            : (first.railY ?? (first.y - first.h / 2 + (first.valSpan || 0))))
+          : defaultBaseRailCoord
+
+        const isCompleted = Boolean(hasExplicitFinish || (!isOpenSpan && (closeReason === 'finished' || !isActiveSessionIntentStatus(meta.status))))
+        const isRunning = !isCompleted && Boolean(isOpenSpan || meta.isRunning || String(meta.status || '').toLowerCase() === 'running')
+
+        let startFlow
+        let endFlow
+        if (hitAtoms.length > 0) {
+          const rawMinFlow = Math.min(...hitAtoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
+          const rawMaxFlow = Math.max(...hitAtoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
+          startFlow = openLead ? railMinFlow : rawMinFlow
+          endFlow = continuesAfterWindow
+            ? railMaxFlow
+            : (isCompleted
+              ? Math.max(rawMaxFlow, startFlow + 8)
+              : (isOpenSpan
+                ? Math.max(rawMaxFlow, railMaxFlow, startFlow + 14)
+                : Math.max(rawMaxFlow, startFlow + 14)))
+        } else {
+          startFlow = railMinFlow
+          endFlow = railMaxFlow
+        }
+
+        const hasEndCap = isCompleted && !continuesAfterWindow
+        const turnRangeLabel = stTurn === enTurn ? `T${stTurn}` : `T${stTurn}–T${enTurn}`
+        const suffixParts = []
+        if (finishTurn) suffixParts.push(`T${finishTurn} 完工`)
+        else if (isOpenSpan) suffixParts.push(claimOnly ? '已声明' : '进行中')
+        if (note) suffixParts.push(note)
+        const anchorSummary = suffixParts.length > 0
+          ? `${turnRangeLabel} · ${suffixParts.join(' · ')}`
+          : turnRangeLabel
+
+        rawItems.push({
+          kind: 'band',
+          sessionId: sid,
+          nodeId: meta.nodeId,
+          title: meta.title,
+          status: meta.status,
+          isRunning,
+          isCompleted,
+          hasEndCap,
+          openTail: !hasEndCap,
+          openLead,
+          continuesAfterWindow,
+          spansMiddle: hitAtoms.length === 0 && openLead && continuesAfterWindow,
+          hitCount: hitAtoms.length,
+          totalHits: spanFirstIdx >= 0 && spanLastIdx >= spanFirstIdx ? (spanLastIdx - spanFirstIdx + 1) : hitAtoms.length,
+          anchorSummary,
+          minFlow: startFlow,
+          maxFlow: endFlow,
+          centerFlow: (startFlow + endFlow) / 2,
+          baseRailCoord,
+          atomIds: hitAtoms.map((a) => a.id),
+          firstAtom: first,
+          lastAtom: last,
+          startTurn: stTurn,
+          endTurn: enTurn,
+          authoritative: true,
+        })
+      }
+
+      const coveredNodeTurns = new Set()
+      for (const sp of sessionSpans) {
+        if (!sp || !Array.isArray(sp.nodes)) continue
+        const spStart = Math.max(1, Number(sp.startTurn) || 1)
+        for (const ne of sp.nodes) {
+          if (!ne || !ne.nodeId) continue
+          const hasFin = Number.isInteger(ne.finishTurn) && ne.finishTurn > 0
+          const isOpen = Boolean(sp.open && ne.active !== false && !hasFin)
+          const spEnd = hasFin
+            ? ne.finishTurn
+            : (!sp.open && sp.endTurn ? Number(sp.endTurn) : Math.max(Number(sp.lastTurn) || spStart, maxSessionTurn))
+          pushAuthoritativeBand({
+            nodeId: String(ne.nodeId),
+            title: ne.title,
+            status: ne.status,
+            startTurn: spStart,
+            endTurn: spEnd,
+            isOpenSpan: isOpen,
+            hasExplicitFinish: hasFin,
+            finishTurn: hasFin ? ne.finishTurn : null,
+            closeReason: sp.closeReason || null,
+            claimOnly: Boolean(ne.claimOnly),
+            note: sp.note || '',
+          })
+          for (let tt = spStart; tt <= spEnd; tt++) {
+            coveredNodeTurns.add(`${ne.nodeId}@${tt}`)
+          }
+        }
+      }
+
+      // Standalone finish touches (for nodes completed on a turn without a dedicated span)
+      for (const tc of sessionTouches) {
+        if (!tc || tc.action !== 'finish' || !tc.nodeId || !tc.turn) continue
+        const key = `${tc.nodeId}@${tc.turn}`
+        if (coveredNodeTurns.has(key)) continue
+        coveredNodeTurns.add(key)
+        pushAuthoritativeBand({
+          nodeId: String(tc.nodeId),
+          title: tc.title,
+          status: 'accepted',
+          startTurn: tc.turn,
+          endTurn: tc.turn,
+          isOpenSpan: false,
+          hasExplicitFinish: true,
+          finishTurn: tc.turn,
+          closeReason: 'finished',
+        })
+      }
+    }
+
+    if (!hasAuthoritativeActivity) {
+    // Legacy regex + spawn heuristic fallback (used ONLY when session has zero activity records)
     const spawnIntentsByPlacementId = new Map() // placementId -> Array<{ meta, childTitle, childSess, event }>
     const childSessions = (graph?.nodes || []).filter((n) => {
       if (!n || n.kind !== 'session' || n.id === sid) return false
@@ -12114,12 +12637,6 @@ function computeIntentChapterOverlays({
       }
     }
 
-    const railMinFlow = Math.min(...atoms.map((a) => (isTB ? (a.y - a.h / 2) : (a.x - a.w / 2))))
-    const railMaxFlow = Math.max(...atoms.map((a) => (isTB ? (a.y + a.h / 2) : (a.x + a.w / 2))))
-    const defaultBaseRailCoord = isTB
-      ? (atoms[0].railX ?? (atoms[0].x + atoms[0].w / 2))
-      : (atoms[0].railY ?? (atoms[0].y - atoms[0].h / 2 + (atoms[0].valSpan || 0)))
-
     // Compute full-timeline [firstIdx, lastIdx] spans across ALL placements of parentTree, then intersect with the visible rail window.
     // This ensures long-cycle intents whose head is before the window and whose tail is after the window (zero direct hits inside the middle window)
     // STILL render continuously across the visible rail instead of vanishing!
@@ -12224,7 +12741,6 @@ function computeIntentChapterOverlays({
     // Build chapter bars for ALL intents overlapping the visible window (including middle-spanning long-cycle intents):
     // - Completed intents show a closed green end cap ONLY when their finish step is inside the visible window.
     // - Unfinished (or still-continuing beyond the visible window) intents render as solid rounded blue bars with no end cap.
-    const rawItems = []
     for (const nid of candidateIntentIds) {
       const visEntry = hitsByIntentId.get(nid) || null
       const fullSpan = fullSpanByIntentId.get(nid) || null
@@ -12324,6 +12840,9 @@ function computeIntentChapterOverlays({
         lastAtom: last,
       })
     }
+    } // end legacy heuristic fallback
+
+    if (rawItems.length === 0) continue
 
     // Start coordinate ascending, longer spans first on ties; greedy interval lane packing (max 4 lanes)
     rawItems.sort((a, b) => {
@@ -12398,10 +12917,15 @@ function readCtxService(ctx, name) {
     }
   } catch {}
   try {
-    return ctx[name] ?? null
-  } catch {
-    return null
-  }
+    if (ctx[name] !== undefined && ctx[name] !== null) return ctx[name]
+  } catch {}
+  try {
+    if (ctx.root && typeof ctx.root.get === 'function') {
+      const val = ctx.root.get(name)
+      if (val !== undefined && val !== null) return val
+    }
+  } catch {}
+  return null
 }
 
 function findBranchLeafForPlacement(placements, startPid) {
@@ -12653,6 +13177,10 @@ function NodeTreeApp(props) {
     const ws = effectiveWorkspace || ''
     return intentLinksSync.peekHierarchy(ws)
   })
+  const [intentActivityState, setIntentActivityState] = useState(() => {
+    const ws = effectiveWorkspace || ''
+    return intentLinksSync.peekActivity(ws)
+  })
   const [lensMode, setLensMode] = useState(() => {
     try {
       return localStorage.getItem('dsh.nt.lensMode') === 'intent' ? 'intent' : 'time'
@@ -12732,6 +13260,11 @@ function NodeTreeApp(props) {
       if (raw) {
         setIntentLinksState(normalizeIntentLinksMap(raw))
       }
+      if (tabVisible && typeof fetch === 'function') {
+        void intentLinksSync.loadActivity(ws, { force: true }).then((act) => {
+          if (!cancelled && act) setIntentActivityState(act)
+        })
+      }
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('dsh:intent-tree:links-updated', onLinksUpdated)
@@ -12744,6 +13277,9 @@ function NodeTreeApp(props) {
         setIntentLinksState(latestGlobal && Object.keys(latestGlobal).length > 0 ? { ...fetched, ...latestGlobal } : fetched)
         const peekedH = intentLinksSync.peekHierarchy(ws)
         if (peekedH) setIntentHierarchyState(peekedH)
+      })
+      void intentLinksSync.loadActivity(ws).then((act) => {
+        if (!cancelled && act) setIntentActivityState(act)
       })
       if (lensMode === 'intent') {
         void intentLinksSync.loadHierarchy(ws).then((hier) => {
@@ -12781,6 +13317,8 @@ function NodeTreeApp(props) {
   const [expandedSessionChildren, setExpandedSessionChildren] = useState({})
   const [collapsedSessionChildren, setCollapsedSessionChildren] = useState({})
 
+  const [chatSnapshotPlacements, setChatSnapshotPlacements] = useState([])
+  const chatSnapshotActiveRef = useRef(false)
   const [domLivePlacements, setDomLivePlacements] = useState([])
   const domLiveSigRef = useRef('')
   const [viewportState, setViewportState] = useState({ visibleItems: [], anchorItem: null, scrollSeq: 0, scrollTop: 0, viewBounds: null })
@@ -13212,7 +13750,7 @@ function NodeTreeApp(props) {
       }
       expandedIdsRef.current = activeSid ? { [activeSid]: true } : {}
     }
-    if (activeSid && typeof document !== 'undefined') {
+    if (activeSid && typeof document !== 'undefined' && !chatSnapshotActiveRef.current) {
       const scanned = scanLiveChatDomPlacements(activeSid)
       const nextSig = `${activeSid}::${domPlacementsSignature(scanned)}`
       if (nextSig !== domLiveSigRef.current) {
@@ -13289,7 +13827,36 @@ function NodeTreeApp(props) {
     fetchSessionTreeData(activeSid)
   }, [view, activeSid, fetchSessionTreeData])
 
-  // Build active expandedTrees map (explicitly expanded + auto-previewed mounted swimlane subagents + live DOM tail merge)
+  // Single-source-of-truth live subscription to DSH `ChatSnapshot` (`ctx.uiConversation.binding(activeSid).target('chat')`).
+  // Replaces fragile DOM scraping whenever `uiConversation` is available in the DSH client runtime.
+  useEffect(() => {
+    setChatSnapshotPlacements([])
+    if (!activeSid || !props.ctx) {
+      chatSnapshotActiveRef.current = false
+      return undefined
+    }
+    const sub = subscribeSessionChatSnapshot({
+      ctx: props.ctx,
+      sessionId: activeSid,
+      onPlacements: (projected) => {
+        setChatSnapshotPlacements(projected)
+      },
+      onTurnSettled: () => {
+        fetchSessionTreeData(activeSid, { silent: true })
+      },
+    })
+    chatSnapshotActiveRef.current = Boolean(sub.active)
+    if (sub.active && domLiveSigRef.current !== '') {
+      domLiveSigRef.current = ''
+      setDomLivePlacements([])
+    }
+    return () => {
+      chatSnapshotActiveRef.current = false
+      sub.dispose()
+    }
+  }, [activeSid, props.ctx, fetchSessionTreeData])
+
+  // Build active expandedTrees map (explicitly expanded + auto-previewed mounted swimlane subagents + live tail merge)
   const expandedTreesForLayout = useMemo(() => {
     const out = {}
     for (const sid of Object.keys(expandedSessionIds)) {
@@ -13306,12 +13873,19 @@ function NodeTreeApp(props) {
         out[sid] = cached
       }
     }
-    if (activeSid && expandedSessionIds[activeSid] && domLivePlacements.length > 0) {
-      const merged = mergeDomLiveTailPlacements(out[activeSid], domLivePlacements, activeSid)
-      if (merged) out[activeSid] = merged
+    if (activeSid && expandedSessionIds[activeSid]) {
+      if (chatSnapshotActiveRef.current) {
+        if (chatSnapshotPlacements.length > 0) {
+          const merged = mergeChatSnapshotTailPlacements(out[activeSid], chatSnapshotPlacements, activeSid)
+          if (merged) out[activeSid] = merged
+        }
+      } else if (domLivePlacements.length > 0) {
+        const merged = mergeDomLiveTailPlacements(out[activeSid], domLivePlacements, activeSid)
+        if (merged) out[activeSid] = merged
+      }
     }
     return out
-  }, [expandedSessionIds, autoMountedSessionIds, collapsedMountedRails, treeCache, activeSid, domLivePlacements])
+  }, [expandedSessionIds, autoMountedSessionIds, collapsedMountedRails, treeCache, activeSid, chatSnapshotPlacements, domLivePlacements])
 
   expandedTreesRef.current = expandedTreesForLayout
 
@@ -13435,11 +14009,13 @@ function NodeTreeApp(props) {
       const ef = Number.isFinite(Number(d.endFrac)) ? Math.round(Number(d.endFrac) * 100) : 100
       const psf = Number.isFinite(Number(d.parentStartFrac)) ? Math.round(Number(d.parentStartFrac) * 100) : ''
       const pef = Number.isFinite(Number(d.parentEndFrac)) ? Math.round(Number(d.parentEndFrac) * 100) : ''
+      const tsf = Number.isFinite(Number(d.turnStartFrac)) ? Math.round(Number(d.turnStartFrac) * 100) : ''
+      const tef = Number.isFinite(Number(d.turnEndFrac)) ? Math.round(Number(d.turnEndFrac) * 100) : ''
       const pf = Number.isFinite(Number(d.pointerFrac)) ? Math.round(Number(d.pointerFrac) * 100) : 50
       // Quantize DOM box coordinates to 4px buckets so 1px streaming height growth never triggers 60fps re-renders
       const dt = Number.isFinite(Number(d.domTop)) ? Math.round(Number(d.domTop) / 4) : 0
       const db = Number.isFinite(Number(d.domBottom)) ? Math.round(Number(d.domBottom) / 4) : 0
-      return `${d.occurrenceKey}|${d.placementId}|${d.nodeId}|${d.callId || ''}|${d.groupKey || ''}|${d.turn ?? ''}|${d.turnIndex ?? ''}/${d.turnCount ?? ''}|${d.kind}|${d.textSnippet}|${sf}:${ef}:${pf}|${psf}:${pef}|${dt}:${db}`
+      return `${d.occurrenceKey}|${d.placementId}|${d.nodeId}|${d.callId || ''}|${d.groupKey || ''}|${d.turn ?? ''}|${d.turnIndex ?? ''}/${d.turnCount ?? ''}|${d.kind}|${d.textSnippet}|${sf}:${ef}:${pf}|${psf}:${pef}|${tsf}:${tef}|${dt}:${db}`
     }
 
     const sampleChatHoverAtPoint = (clientX, clientY, fallbackTarget = null, clearOnMiss = true) => {
@@ -13515,10 +14091,14 @@ function NodeTreeApp(props) {
         return
       }
 
+      // Measure all candidate elements in one pass so we know BOTH visible elements AND
+      // each turn's FULL DOM ordinal/span (never stretching 3 visible rows out of 20 into 0%..100%!).
+      const allMeasured = []
       const rawVisibleRecords = []
       for (const el of els) {
         const r = el.getBoundingClientRect()
         if (r.height <= 0) continue
+        allMeasured.push({ el, r })
         const fr = computeElementViewportFractions(r, viewTop, viewBottom)
         if (!fr.visible) continue
         const desc = extractChatElementDescriptor(el, bounds, readingCenter, r)
@@ -13531,24 +14111,77 @@ function NodeTreeApp(props) {
       // Prune expanded parent containers that wrap visible descendants so outer DOM bounds never pollute sub-element fractions
       const prunedRecords = pruneSupersededViewportElements(rawVisibleRecords)
 
-      // Annotate ordinal position within each turn so multiple live-streaming items sharing a turn
-      // map monotonically across the turn's atoms instead of collapsing onto turnNodes[0]!
-      const turnTotalMap = new Map()
+      // Compute full-DOM turn ordinal (turnIndex / turnCount) and full-DOM turn vertical span
+      // across ALL non-superseded elements in each turn that actually appears in the viewport.
+      const visibleTurns = new Set()
       for (let i = 0; i < prunedRecords.length; i++) {
         const t = Number(prunedRecords[i]?.desc?.turn || 0)
-        if (t > 0) turnTotalMap.set(t, (turnTotalMap.get(t) || 0) + 1)
+        if (t > 0) visibleTurns.add(t)
       }
-      const turnCursorMap = new Map()
-      for (let i = 0; i < prunedRecords.length; i++) {
-        const d = prunedRecords[i]?.desc
-        const t = Number(d?.turn || 0)
-        if (t > 0) {
-          const totalInTurn = turnTotalMap.get(t) || 1
-          if (totalInTurn > 1) {
-            const idxInTurn = turnCursorMap.get(t) || 0
-            turnCursorMap.set(t, idxInTurn + 1)
-            d.turnIndex = idxInTurn
-            d.turnCount = totalInTurn
+      if (visibleTurns.size > 0) {
+        const allElSet = new Set(allMeasured.map((m) => m.el))
+        const supersededAll = new Set()
+        for (let i = 0; i < allMeasured.length; i++) {
+          let cur = allMeasured[i].el?.parentElement || null
+          while (cur) {
+            if (allElSet.has(cur)) supersededAll.add(cur)
+            cur = cur.parentElement || null
+          }
+        }
+        const turnMembers = new Map()
+        for (let i = 0; i < allMeasured.length; i++) {
+          const m = allMeasured[i]
+          if (supersededAll.has(m.el)) continue
+          const turnHost = m.el.hasAttribute?.('data-chat-turn')
+            ? m.el
+            : (typeof m.el.closest === 'function' ? m.el.closest('[data-chat-turn]') : null)
+          const rawT = turnHost ? turnHost.getAttribute('data-chat-turn') : null
+          const t = rawT != null && Number.isFinite(Number(rawT)) ? Number(rawT) : 0
+          if (!visibleTurns.has(t)) continue
+          const k = inferDomElementKind(m.el)
+          const bucketKey = `${t}::${k === 'user' ? 'user' : 'nonuser'}`
+          let arr = turnMembers.get(bucketKey)
+          if (!arr) {
+            arr = []
+            turnMembers.set(bucketKey, arr)
+          }
+          arr.push(m)
+        }
+        const turnElMeta = new Map()
+        for (const [, arr] of turnMembers.entries()) {
+          if (arr.length <= 1) continue
+          let minTop = Infinity
+          let maxBot = -Infinity
+          for (let i = 0; i < arr.length; i++) {
+            const top = arr[i].r.top
+            const bot = Number.isFinite(arr[i].r.bottom) ? arr[i].r.bottom : top + arr[i].r.height
+            if (top < minTop) minTop = top
+            if (bot > maxBot) maxBot = bot
+          }
+          const spanH = Math.max(1, maxBot - minTop)
+          const turnStartFrac = Math.max(0, Math.min(1, (viewTop - minTop) / spanH))
+          const turnEndFrac = Math.max(turnStartFrac, Math.min(1, (viewBottom - minTop) / spanH))
+          for (let i = 0; i < arr.length; i++) {
+            turnElMeta.set(arr[i].el, {
+              turnIndex: i,
+              turnCount: arr.length,
+              turnDomTop: minTop,
+              turnDomBottom: maxBot,
+              turnStartFrac,
+              turnEndFrac,
+            })
+          }
+        }
+        for (let i = 0; i < prunedRecords.length; i++) {
+          const rec = prunedRecords[i]
+          const meta = turnElMeta.get(rec.el)
+          if (meta && rec.desc) {
+            rec.desc.turnIndex = meta.turnIndex
+            rec.desc.turnCount = meta.turnCount
+            rec.desc.turnDomTop = meta.turnDomTop
+            rec.desc.turnDomBottom = meta.turnDomBottom
+            rec.desc.turnStartFrac = meta.turnStartFrac
+            rec.desc.turnEndFrac = meta.turnEndFrac
           }
         }
       }
@@ -13699,7 +14332,7 @@ function NodeTreeApp(props) {
       resizeViewportTimer = setTimeout(() => {
         resizeViewportTimer = null
         scheduleViewportHighlight()
-      }, 120)
+      }, 64)
     }
     const syncChatResizeTargets = () => {
       if (typeof ResizeObserver === 'undefined') return
@@ -13708,15 +14341,17 @@ function NodeTreeApp(props) {
           scheduleThrottledResizeViewport()
         })
       }
-      const scroller = getChatViewportBounds().scroller
+      const scroller = getChatViewportBounds([], activeSid).scroller
       const nextTargets = new Set()
       if (scroller) {
         nextTargets.add(scroller)
         if (scroller.firstElementChild) nextTargets.add(scroller.firstElementChild)
-        const activeTurnNodes = scroller.querySelectorAll?.('[data-chat-turn], [data-message-bubble], [data-context-block]')
+        const activeTurnNodes = scroller.querySelectorAll?.(
+          '[data-chat-turn], [data-chat-flow-kind], [data-message-bubble], [data-context-block]',
+        )
         if (activeTurnNodes && activeTurnNodes.length > 0) {
-          // Observe only the last 2 message/turn blocks where live streaming text growth occurs
-          const startIdx = Math.max(0, activeTurnNodes.length - 2)
+          // Observe only the last 3 message/live-native blocks where streaming text growth occurs
+          const startIdx = Math.max(0, activeTurnNodes.length - 3)
           for (let i = startIdx; i < activeTurnNodes.length; i++) {
             nextTargets.add(activeTurnNodes[i])
           }
@@ -13874,11 +14509,13 @@ function NodeTreeApp(props) {
         if (!liveRefreshTimerRef.current) {
           liveRefreshTimerRef.current = setTimeout(() => {
             liveRefreshTimerRef.current = null
-            const scanned = scanLiveChatDomPlacements(activeSid)
-            const nextSig = `${activeSid}::${domPlacementsSignature(scanned)}`
-            if (nextSig !== domLiveSigRef.current) {
-              domLiveSigRef.current = nextSig
-              setDomLivePlacements(scanned)
+            if (!chatSnapshotActiveRef.current) {
+              const scanned = scanLiveChatDomPlacements(activeSid)
+              const nextSig = `${activeSid}::${domPlacementsSignature(scanned)}`
+              if (nextSig !== domLiveSigRef.current) {
+                domLiveSigRef.current = nextSig
+                setDomLivePlacements(scanned)
+              }
             }
             scheduleViewportHighlight()
             syncExpandedFromChatDom()
@@ -18048,7 +18685,17 @@ function NodeTreeApp(props) {
       const hasSubs = (n.directChildCount || 0) > 0
       const subsOpen = Boolean(n.childrenExpanded)
       const allIntentTags = Array.isArray(n.intentTags) ? n.intentTags : (intentLinksState[n.id] || [])
+      const activeSpanIdsForSession = new Set(
+        Array.isArray(intentActivityState?.activeSpanBySession?.[n.id]?.activeNodeIds)
+          ? intentActivityState.activeSpanBySession[n.id].activeNodeIds
+          : [],
+      )
       const intentTags = filterActiveSessionIntents(allIntentTags)
+        .map((t) => ({
+          ...t,
+          isActiveTurn: Boolean(t.isActiveTurn || (isRunning && activeSpanIdsForSession.has(t.nodeId))),
+        }))
+        .sort((a, b) => (a.isActiveTurn === b.isActiveTurn ? 0 : (a.isActiveTurn ? -1 : 1)))
       const inlineIntentTags = intentTags.slice(0, 2)
       const overflowIntentTags = intentTags.slice(2)
       const completedFallbackTag = intentTags.length === 0 && allIntentTags.length > 0 ? allIntentTags[0] : null
@@ -18120,9 +18767,10 @@ function NodeTreeApp(props) {
             h('button', {
               key: tag.nodeId,
               type: 'button',
-              className: 'nt-intent-pill',
+              className: `nt-intent-pill${isRunning && tag.isActiveTurn ? ' active-turn' : ''}`,
               'data-nt-intent-tag': tag.nodeId,
-              title: `${tag.title} (${tag.status})`,
+              'data-nt-active-turn': isRunning && tag.isActiveTurn ? '1' : undefined,
+              title: `${tag.title} (${tag.status}${isRunning && tag.isActiveTurn ? ' · 当前处理' : ''})`,
               onClick: (e) => dispatchFocusIntent(e, tag),
             },
               h('span', {
@@ -18708,8 +19356,9 @@ function NodeTreeApp(props) {
     graph,
     expandedTrees: expandedTreesForLayout,
     intentLinks: intentLinksState,
+    intentActivity: intentActivityState,
     direction: layoutDir,
-  }), [layout, graph, expandedTreesForLayout, intentLinksState, layoutDir])
+  }), [layout, graph, expandedTreesForLayout, intentLinksState, intentActivityState, layoutDir])
 
   const intentRootColorMap = useMemo(() => {
     const roots = []
@@ -21166,6 +21815,10 @@ export const pluginExports = {
     isPureStatusDurationText,
     isEmptyLiveStatusShell,
     mergeDomLiveTailPlacements,
+    projectChatSnapshotPlacements,
+    chatSnapshotPlacementsSignature,
+    mergeChatSnapshotTailPlacements,
+    subscribeSessionChatSnapshot,
     nodeDimensions,
     contextKindMeta,
     computeBranchMaterialization,

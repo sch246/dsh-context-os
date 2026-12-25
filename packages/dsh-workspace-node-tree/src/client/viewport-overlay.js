@@ -135,6 +135,11 @@ export function buildOccurrenceIndex(layoutNodes, activeSid, direction = 'lr') {
 
     const occKey = n.occurrenceKey || p?.occurrenceKey || p?.key || ''
     setPreferActive(byOccKey, occKey, n)
+    const chatNodeKey = p?.chatNodeKey || n.chatNodeKey || ''
+    if (chatNodeKey) {
+      setPreferActive(byOccKey, chatNodeKey, n)
+      setPreferActive(byMessageId, chatNodeKey, n)
+    }
     if (isContainerChild && ownerPid) {
       addToMulti(childrenByOwnerPid, ownerPid, n)
       if (Array.isArray(n.slotPath) && n.slotPath.length > 0) {
@@ -271,9 +276,14 @@ export function resolveDescriptorNode(desc, occIndex) {
   const occ = String(desc.occurrenceKey || '').trim()
   const isNestedOcc = occ.includes('/')
 
-  // 1. Most specific first: exact occurrenceKey (critical for expanded container children!)
+  // 1. Most specific first: exact occurrenceKey / live chatNodeKey (1:1 with ChatNodeSeat!)
   if (occ) {
     const hit = occIndex.byOccKey.get(occ)
+    if (hit) return hit
+  }
+  if (desc.chatNodeKey) {
+    const ck = String(desc.chatNodeKey)
+    const hit = occIndex.byOccKey.get(ck) || occIndex.byMessageId.get(ck)
     if (hit) return hit
   }
 
@@ -551,63 +561,94 @@ function getNodeFlowBounds(node, isTB) {
  * ALWAYS computes fraction from `(py - domTop) / (domBottom - domTop)` — NEVER
  * reads `item.pointerFrac` (which carries readingCenter in production).
  */
-function projectPointerOntoBand(band, py) {
-  const entriesWithDom = band.entries
+function projectPointerOntoBand(band, py, viewBounds = null) {
+  // Prefer per-DOM-item segments (never merged/inflated across non-adjacent rows!)
+  // so hovering over multiple rows that share one collapsed/streaming node progresses
+  // smoothly and monotonically without jumping backward or getting shadowed by merged boxes.
+  const source = Array.isArray(band.domSegments) && band.domSegments.length > 0
+    ? band.domSegments
+    : band.entries
+  const segs = source
     .filter((e) => e.domTop != null && e.domBottom != null && e.domBottom > e.domTop)
-    .sort((a, b) => a.domTop - b.domTop)
+    .sort((a, b) => a.domTop - b.domTop || (a.domBottom - a.domTop) - (b.domBottom - b.domTop))
 
-  if (entriesWithDom.length === 0) {
+  if (segs.length === 0) {
     return null
   }
 
-  // 1. Exact DOM hit
-  for (let i = 0; i < entriesWithDom.length; i++) {
-    const e = entriesWithDom[i]
+  // 1. Exact DOM hit: if multiple segments overlap py, pick the tightest (narrowest DOM height) one!
+  let bestHit = null
+  for (let i = 0; i < segs.length; i++) {
+    const e = segs[i]
     if (py >= e.domTop && py <= e.domBottom) {
-      const fullSpan = Math.max(1, e.domBottom - e.domTop)
-      const frac = Math.max(0, Math.min(1, (py - e.domTop) / fullSpan))
-      return {
-        exact: true,
-        distance: 0,
-        flowCoord: e.nb.start + e.nb.span * frac,
-        targetNodeId: e.node.id,
+      const h = e.domBottom - e.domTop
+      if (!bestHit || h < bestHit.h) {
+        bestHit = { e, h }
       }
+    }
+  }
+  if (bestHit) {
+    const e = bestHit.e
+    const fullSpan = Math.max(1, e.domBottom - e.domTop)
+    const frac = Math.max(0, Math.min(1, (py - e.domTop) / fullSpan))
+    const mapStart = Number.isFinite(e.fullFlowStart) ? e.fullFlowStart : e.nb.start
+    const mapEnd = Number.isFinite(e.fullFlowEnd) ? e.fullFlowEnd : (e.nb.start + e.nb.span)
+    return {
+      exact: true,
+      distance: 0,
+      flowCoord: mapStart + (mapEnd - mapStart) * frac,
+      targetNodeId: e.node.id,
     }
   }
 
   // 2. Gap interpolation between two adjacent visible elements in this band
-  for (let i = 0; i < entriesWithDom.length - 1; i++) {
-    const a = entriesWithDom[i]
-    const b = entriesWithDom[i + 1]
+  for (let i = 0; i < segs.length - 1; i++) {
+    const a = segs[i]
+    const b = segs[i + 1]
     if (py > a.domBottom && py < b.domTop) {
       const gapH = Math.max(1, b.domTop - a.domBottom)
       const t = (py - a.domBottom) / gapH
+      const aEnd = Number.isFinite(a.fullFlowEnd) ? a.fullFlowEnd : a.segEnd
+      const bStart = Number.isFinite(b.fullFlowStart) ? b.fullFlowStart : b.segStart
       return {
         exact: false,
         inGap: true,
         distance: Math.min(py - a.domBottom, b.domTop - py),
-        flowCoord: a.segEnd + (b.segStart - a.segEnd) * t,
+        flowCoord: aEnd + (bStart - aEnd) * t,
         targetNodeId: t < 0.5 ? a.node.id : b.node.id,
       }
     }
   }
 
   // 3. Above first or below last visible element in this band
-  if (py < entriesWithDom[0].domTop) {
+  if (py < segs[0].domTop) {
+    const first = segs[0]
+    const topEdge = viewBounds && Number.isFinite(viewBounds.top) ? viewBounds.top : first.domTop
+    const leadSpan = first.domTop - topEdge
+    const firstFlowStart = Number.isFinite(first.fullFlowStart) ? first.fullFlowStart : first.segStart
+    const coord = leadSpan > 4
+      ? band.flowStart + (firstFlowStart - band.flowStart) * Math.max(0, Math.min(1, (py - topEdge) / leadSpan))
+      : band.flowStart
     return {
       exact: false,
       inGap: false,
-      distance: entriesWithDom[0].domTop - py,
-      flowCoord: band.flowStart,
-      targetNodeId: entriesWithDom[0].node.id,
+      distance: first.domTop - py,
+      flowCoord: coord,
+      targetNodeId: first.node.id,
     }
   }
-  const last = entriesWithDom[entriesWithDom.length - 1]
+  const last = segs[segs.length - 1]
+  const botEdge = viewBounds && Number.isFinite(viewBounds.bottom) ? viewBounds.bottom : last.domBottom
+  const trailSpan = botEdge - last.domBottom
+  const lastFlowEnd = Number.isFinite(last.fullFlowEnd) ? last.fullFlowEnd : last.segEnd
+  const coord = trailSpan > 4
+    ? lastFlowEnd + (band.flowEnd - lastFlowEnd) * Math.max(0, Math.min(1, (py - last.domBottom) / trailSpan))
+    : band.flowEnd
   return {
     exact: false,
     inGap: false,
     distance: py - last.domBottom,
-    flowCoord: band.flowEnd,
+    flowCoord: coord,
     targetNodeId: last.node.id,
   }
 }
@@ -631,10 +672,22 @@ export function computeSyncedViewportOverlay({
   }
 
   // 1. Resolve each visible DOM item -> { item, node, segStart, segEnd, domTop, domBottom, ... }
+  // Keep per-DOM-item `domSegments` separate from per-node merged `matchedEntries` so pointer
+  // projection stays strictly monotonic and never merges disjoint DOM boxes into one giant interval.
   const matchedEntries = []
+  const rawDomSegments = []
   const seenNodeRange = new Map()
 
-  const pushMatchedSegment = (node, it, sFrac, eFrac, domTopOverride = null, domBottomOverride = null) => {
+  const pushMatchedSegment = (
+    node,
+    it,
+    sFrac,
+    eFrac,
+    domTopOverride = null,
+    domBottomOverride = null,
+    fullFlowStartOverride = null,
+    fullFlowEndOverride = null,
+  ) => {
     const clampedS = Math.max(0, Math.min(1, sFrac))
     const clampedE = Math.max(clampedS, Math.min(1, eFrac))
     const nb = getNodeFlowBounds(node, isTB)
@@ -642,6 +695,19 @@ export function computeSyncedViewportOverlay({
     const segEnd = Math.max(segStart + 1, nb.start + nb.span * clampedE)
     const dTop = domTopOverride != null ? domTopOverride : (it.domTop != null && Number.isFinite(Number(it.domTop)) ? Number(it.domTop) : null)
     const dBot = domBottomOverride != null ? domBottomOverride : (it.domBottom != null && Number.isFinite(Number(it.domBottom)) ? Number(it.domBottom) : null)
+
+    if (dTop != null && dBot != null && dBot > dTop) {
+      rawDomSegments.push({
+        node,
+        nb,
+        domTop: dTop,
+        domBottom: dBot,
+        segStart,
+        segEnd,
+        fullFlowStart: Number.isFinite(fullFlowStartOverride) ? fullFlowStartOverride : nb.start,
+        fullFlowEnd: Number.isFinite(fullFlowEndOverride) ? fullFlowEndOverride : nb.end,
+      })
+    }
 
     const prev = seenNodeRange.get(node.id)
     if (prev) {
@@ -720,17 +786,93 @@ export function computeSyncedViewportOverlay({
       Number.isFinite(Number(it.parentEndFrac))
 
     if (isNestedFallbackToCollapsedParent) {
-      sFrac = Math.max(0, Math.min(1, Number(it.parentStartFrac)))
-      eFrac = Math.max(sFrac, Math.min(1, Number(it.parentEndFrac)))
-      pushMatchedSegment(
-        node,
-        it,
-        sFrac,
-        eFrac,
-        Number.isFinite(Number(it.parentDomTop)) ? Number(it.parentDomTop) : null,
-        Number.isFinite(Number(it.parentDomBottom)) ? Number(it.parentDomBottom) : null,
-      )
+      const pTop = Number(it.parentDomTop)
+      const pBot = Number(it.parentDomBottom)
+      const dTop = Number(it.domTop)
+      const dBot = Number(it.domBottom)
+      const nb = getNodeFlowBounds(node, isTB)
+      const pS = Math.max(0, Math.min(1, Number(it.parentStartFrac)))
+      const pE = Math.max(pS, Math.min(1, Number(it.parentEndFrac)))
+      if (Number.isFinite(pTop) && Number.isFinite(pBot) && pBot > pTop && Number.isFinite(dTop) && Number.isFinite(dBot) && dBot > dTop) {
+        const pSpan = pBot - pTop
+        const localStart = Math.max(0, Math.min(1, (dTop - pTop) / pSpan))
+        const localEnd = Math.max(localStart, Math.min(1, (dBot - pTop) / pSpan))
+        pushMatchedSegment(
+          node,
+          it,
+          pS,
+          pE,
+          dTop,
+          dBot,
+          nb.start + nb.span * localStart,
+          nb.start + nb.span * localEnd,
+        )
+      } else {
+        pushMatchedSegment(
+          node,
+          it,
+          pS,
+          pE,
+          Number.isFinite(pTop) ? pTop : null,
+          Number.isFinite(pBot) ? pBot : null,
+        )
+      }
       continue
+    }
+
+    // When multiple live-streaming DOM rows in a turn collapse onto ONE shared turn node
+    // (e.g. a single running process/assistant block on the right while left streams 10+ steps),
+    // slice this row proportionally inside [turnDomTop..turnDomBottom] so:
+    //   (a) seeing 2 of 10 streaming steps highlights 20% of the node instead of 100% full-cover, and
+    //   (b) moving the mouse across those streaming rows moves the pointer monotonically!
+    const hasExactDirectIdentity = Boolean(
+      (it.placementId && occIndex.byPlacementId?.get(String(it.placementId)) === node) ||
+      (it.occurrenceKey && occIndex.byOccKey?.get(String(it.occurrenceKey)) === node) ||
+      (it.chatNodeKey && (occIndex.byOccKey?.get(String(it.chatNodeKey)) === node || occIndex.byMessageId?.get(String(it.chatNodeKey)) === node)) ||
+      (it.callId && occIndex.byCallId?.get(String(it.callId)) === node) ||
+      (it.messageId && occIndex.byMessageId?.get(String(it.messageId)) === node),
+    )
+    const tCnt = Number(it.turnCount)
+    const tTop = Number(it.turnDomTop)
+    const tBot = Number(it.turnDomBottom)
+    const dTop = Number(it.domTop)
+    const dBot = Number(it.domBottom)
+    if (
+      !hasExactDirectIdentity &&
+      Number.isFinite(tCnt) &&
+      tCnt > 1 &&
+      Number.isFinite(tTop) &&
+      Number.isFinite(tBot) &&
+      tBot > tTop &&
+      Number.isFinite(dTop) &&
+      Number.isFinite(dBot) &&
+      dBot > dTop
+    ) {
+      const turnNodes = occIndex.byTurn?.get(String(it.turn || '')) || []
+      const sameRolePool = turnNodes.filter((n) => {
+        const pk = String(n.placement?.kind || n.kind || '').toLowerCase()
+        return it.kind === 'user' ? pk === 'user' : pk !== 'user'
+      })
+      if (sameRolePool.length <= 1) {
+        const tSpan = tBot - tTop
+        const nb = getNodeFlowBounds(node, isTB)
+        const localStart = Math.max(0, Math.min(1, (dTop - tTop) / tSpan))
+        const localEnd = Math.max(localStart, Math.min(1, (dBot - tTop) / tSpan))
+        const localSpan = localEnd - localStart
+        const visStart = localStart + localSpan * sFrac
+        const visEnd = Math.max(visStart, localStart + localSpan * eFrac)
+        pushMatchedSegment(
+          node,
+          it,
+          visStart,
+          visEnd,
+          dTop,
+          dBot,
+          nb.start + nb.span * localStart,
+          nb.start + nb.span * localEnd,
+        )
+        continue
+      }
     }
 
     pushMatchedSegment(node, it, sFrac, eFrac)
@@ -765,12 +907,24 @@ export function computeSyncedViewportOverlay({
         minFlow: Infinity,
         maxFlow: -Infinity,
         entries: [],
+        domSegments: [],
       }
       laneBuckets.set(laneKey, bucket)
     }
     bucket.entries.push(e)
     if (e.segStart < bucket.minFlow) bucket.minFlow = e.segStart
     if (e.segEnd > bucket.maxFlow) bucket.maxFlow = e.segEnd
+  }
+
+  for (let i = 0; i < rawDomSegments.length; i++) {
+    const seg = rawDomSegments[i]
+    const laneKey =
+      occIndex.laneKeyByNodeId?.get(seg.node.id) ||
+      `${seg.node.sessionId || ''}::${seg.node.isFrozen ? 'frozen' : 'main'}::${Math.round(
+        (isTB ? (seg.node.railX ?? seg.node.x) : (seg.node.railY ?? seg.node.y)) / 6,
+      ) * 6}`
+    const bucket = laneBuckets.get(laneKey)
+    if (bucket) bucket.domSegments.push(seg)
   }
 
   const bands = []
@@ -795,6 +949,7 @@ export function computeSyncedViewportOverlay({
       startFrac: bucket.entries[0]?.startFrac ?? 0,
       endFrac: bucket.entries[bucket.entries.length - 1]?.endFrac ?? 1,
       entries: bucket.entries,
+      domSegments: bucket.domSegments,
     })
   }
 
@@ -823,7 +978,7 @@ export function computeSyncedViewportOverlay({
 
     for (let i = 0; i < bands.length; i++) {
       const band = bands[i]
-      const proj = projectPointerOntoBand(band, py)
+      const proj = projectPointerOntoBand(band, py, viewBounds)
       if (!proj) continue
       if (
         !bestProj ||

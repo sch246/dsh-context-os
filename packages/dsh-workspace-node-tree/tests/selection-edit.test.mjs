@@ -1965,3 +1965,171 @@ test('14. Context-rail intent chapters: extracts bands & markers from intent_tre
     env.cleanup()
   }
 })
+
+test('15. Authoritative event-sourced intentActivity drives turn-bounded chapter spans, finish caps, active-turn capsule highlight, and graceful 404 fallback', async () => {
+  const ReactMod = require('react')
+  const env = setupDomEnv(ReactMod)
+  const ReactDOMClientMod = require('react-dom/client')
+  const fixture = buildEditableFixture()
+  const origFetch = globalThis.fetch
+
+  // Put misleading regex text on placements (N-deadbeef) to verify authoritative spans ignore regex noise
+  fixture.trees[fixture.mainSid].placements[0].turn = 1
+  fixture.trees[fixture.mainSid].placements[0].title = 'mentions N-deadbeef casually'
+  fixture.trees[fixture.mainSid].placements[1].turn = 2
+  fixture.trees[fixture.mainSid].placements[2].turn = 3
+  fixture.trees[fixture.mainSid].placements[3].turn = 4
+  fixture.trees[fixture.mainSid].placements[4].turn = 5
+
+  // Legacy session (no activity entry) still falls back to regex
+  fixture.trees[fixture.subSid].placements[0].title = 'intent_tree create N-legacy11'
+  fixture.trees[fixture.subSid].placements[0].summary = 'legacy fallback N-legacy11'
+
+  const intentLinks = {
+    [fixture.mainSid]: [
+      { nodeId: 'N-aaaa1111', title: '第一阶段任务', status: 'accepted', isActiveTurn: false },
+      { nodeId: 'N-bbbb2222', title: '当前推进任务', status: 'running', isActiveTurn: true },
+      { nodeId: 'N-cccc3333', title: '顺手收尾项', status: 'accepted', isActiveTurn: false },
+      { nodeId: 'N-deadbeef', title: '无关旧引用', status: 'running', isActiveTurn: false },
+    ],
+    [fixture.subSid]: [
+      { nodeId: 'N-legacy11', title: '旧会话回退任务', status: 'running', isActiveTurn: false },
+    ],
+  }
+
+  const intentActivity = {
+    workspace: fixture.ws,
+    revision: 9,
+    runningSessionIds: [fixture.mainSid],
+    currentTurnBySession: { [fixture.mainSid]: 5 },
+    activeSpanBySession: { [fixture.mainSid]: { startTurn: 3, nodeIds: ['N-bbbb2222'] } },
+    spansBySession: {
+      [fixture.mainSid]: [
+        {
+          startTurn: 1,
+          endTurn: 2,
+          lastTurn: 2,
+          open: false,
+          closeReason: 'finished',
+          nodes: [{ nodeId: 'N-aaaa1111', title: '第一阶段任务', status: 'accepted', finishTurn: 2, active: false }],
+        },
+        {
+          startTurn: 3,
+          endTurn: null,
+          lastTurn: 5,
+          open: true,
+          nodes: [{ nodeId: 'N-bbbb2222', title: '当前推进任务', status: 'running', active: true, claimOnly: true }],
+        },
+      ],
+    },
+    touchesBySession: {
+      [fixture.mainSid]: [
+        { nodeId: 'N-cccc3333', title: '顺手收尾项', action: 'finish', turn: 4 },
+      ],
+    },
+  }
+
+  for (const dir of ['lr', 'tb']) {
+    const lay = env.helpers.computeTidyTreeLayout(fixture.graphResp, fixture.trees, {}, { direction: dir })
+    const chapters = env.helpers.computeIntentChapterOverlays({
+      layout: lay,
+      graph: fixture.graphResp,
+      expandedTrees: fixture.trees,
+      intentLinks,
+      intentActivity,
+      direction: dir,
+    })
+
+    const mainBands = chapters.bands.filter((b) => b.sessionId === fixture.mainSid)
+    const b1 = mainBands.find((b) => b.nodeId === 'N-aaaa1111')
+    const b2 = mainBands.find((b) => b.nodeId === 'N-bbbb2222')
+    const b3 = mainBands.find((b) => b.nodeId === 'N-cccc3333')
+    const bNoise = mainBands.find((b) => b.nodeId === 'N-deadbeef')
+
+    assert.ok(b1 && b1.authoritative && b1.startTurn === 1 && b1.endTurn === 2 && b1.hasEndCap && !b1.openTail, `${dir}: N-aaaa1111 must be T1-T2 closed authoritative band`)
+    assert.ok(b2 && b2.authoritative && b2.startTurn === 3 && b2.endTurn === 5 && !b2.hasEndCap && b2.openTail, `${dir}: N-bbbb2222 must be T3-T5 open authoritative band`)
+    assert.ok(b3 && b3.authoritative && b3.startTurn === 4 && b3.endTurn === 4 && b3.hasEndCap, `${dir}: standalone finish touch N-cccc3333 must render crisp T4 end cap`)
+    assert.equal(bNoise, undefined, `${dir}: authoritative spans must ignore unrelated regex mention N-deadbeef`)
+
+    // Legacy session with zero activity records still gets regex fallback
+    const legacyBand = chapters.bands.find((b) => b.sessionId === fixture.subSid && b.nodeId === 'N-legacy11')
+    assert.ok(legacyBand && !legacyBand.authoritative, `${dir}: legacy session with no activity records must fall back cleanly to regex`)
+  }
+
+  // Graceful 404 check on createIntentLinksFetcher().loadActivity() without disabling load()
+  let activityCalls = 0
+  let linksCalls = 0
+  const fetcher = env.helpers.createIntentLinksFetcher({
+    fetchImpl: async (url) => {
+      const u = String(url)
+      if (u.includes('.activity')) {
+        activityCalls += 1
+        return { ok: false, status: 404, json: async () => ({ ok: false }) }
+      }
+      linksCalls += 1
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => '' },
+        json: async () => ({ ok: true, bySessionId: intentLinks }),
+      }
+    },
+  })
+  const actRes = await fetcher.loadActivity(fixture.ws)
+  assert.equal(actRes, null, '404 on .activity must return null without throwing')
+  assert.equal(fetcher.isDisabled(), false, '404 on .activity must NOT disable main session-links fetcher')
+  const linksRes = await fetcher.load(fixture.ws)
+  assert.ok(linksRes && Array.isArray(linksRes[fixture.mainSid]), 'load() must continue working normally after .activity 404')
+  assert.equal(activityCalls, 1)
+  assert.equal(linksCalls, 1)
+
+  // Running capsule prioritizes isActiveTurn pill first with active-turn highlight while preserving history in tooltip
+  let root = null
+  try {
+    env.w.__DSH_INTENT_TREE_LINKS__ = { [fixture.ws]: intentLinks }
+    fixture.graphResp.nodes.find((n) => n.id === fixture.mainSid).isRunning = true
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('dsh-intent-tree.activity')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, ...intentActivity }) }
+      }
+      if (u.includes('dsh-intent-tree.session-links') || u.includes('dsh-intent-tree.snapshot')) {
+        return { ok: false, status: 404, json: async () => ({}) }
+      }
+      if (u.includes('session-tree')) {
+        const sid = new URL(u, 'http://127.0.0.1').searchParams.get('sessionId')
+        const payload = fixture.trees[sid] || { ok: true, sessionId: sid, placements: [] }
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(fixture.graphResp), json: async () => fixture.graphResp }
+    }
+
+    const mount = env.w.document.getElementById('mount')
+    root = ReactDOMClientMod.createRoot(mount)
+    await ReactMod.act(async () => {
+      root.render(ReactMod.createElement(env.helpers.NodeTreeApp, {
+        ctx: {},
+        sessionId: fixture.mainSid,
+        useSessions: (sel) => sel({
+          byId: { [fixture.mainSid]: { id: fixture.mainSid, cwd: fixture.ws, status: 'running', retainedBy: { mainView: 1 } } },
+        }),
+      }))
+      await new Promise((r) => setTimeout(r, 90))
+    })
+
+    const activePill = mount.querySelector('[data-nt-intent-tag="N-bbbb2222"]')
+    assert.ok(activePill, 'active-turn intent pill must render on running session capsule')
+    assert.equal(activePill.getAttribute('data-nt-active-turn'), '1', 'active-turn pill must carry data-nt-active-turn="1"')
+    assert.equal(activePill.classList.contains('active-turn'), true, 'active-turn pill must carry .active-turn class')
+
+    const tagsContainer = mount.querySelector('[data-nt-intent-tags="s-main"]')
+    const renderedPills = [...tagsContainer.querySelectorAll('[data-nt-intent-tag]')]
+    assert.equal(renderedPills[0]?.getAttribute('data-nt-intent-tag'), 'N-bbbb2222', 'active-turn pill must sort first on capsule')
+  } finally {
+    globalThis.fetch = origFetch
+    if (root) {
+      await ReactMod.act(async () => { root.unmount() })
+    }
+    env.cleanup()
+  }
+})

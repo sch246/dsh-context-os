@@ -1441,9 +1441,18 @@ function parseLog(filePath, sessionId, { refresh = false, acpSidecarPath = null 
         (typeof d?.source?.senderSessionId === 'string' && d.source.senderSessionId.trim()) ||
         (typeof d?.source?.fromSessionId === 'string' && d.source.fromSessionId.trim()) ||
         null
-      const explicitTurn = Number(d.turn) > 0 ? Number(d.turn) : 0
+      const explicitTurn = Number(d.turn) > 0 ? Number(d.turn) : (currentTurn > 0 ? currentTurn : 0)
       // Extract structured subagent relay / settlement notices BEFORE host-injection filtering drops them!
-      if (srcKind === 'agent-message') {
+      // Skip a subagent's initial turn-1 spawn assignment relay (`form: 'relay'` arriving before any
+      // turn-1 user/tool/assistant activity), since the spawn edge already represents initial delegation.
+      const firstTurnRec = turns.get(1)
+      const isInitialSpawnRelay =
+        srcKind === 'agent-message' &&
+        String(d?.source?.form || '').toLowerCase() === 'relay' &&
+        explicitTurn <= 1 &&
+        turnOrder.length <= 1 &&
+        (!firstTurnRec || (firstTurnRec.users.length === 0 && firstTurnRec.tools.length === 0 && firstTurnRec.assistants.length === 0))
+      if (srcKind === 'agent-message' && !isInitialSpawnRelay) {
         const agentMatch = /Agent\s+([^\s.,:;!?()]+)\s+sent a message:/i.exec(text || '')
         const senderName =
           (typeof d?.source?.sender === 'string' && d.source.sender.trim()) ||

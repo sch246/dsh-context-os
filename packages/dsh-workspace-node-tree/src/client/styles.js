@@ -639,6 +639,17 @@ export const CSS = `
   background: var(--nt-btn-hover);
 }
 
+.nt-intent-pill.active-turn {
+  border-color: rgba(37, 99, 235, 0.55);
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--nt-text);
+}
+
+.nt-root.dark .nt-intent-pill.active-turn {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.12);
+}
+
 .nt-intent-dot {
   width: 4.5px;
   height: 4.5px;

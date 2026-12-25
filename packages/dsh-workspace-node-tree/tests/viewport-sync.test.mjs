@@ -738,3 +738,116 @@ test('17. Scrolled-past expanded container tail padding with 0 visible descendan
   assert.equal(overlay.bands[0].flowStart, 98, 'tail 2% of scrolled-past group must stay at x=98, never yank back to child #0')
   assert.equal(overlay.bands[0].flowEnd, 130)
 })
+
+test('18. Live-generating turn with 10 DOM steps mapped to 1 shared process node highlights ONLY visible slice & moves mouse pointer monotonically', () => {
+  const sid = 's-live-stream-slice'
+  const nodes = [
+    {
+      id: `ctx::${sid}::p_user`,
+      sessionId: sid,
+      kind: 'context',
+      placementId: 'p_user',
+      placement: { id: 'p_user', turn: 50, kind: 'user' },
+      x: 15,
+      y: 100,
+      w: 30,
+      h: 18,
+      railY: 100,
+    },
+    {
+      id: `ctx::${sid}::p_proc`,
+      sessionId: sid,
+      kind: 'context',
+      placementId: 'p_proc',
+      placement: { id: 'p_proc', turn: 50, kind: 'auto-group' },
+      x: 130,
+      y: 100,
+      w: 200, // [30..230]
+      h: 18,
+      railY: 100,
+    },
+  ]
+  const occ = buildOccurrenceIndex(nodes, sid, 'lr')
+
+  // Full turn non-user DOM spans 1000px: [-400..600]. Currently visible: steps #4 (domTop=0..100) and #5 (domTop=100..200)
+  // out of 10 total steps in viewport [0..200] -> exact visible slice is [40%..60%] of p_proc ([110..150]), NOT full [30..230]!
+  const visibleItems = [
+    {
+      turn: 50,
+      kind: 'tool',
+      textSnippet: 'step 4 streaming',
+      turnIndex: 4,
+      turnCount: 10,
+      turnDomTop: -400,
+      turnDomBottom: 600,
+      turnStartFrac: 0.4,
+      turnEndFrac: 0.6,
+      startFrac: 0,
+      endFrac: 1,
+      domTop: 0,
+      domBottom: 100,
+    },
+    {
+      turn: 50,
+      kind: 'tool',
+      textSnippet: 'step 5 streaming',
+      turnIndex: 5,
+      turnCount: 10,
+      turnDomTop: -400,
+      turnDomBottom: 600,
+      turnStartFrac: 0.4,
+      turnEndFrac: 0.6,
+      startFrac: 0,
+      endFrac: 1,
+      domTop: 100,
+      domBottom: 200,
+    },
+  ]
+
+  const resTop = computeSyncedViewportOverlay({
+    visibleItems,
+    pointerClientY: 50, // midpoint of step #4 -> 45% of [30..230] = 120
+    viewBounds: { top: 0, bottom: 200 },
+    occIndex: occ,
+    direction: 'lr',
+  })
+  const resBot = computeSyncedViewportOverlay({
+    visibleItems,
+    pointerClientY: 150, // midpoint of step #5 -> 55% of [30..230] = 140
+    viewBounds: { top: 0, bottom: 200 },
+    occIndex: occ,
+    direction: 'lr',
+  })
+
+  assert.equal(resTop.bands.length, 1)
+  assert.equal(resTop.bands[0].flowStart, 110, 'must cover only 40%..60% of streaming node (start=110), NOT full-cover 30')
+  assert.equal(resTop.bands[0].flowEnd, 150, 'must cover only 40%..60% of streaming node (end=150), NOT full-cover 230')
+  assert.equal(resTop.pointer.flowCoord, 120, 'pointer at midpoint of step #4 maps to 120')
+  assert.equal(resBot.pointer.flowCoord, 140, 'pointer at midpoint of step #5 maps monotonically to 140 (no jump back to 30!)')
+})
+
+test('19. Per-DOM domSegments prevent merged non-adjacent rows from shadowing intermediate nodes under mouse pointer', () => {
+  const sid = 's-non-adjacent-dom'
+  const nodes = [
+    { id: `ctx::${sid}::p1`, sessionId: sid, kind: 'context', placementId: 'p1', placement: { id: 'p1', turn: 1, kind: 'assistant' }, x: 20, y: 100, w: 40, h: 18, railY: 100 },
+    { id: `ctx::${sid}::p2`, sessionId: sid, kind: 'context', placementId: 'p2', placement: { id: 'p2', turn: 1, kind: 'tool-pair' }, x: 70, y: 100, w: 40, h: 18, railY: 100 },
+  ]
+  const occ = buildOccurrenceIndex(nodes, sid, 'lr')
+
+  // Suppose two separate DOM elements both resolved to p1 around p2 (domTop 0..100 and 200..300),
+  // while p2 sits cleanly in the middle (domTop 100..200).
+  const resMid = computeSyncedViewportOverlay({
+    visibleItems: [
+      { placementId: 'p1', startFrac: 0, endFrac: 0.5, domTop: 0, domBottom: 100 },
+      { placementId: 'p2', startFrac: 0, endFrac: 1, domTop: 100, domBottom: 200 },
+      { placementId: 'p1', startFrac: 0.5, endFrac: 1, domTop: 200, domBottom: 300 },
+    ],
+    pointerClientY: 150, // strictly inside p2 (100..200)
+    viewBounds: { top: 0, bottom: 300 },
+    occIndex: occ,
+    direction: 'lr',
+  })
+
+  assert.equal(resMid.pointer.nodeId, `ctx::${sid}::p2`, 'pointer inside p2 must hit p2, never shadowed by merged p1 [0..300]')
+  assert.equal(resMid.pointer.flowCoord, 70, 'midpoint of p2 [50..90] must project to 70')
+})

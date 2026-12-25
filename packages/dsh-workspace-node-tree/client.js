@@ -647,6 +647,17 @@ window.__ModuleLoader__.load({
   background: var(--nt-btn-hover);
 }
 
+.nt-intent-pill.active-turn {
+  border-color: rgba(37, 99, 235, 0.55);
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--nt-text);
+}
+
+.nt-root.dark .nt-intent-pill.active-turn {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.12);
+}
+
 .nt-intent-dot {
   width: 4.5px;
   height: 4.5px;
@@ -2647,6 +2658,11 @@ window.__ModuleLoader__.load({
 				const ownerPid = String(n.ownerPlacementId || "");
 				if (ownPid && (!isContainerChild || ownPid !== ownerPid)) setPreferActive(byPlacementId, ownPid, n);
 				setPreferActive(byOccKey, n.occurrenceKey || p?.occurrenceKey || p?.key || "", n);
+				const chatNodeKey = p?.chatNodeKey || n.chatNodeKey || "";
+				if (chatNodeKey) {
+					setPreferActive(byOccKey, chatNodeKey, n);
+					setPreferActive(byMessageId, chatNodeKey, n);
+				}
 				if (isContainerChild && ownerPid) {
 					addToMulti(childrenByOwnerPid, ownerPid, n);
 					if (Array.isArray(n.slotPath) && n.slotPath.length > 0) {
@@ -2735,6 +2751,11 @@ window.__ModuleLoader__.load({
 			const isNestedOcc = occ.includes("/");
 			if (occ) {
 				const hit = occIndex.byOccKey.get(occ);
+				if (hit) return hit;
+			}
+			if (desc.chatNodeKey) {
+				const ck = String(desc.chatNodeKey);
+				const hit = occIndex.byOccKey.get(ck) || occIndex.byMessageId.get(ck);
 				if (hit) return hit;
 			}
 			const ownerPid = String(desc.placementId || (occ.startsWith("p:") ? occ.slice(2).split("/")[0] : "") || "").trim();
@@ -2929,50 +2950,72 @@ window.__ModuleLoader__.load({
 		* ALWAYS computes fraction from `(py - domTop) / (domBottom - domTop)` — NEVER
 		* reads `item.pointerFrac` (which carries readingCenter in production).
 		*/
-		function projectPointerOntoBand(band, py) {
-			const entriesWithDom = band.entries.filter((e) => e.domTop != null && e.domBottom != null && e.domBottom > e.domTop).sort((a, b) => a.domTop - b.domTop);
-			if (entriesWithDom.length === 0) return null;
-			for (let i = 0; i < entriesWithDom.length; i++) {
-				const e = entriesWithDom[i];
+		function projectPointerOntoBand(band, py, viewBounds = null) {
+			const segs = (Array.isArray(band.domSegments) && band.domSegments.length > 0 ? band.domSegments : band.entries).filter((e) => e.domTop != null && e.domBottom != null && e.domBottom > e.domTop).sort((a, b) => a.domTop - b.domTop || a.domBottom - a.domTop - (b.domBottom - b.domTop));
+			if (segs.length === 0) return null;
+			let bestHit = null;
+			for (let i = 0; i < segs.length; i++) {
+				const e = segs[i];
 				if (py >= e.domTop && py <= e.domBottom) {
-					const fullSpan = Math.max(1, e.domBottom - e.domTop);
-					const frac = Math.max(0, Math.min(1, (py - e.domTop) / fullSpan));
-					return {
-						exact: true,
-						distance: 0,
-						flowCoord: e.nb.start + e.nb.span * frac,
-						targetNodeId: e.node.id
+					const h = e.domBottom - e.domTop;
+					if (!bestHit || h < bestHit.h) bestHit = {
+						e,
+						h
 					};
 				}
 			}
-			for (let i = 0; i < entriesWithDom.length - 1; i++) {
-				const a = entriesWithDom[i];
-				const b = entriesWithDom[i + 1];
+			if (bestHit) {
+				const e = bestHit.e;
+				const fullSpan = Math.max(1, e.domBottom - e.domTop);
+				const frac = Math.max(0, Math.min(1, (py - e.domTop) / fullSpan));
+				const mapStart = Number.isFinite(e.fullFlowStart) ? e.fullFlowStart : e.nb.start;
+				return {
+					exact: true,
+					distance: 0,
+					flowCoord: mapStart + ((Number.isFinite(e.fullFlowEnd) ? e.fullFlowEnd : e.nb.start + e.nb.span) - mapStart) * frac,
+					targetNodeId: e.node.id
+				};
+			}
+			for (let i = 0; i < segs.length - 1; i++) {
+				const a = segs[i];
+				const b = segs[i + 1];
 				if (py > a.domBottom && py < b.domTop) {
 					const gapH = Math.max(1, b.domTop - a.domBottom);
 					const t = (py - a.domBottom) / gapH;
+					const aEnd = Number.isFinite(a.fullFlowEnd) ? a.fullFlowEnd : a.segEnd;
+					const bStart = Number.isFinite(b.fullFlowStart) ? b.fullFlowStart : b.segStart;
 					return {
 						exact: false,
 						inGap: true,
 						distance: Math.min(py - a.domBottom, b.domTop - py),
-						flowCoord: a.segEnd + (b.segStart - a.segEnd) * t,
+						flowCoord: aEnd + (bStart - aEnd) * t,
 						targetNodeId: t < .5 ? a.node.id : b.node.id
 					};
 				}
 			}
-			if (py < entriesWithDom[0].domTop) return {
-				exact: false,
-				inGap: false,
-				distance: entriesWithDom[0].domTop - py,
-				flowCoord: band.flowStart,
-				targetNodeId: entriesWithDom[0].node.id
-			};
-			const last = entriesWithDom[entriesWithDom.length - 1];
+			if (py < segs[0].domTop) {
+				const first = segs[0];
+				const topEdge = viewBounds && Number.isFinite(viewBounds.top) ? viewBounds.top : first.domTop;
+				const leadSpan = first.domTop - topEdge;
+				const firstFlowStart = Number.isFinite(first.fullFlowStart) ? first.fullFlowStart : first.segStart;
+				const coord = leadSpan > 4 ? band.flowStart + (firstFlowStart - band.flowStart) * Math.max(0, Math.min(1, (py - topEdge) / leadSpan)) : band.flowStart;
+				return {
+					exact: false,
+					inGap: false,
+					distance: first.domTop - py,
+					flowCoord: coord,
+					targetNodeId: first.node.id
+				};
+			}
+			const last = segs[segs.length - 1];
+			const trailSpan = (viewBounds && Number.isFinite(viewBounds.bottom) ? viewBounds.bottom : last.domBottom) - last.domBottom;
+			const lastFlowEnd = Number.isFinite(last.fullFlowEnd) ? last.fullFlowEnd : last.segEnd;
+			const coord = trailSpan > 4 ? lastFlowEnd + (band.flowEnd - lastFlowEnd) * Math.max(0, Math.min(1, (py - last.domBottom) / trailSpan)) : band.flowEnd;
 			return {
 				exact: false,
 				inGap: false,
 				distance: py - last.domBottom,
-				flowCoord: band.flowEnd,
+				flowCoord: coord,
 				targetNodeId: last.node.id
 			};
 		}
@@ -2988,8 +3031,9 @@ window.__ModuleLoader__.load({
 				matchedEntries: []
 			};
 			const matchedEntries = [];
+			const rawDomSegments = [];
 			const seenNodeRange = /* @__PURE__ */ new Map();
-			const pushMatchedSegment = (node, it, sFrac, eFrac, domTopOverride = null, domBottomOverride = null) => {
+			const pushMatchedSegment = (node, it, sFrac, eFrac, domTopOverride = null, domBottomOverride = null, fullFlowStartOverride = null, fullFlowEndOverride = null) => {
 				const clampedS = Math.max(0, Math.min(1, sFrac));
 				const clampedE = Math.max(clampedS, Math.min(1, eFrac));
 				const nb = getNodeFlowBounds(node, isTB);
@@ -2997,6 +3041,16 @@ window.__ModuleLoader__.load({
 				const segEnd = Math.max(segStart + 1, nb.start + nb.span * clampedE);
 				const dTop = domTopOverride != null ? domTopOverride : it.domTop != null && Number.isFinite(Number(it.domTop)) ? Number(it.domTop) : null;
 				const dBot = domBottomOverride != null ? domBottomOverride : it.domBottom != null && Number.isFinite(Number(it.domBottom)) ? Number(it.domBottom) : null;
+				if (dTop != null && dBot != null && dBot > dTop) rawDomSegments.push({
+					node,
+					nb,
+					domTop: dTop,
+					domBottom: dBot,
+					segStart,
+					segEnd,
+					fullFlowStart: Number.isFinite(fullFlowStartOverride) ? fullFlowStartOverride : nb.start,
+					fullFlowEnd: Number.isFinite(fullFlowEndOverride) ? fullFlowEndOverride : nb.end
+				});
 				const prev = seenNodeRange.get(node.id);
 				if (prev) {
 					prev.startFrac = Math.min(prev.startFrac, clampedS);
@@ -3054,10 +3108,41 @@ window.__ModuleLoader__.load({
 					continue;
 				}
 				if (node.kind === "context" && String(it.occurrenceKey || "").includes("/") && it.parentPlacementId && String(it.parentPlacementId) === String(node.placementId || getPlacementId(node.placement)) && Number.isFinite(Number(it.parentStartFrac)) && Number.isFinite(Number(it.parentEndFrac))) {
-					sFrac = Math.max(0, Math.min(1, Number(it.parentStartFrac)));
-					eFrac = Math.max(sFrac, Math.min(1, Number(it.parentEndFrac)));
-					pushMatchedSegment(node, it, sFrac, eFrac, Number.isFinite(Number(it.parentDomTop)) ? Number(it.parentDomTop) : null, Number.isFinite(Number(it.parentDomBottom)) ? Number(it.parentDomBottom) : null);
+					const pTop = Number(it.parentDomTop);
+					const pBot = Number(it.parentDomBottom);
+					const dTop = Number(it.domTop);
+					const dBot = Number(it.domBottom);
+					const nb = getNodeFlowBounds(node, isTB);
+					const pS = Math.max(0, Math.min(1, Number(it.parentStartFrac)));
+					const pE = Math.max(pS, Math.min(1, Number(it.parentEndFrac)));
+					if (Number.isFinite(pTop) && Number.isFinite(pBot) && pBot > pTop && Number.isFinite(dTop) && Number.isFinite(dBot) && dBot > dTop) {
+						const pSpan = pBot - pTop;
+						const localStart = Math.max(0, Math.min(1, (dTop - pTop) / pSpan));
+						const localEnd = Math.max(localStart, Math.min(1, (dBot - pTop) / pSpan));
+						pushMatchedSegment(node, it, pS, pE, dTop, dBot, nb.start + nb.span * localStart, nb.start + nb.span * localEnd);
+					} else pushMatchedSegment(node, it, pS, pE, Number.isFinite(pTop) ? pTop : null, Number.isFinite(pBot) ? pBot : null);
 					continue;
+				}
+				const hasExactDirectIdentity = Boolean(it.placementId && occIndex.byPlacementId?.get(String(it.placementId)) === node || it.occurrenceKey && occIndex.byOccKey?.get(String(it.occurrenceKey)) === node || it.chatNodeKey && (occIndex.byOccKey?.get(String(it.chatNodeKey)) === node || occIndex.byMessageId?.get(String(it.chatNodeKey)) === node) || it.callId && occIndex.byCallId?.get(String(it.callId)) === node || it.messageId && occIndex.byMessageId?.get(String(it.messageId)) === node);
+				const tCnt = Number(it.turnCount);
+				const tTop = Number(it.turnDomTop);
+				const tBot = Number(it.turnDomBottom);
+				const dTop = Number(it.domTop);
+				const dBot = Number(it.domBottom);
+				if (!hasExactDirectIdentity && Number.isFinite(tCnt) && tCnt > 1 && Number.isFinite(tTop) && Number.isFinite(tBot) && tBot > tTop && Number.isFinite(dTop) && Number.isFinite(dBot) && dBot > dTop) {
+					if ((occIndex.byTurn?.get(String(it.turn || "")) || []).filter((n) => {
+						const pk = String(n.placement?.kind || n.kind || "").toLowerCase();
+						return it.kind === "user" ? pk === "user" : pk !== "user";
+					}).length <= 1) {
+						const tSpan = tBot - tTop;
+						const nb = getNodeFlowBounds(node, isTB);
+						const localStart = Math.max(0, Math.min(1, (dTop - tTop) / tSpan));
+						const localEnd = Math.max(localStart, Math.min(1, (dBot - tTop) / tSpan));
+						const localSpan = localEnd - localStart;
+						const visStart = localStart + localSpan * sFrac;
+						pushMatchedSegment(node, it, visStart, Math.max(visStart, localStart + localSpan * eFrac), dTop, dBot, nb.start + nb.span * localStart, nb.start + nb.span * localEnd);
+						continue;
+					}
 				}
 				pushMatchedSegment(node, it, sFrac, eFrac);
 			}
@@ -3081,13 +3166,20 @@ window.__ModuleLoader__.load({
 						crossMax,
 						minFlow: Infinity,
 						maxFlow: -Infinity,
-						entries: []
+						entries: [],
+						domSegments: []
 					};
 					laneBuckets.set(laneKey, bucket);
 				}
 				bucket.entries.push(e);
 				if (e.segStart < bucket.minFlow) bucket.minFlow = e.segStart;
 				if (e.segEnd > bucket.maxFlow) bucket.maxFlow = e.segEnd;
+			}
+			for (let i = 0; i < rawDomSegments.length; i++) {
+				const seg = rawDomSegments[i];
+				const laneKey = occIndex.laneKeyByNodeId?.get(seg.node.id) || `${seg.node.sessionId || ""}::${seg.node.isFrozen ? "frozen" : "main"}::${Math.round((isTB ? seg.node.railX ?? seg.node.x : seg.node.railY ?? seg.node.y) / 6) * 6}`;
+				const bucket = laneBuckets.get(laneKey);
+				if (bucket) bucket.domSegments.push(seg);
 			}
 			const bands = [];
 			let idx = 0;
@@ -3110,7 +3202,8 @@ window.__ModuleLoader__.load({
 					crossSpan,
 					startFrac: bucket.entries[0]?.startFrac ?? 0,
 					endFrac: bucket.entries[bucket.entries.length - 1]?.endFrac ?? 1,
-					entries: bucket.entries
+					entries: bucket.entries,
+					domSegments: bucket.domSegments
 				});
 			}
 			let primaryBand = bands[0];
@@ -3129,7 +3222,7 @@ window.__ModuleLoader__.load({
 				let bestProj = null;
 				for (let i = 0; i < bands.length; i++) {
 					const band = bands[i];
-					const proj = projectPointerOntoBand(band, py);
+					const proj = projectPointerOntoBand(band, py, viewBounds);
 					if (!proj) continue;
 					if (!bestProj || proj.exact && !bestProj.exact || proj.exact === bestProj.exact && proj.inGap && !bestProj.inGap || proj.exact === bestProj.exact && Boolean(proj.inGap) === Boolean(bestProj.inGap) && proj.distance < bestProj.distance) {
 						bestBand = band;
@@ -3343,6 +3436,549 @@ window.__ModuleLoader__.load({
 				ancestors,
 				sessionsToExpand: [sid, ...ancestors],
 				windowOffsetUpdates
+			};
+		}
+		// src/client/chat-snapshot-live.js
+		const SKIP_CHAT_NODE_KINDS = /* @__PURE__ */ new Set([
+			"turn-process",
+			"turn-tail",
+			"turn-trigger",
+			"context"
+		]);
+		function shortPreview(raw, maxLen) {
+			const s = String(raw || "").replace(/\s+/g, " ").trim();
+			if (!s) return "";
+			return s.length <= maxLen ? s : `${s.slice(0, Math.max(1, maxLen - 1))}…`;
+		}
+		function normalizeTextFingerprint(raw, maxLen = 48) {
+			return String(raw || "").replace(/[`*_~#>[\]()]/g, " ").replace(/\s+/g, " ").trim().toLowerCase().slice(0, maxLen);
+		}
+		function extractTextFromContent(content) {
+			if (typeof content === "string") return content;
+			if (!Array.isArray(content)) return "";
+			const parts = [];
+			for (let i = 0; i < content.length; i++) {
+				const part = content[i];
+				if (!part) continue;
+				if (typeof part === "string") parts.push(part);
+				else if (typeof part.text === "string" && part.text) parts.push(part.text);
+				else if (part.type === "image" || part.kind === "image") parts.push("[image]");
+			}
+			return parts.join("\n");
+		}
+		function resolveTurnFromNode(node) {
+			const data = node?.data;
+			if (data && typeof data.turn === "number" && Number.isFinite(data.turn)) return data.turn;
+			if (data?.root && typeof data.root.turn === "number" && Number.isFinite(data.root.turn)) return data.root.turn;
+			const loc = node?.location;
+			if (loc && (loc.kind === "turn" || loc.kind === "step") && typeof loc.turn?.turn === "number") return loc.turn.turn;
+			return null;
+		}
+		function resolveStepFromNode(node) {
+			const data = node?.data;
+			if (data && typeof data.step === "number" && Number.isFinite(data.step)) return data.step;
+			if (data?.root && typeof data.root.step === "number" && Number.isFinite(data.root.step)) return data.root.step;
+			const loc = node?.location;
+			if (loc && loc.kind === "step" && typeof loc.step === "number") return loc.step;
+			return null;
+		}
+		function extractUsageOutputTokens(usage) {
+			if (!usage || typeof usage !== "object") return 0;
+			const candidates = [
+				usage.outputTokens,
+				usage.output_tokens,
+				usage.completionTokens,
+				usage.completion_tokens
+			];
+			for (const c of candidates) if (typeof c === "number" && Number.isFinite(c) && c > 0) return Math.round(c);
+			return 0;
+		}
+		function inspectAssistantBlocks(blocks) {
+			const list = Array.isArray(blocks) ? blocks : [];
+			let replyText = "";
+			let reasoningText = "";
+			let hasNonReasoningReply = false;
+			let hasToolCall = false;
+			for (let i = 0; i < list.length; i++) {
+				const b = list[i];
+				if (!b || typeof b !== "object") continue;
+				if (b.kind === "text") {
+					const t = String(b.text || "");
+					if (t.trim() !== "") {
+						hasNonReasoningReply = true;
+						replyText += (replyText ? "\n" : "") + t;
+					}
+				} else if (b.kind === "reasoning") {
+					const r = String(b.text || "");
+					if (r.trim() !== "") reasoningText += (reasoningText ? "\n" : "") + r;
+				} else if (b.kind === "tool-call") hasToolCall = true;
+				else hasNonReasoningReply = true;
+			}
+			return {
+				replyText,
+				reasoningText,
+				hasNonReasoningReply,
+				hasToolCall
+			};
+		}
+		function estimateTokensFromChars(charCount) {
+			if (!charCount || charCount <= 0) return 1;
+			return Math.max(1, Math.round(charCount / 3.5));
+		}
+		function projectSingleChatNode(node, sessionId, prevId) {
+			if (!node || typeof node !== "object") return null;
+			if (node.visibility === "hidden") return null;
+			const rawKind = String(node.kind || "").trim();
+			if (!rawKind || SKIP_CHAT_NODE_KINDS.has(rawKind)) return null;
+			const key = String(node.key || "").trim();
+			if (!key) return null;
+			const turn = resolveTurnFromNode(node);
+			const step = resolveStepFromNode(node);
+			const data = node.data || {};
+			const anchorSeq = typeof node.anchorSeq === "number" && Number.isFinite(node.anchorSeq) ? node.anchorSeq : null;
+			const ts = typeof data.time === "number" && Number.isFinite(data.time) ? data.time : typeof data.root?.time === "number" && Number.isFinite(data.root.time) ? data.root.time : null;
+			let kind = null;
+			let title = "";
+			let summary = "";
+			let tokens = 1;
+			let callId = "";
+			let status = "settled";
+			let isStreaming = false;
+			let hasReplyContent = false;
+			let hasReasoningContent = false;
+			if (rawKind === "user" || rawKind === "steering") {
+				kind = "user";
+				const text = extractTextFromContent(data.content);
+				title = shortPreview(text, 44) || (rawKind === "steering" ? "插话消息" : "用户消息");
+				summary = shortPreview(text, 140);
+				tokens = estimateTokensFromChars(text.length);
+			} else if (rawKind === "assistant-step") {
+				const info = inspectAssistantBlocks(data.blocks);
+				hasReplyContent = info.hasNonReasoningReply;
+				hasReasoningContent = info.reasoningText.length > 0;
+				status = String(data.status || (data.finalNode ? "settled" : "running"));
+				isStreaming = status === "running";
+				if (!hasReplyContent && !hasReasoningContent) {
+					if (status !== "interrupted") return null;
+					kind = "assistant";
+					title = "助手回复（已中断）";
+					summary = title;
+				} else if (hasReplyContent) {
+					kind = "assistant";
+					title = shortPreview(info.replyText, 44) || (isStreaming ? "助手回复中…" : "助手回复");
+					summary = shortPreview(info.replyText, 140);
+					const usageTok = extractUsageOutputTokens(data.usage);
+					tokens = usageTok > 0 ? usageTok : estimateTokensFromChars(info.replyText.length + info.reasoningText.length);
+				} else {
+					kind = "thinking";
+					title = shortPreview(info.reasoningText, 44) || (isStreaming ? "思考中…" : "思考");
+					summary = shortPreview(info.reasoningText, 140);
+					const usageTok = extractUsageOutputTokens(data.usage);
+					tokens = usageTok > 0 ? usageTok : estimateTokensFromChars(info.reasoningText.length);
+				}
+			} else if (rawKind === "tool-call") {
+				const root = data.root;
+				if (!root || typeof root !== "object") return null;
+				kind = "tool-pair";
+				callId = root.callId ? String(root.callId) : "";
+				const toolName = String(root.name || "tool");
+				const settled = "kind" in root;
+				status = settled ? "settled" : "running";
+				isStreaming = !settled;
+				title = toolName;
+				const argsText = typeof root.argsRaw === "string" ? root.argsRaw : typeof root.args?.raw === "string" ? root.args.raw : "";
+				const resultText = settled && typeof root.output === "string" ? root.output : "";
+				summary = shortPreview(argsText ? `${toolName}(${argsText})` : toolName, 140);
+				tokens = estimateTokensFromChars(toolName.length + argsText.length + resultText.length);
+			} else if (rawKind === "manual-compaction" || rawKind === "compaction") {
+				kind = "summary";
+				const text = String(data.compaction?.summary || data.summary || data.command?.name || "上下文压缩");
+				title = shortPreview(text, 44) || "上下文压缩";
+				summary = shortPreview(text, 140);
+				tokens = estimateTokensFromChars(text.length);
+			} else if (rawKind === "command") {
+				kind = "note";
+				const text = String(data.name || data.command || "命令");
+				title = shortPreview(text, 44);
+				summary = shortPreview(text, 140);
+				tokens = estimateTokensFromChars(text.length);
+			} else if (rawKind === "turn-error" || rawKind === "turn-max-tokens" || rawKind === "model-retry") {
+				kind = "note";
+				const text = String(data.error?.message || data.message || data.current?.error?.message || (rawKind === "turn-max-tokens" ? "达到最大输出长度" : rawKind === "model-retry" ? "模型重试" : "回合错误"));
+				title = shortPreview(text, 44);
+				summary = shortPreview(text, 140);
+				tokens = estimateTokensFromChars(text.length);
+			} else return null;
+			return {
+				id: `live_${key}`,
+				placementId: `live_${key}`,
+				occurrenceKey: key,
+				chatNodeKey: key,
+				messageId: key,
+				nodeId: callId || key,
+				callId: callId || void 0,
+				parentId: prevId,
+				sessionId,
+				kind,
+				chatFlowKind: rawKind,
+				turn: turn ?? void 0,
+				step: step ?? void 0,
+				anchorSeq: anchorSeq ?? void 0,
+				status,
+				isLive: true,
+				isStreaming,
+				hasReplyContent,
+				hasReasoningContent,
+				title,
+				summary,
+				effectiveTokens: tokens,
+				totalTokens: tokens,
+				timestamp: ts ?? void 0,
+				createdAt: ts ?? void 0,
+				isCursor: false
+			};
+		}
+		/**
+		* Project a DSH `ChatSnapshot` (`ctx.uiConversation.binding(sid).target('chat').getSnapshot()`)
+		* into an ordered array of NodeTree placement objects.
+		*/
+		function projectChatSnapshotPlacements(snapshot, sessionId) {
+			if (!snapshot || !Array.isArray(snapshot.order) || !snapshot.nodes || typeof snapshot.nodes.get !== "function") return [];
+			const out = [];
+			let prevId = null;
+			for (let i = 0; i < snapshot.order.length; i++) {
+				const key = snapshot.order[i];
+				const projected = projectSingleChatNode(snapshot.nodes.get(key), sessionId, prevId);
+				if (!projected) continue;
+				out.push(projected);
+				prevId = projected.id;
+			}
+			if (out.length > 0) out[out.length - 1].isCursor = true;
+			return out;
+		}
+		/**
+		* Compact change signature for projected `ChatSnapshot` placements.
+		* Quantizes token counts so streaming text growth does not trigger 60fps React thrash,
+		* while ANY structural change (new node, kind transition thinking->assistant, status running->settled)
+		* updates immediately.
+		*/
+		function chatSnapshotPlacementsSignature(placements) {
+			if (!Array.isArray(placements) || placements.length === 0) return "";
+			return placements.map((p) => {
+				const tokBucket = Math.floor((Number(p.effectiveTokens) || 0) / 40);
+				return `${p.chatNodeKey || p.id}:${p.kind}:${p.status || ""}:${p.turn ?? ""}:${p.step ?? ""}:${p.callId || ""}:${tokBucket}`;
+			}).join("|");
+		}
+		function collectKnownIdsFromPlacement(p, out) {
+			if (!p || typeof p !== "object") return;
+			const pid = String(p.id || p.placementId || "");
+			if (pid) out.pids.add(pid);
+			if (p.chatNodeKey) out.keys.add(String(p.chatNodeKey));
+			if (p.occurrenceKey) out.keys.add(String(p.occurrenceKey));
+			if (p.nodeId) out.nodeIds.add(String(p.nodeId));
+			if (p.messageId) out.nodeIds.add(String(p.messageId));
+			if (p.callId) out.callIds.add(String(p.callId));
+			if (Array.isArray(p.callIds)) {
+				for (const cid of p.callIds) if (cid) out.callIds.add(String(cid));
+			}
+			const kids = Array.isArray(p.containerChildren) ? p.containerChildren : Array.isArray(p.children) ? p.children : [];
+			for (let i = 0; i < kids.length; i++) {
+				const ch = kids[i];
+				if (!ch) continue;
+				collectKnownIdsFromPlacement(ch, out);
+			}
+		}
+		/**
+		* Reconcile committed backend placements (`existing`) with live `ChatSnapshot` placements.
+		*
+		* Rules:
+		*   1. If `existing` has no placements yet, return the full `ChatSnapshot` projection (`source: 'chat-snapshot'`).
+		*   2. For turns strictly older than `maxKnownTurn`, trust committed backend placements (never re-append history).
+		*   3. For `turn > maxKnownTurn`, append all projected live placements.
+		*   4. For `turn === maxKnownTurn` (the active streaming turn):
+		*      - `tool-call`: deduplicate deterministically by `callId`; keep every uncommitted / running call.
+		*      - `assistant-step`:
+		*          * If `status === 'running'` -> ALWAYS append (in-flight streaming step not yet committed to SQLite).
+		*          * If `status !== 'running'` -> skip if backend already holds this exact key/messageId, OR if
+		*            this step matches an already-committed assistant/thinking placement in `maxKnownTurn`; otherwise append!
+		*      - `user` / `steering`: skip if backend already has this user turn (unless extra steering arrived after it).
+		*/
+		function mergeChatSnapshotTailPlacements(existing, livePlacements, sessionId) {
+			const liveList = Array.isArray(livePlacements) ? livePlacements : [];
+			if (liveList.length === 0) return existing || null;
+			const existingPlacements = Array.isArray(existing?.placements) ? existing.placements : [];
+			if (existingPlacements.length === 0) {
+				const cloned = liveList.map((p, idx) => ({
+					...p,
+					isCursor: idx === liveList.length - 1
+				}));
+				return {
+					sessionId,
+					hasContextTree: true,
+					hasTimeline: true,
+					source: "chat-snapshot",
+					placements: cloned,
+					activeCursorPlacementId: cloned[cloned.length - 1]?.id || null
+				};
+			}
+			const known = {
+				pids: /* @__PURE__ */ new Set(),
+				keys: /* @__PURE__ */ new Set(),
+				nodeIds: /* @__PURE__ */ new Set(),
+				callIds: /* @__PURE__ */ new Set()
+			};
+			const knownUserCountByTurn = /* @__PURE__ */ new Map();
+			const knownAssistantTextsByTurn = /* @__PURE__ */ new Map();
+			const knownThinkingCountByTurn = /* @__PURE__ */ new Map();
+			const knownAssistantCountByTurn = /* @__PURE__ */ new Map();
+			let maxKnownTurn = -Infinity;
+			for (let i = 0; i < existingPlacements.length; i++) {
+				const p = existingPlacements[i];
+				if (!p) continue;
+				collectKnownIdsFromPlacement(p, known);
+				const t = p.turn != null && Number.isFinite(Number(p.turn)) ? Number(p.turn) : null;
+				if (t !== null) {
+					if (t > maxKnownTurn) maxKnownTurn = t;
+					if (p.kind === "user") knownUserCountByTurn.set(t, (knownUserCountByTurn.get(t) || 0) + 1);
+					else if (p.kind === "assistant") {
+						knownAssistantCountByTurn.set(t, (knownAssistantCountByTurn.get(t) || 0) + 1);
+						const fp = normalizeTextFingerprint(p.summary || p.title || "");
+						if (fp) {
+							let set = knownAssistantTextsByTurn.get(t);
+							if (!set) {
+								set = /* @__PURE__ */ new Set();
+								knownAssistantTextsByTurn.set(t, set);
+							}
+							set.add(fp);
+						}
+					} else if (p.kind === "thinking" || p.kind === "reasoning") knownThinkingCountByTurn.set(t, (knownThinkingCountByTurn.get(t) || 0) + 1);
+					else if (Array.isArray(p.containerChildren)) for (const ch of p.containerChildren) {
+						if (!ch) continue;
+						if (ch.kind === "thinking" || ch.kind === "reasoning") knownThinkingCountByTurn.set(t, (knownThinkingCountByTurn.get(t) || 0) + 1);
+						else if (ch.kind === "assistant") {
+							knownAssistantCountByTurn.set(t, (knownAssistantCountByTurn.get(t) || 0) + 1);
+							const fp = normalizeTextFingerprint(ch.summary || ch.title || "");
+							if (fp) {
+								let set = knownAssistantTextsByTurn.get(t);
+								if (!set) {
+									set = /* @__PURE__ */ new Set();
+									knownAssistantTextsByTurn.set(t, set);
+								}
+								set.add(fp);
+							}
+						}
+					}
+				}
+			}
+			let seenUsersInMaxTurn = 0;
+			let seenThinkingInMaxTurn = 0;
+			let seenAssistantInMaxTurn = 0;
+			const knownUsersInMax = Number.isFinite(maxKnownTurn) ? knownUserCountByTurn.get(maxKnownTurn) || 0 : 0;
+			const knownThinkingInMax = Number.isFinite(maxKnownTurn) ? knownThinkingCountByTurn.get(maxKnownTurn) || 0 : 0;
+			const knownAssistantInMax = Number.isFinite(maxKnownTurn) ? knownAssistantCountByTurn.get(maxKnownTurn) || 0 : 0;
+			const knownAssistantFpsInMax = Number.isFinite(maxKnownTurn) ? knownAssistantTextsByTurn.get(maxKnownTurn) : null;
+			const extraTail = [];
+			for (let i = 0; i < liveList.length; i++) {
+				const lp = liveList[i];
+				if (!lp) continue;
+				const lpKey = String(lp.chatNodeKey || "");
+				if (lpKey && (known.keys.has(lpKey) || known.nodeIds.has(lpKey))) continue;
+				if (lp.callId && known.callIds.has(String(lp.callId))) continue;
+				const lpTurn = lp.turn != null && Number.isFinite(Number(lp.turn)) ? Number(lp.turn) : null;
+				if (Number.isFinite(maxKnownTurn)) {
+					if (lpTurn !== null && lpTurn < maxKnownTurn) continue;
+					if (lpTurn === maxKnownTurn) {
+						if (lp.kind === "user") {
+							seenUsersInMaxTurn++;
+							if (seenUsersInMaxTurn <= knownUsersInMax) continue;
+						} else if (lp.chatFlowKind === "tool-call") {
+							if (!lp.callId && !lp.isStreaming) continue;
+						} else if (lp.chatFlowKind === "assistant-step") {
+							if (!lp.isStreaming) {
+								if (lp.kind === "assistant") {
+									seenAssistantInMaxTurn++;
+									const fp = normalizeTextFingerprint(lp.summary || lp.title || "");
+									if (Boolean(fp && knownAssistantFpsInMax && knownAssistantFpsInMax.has(fp)) || seenAssistantInMaxTurn <= knownAssistantInMax) continue;
+								} else if (lp.kind === "thinking") {
+									seenThinkingInMaxTurn++;
+									if (seenThinkingInMaxTurn <= knownThinkingInMax || knownAssistantInMax > 0) continue;
+								}
+							}
+						} else if (!lp.isStreaming && knownAssistantInMax > 0) continue;
+					} else if (lpTurn === null) {
+						if (!lp.isStreaming) continue;
+					}
+				}
+				extraTail.push(lp);
+			}
+			if (extraTail.length === 0) return existing;
+			const lastBackend = existingPlacements[existingPlacements.length - 1];
+			const combined = existingPlacements.map((p) => p.isCursor ? {
+				...p,
+				isCursor: false
+			} : p);
+			let prevId = lastBackend ? String(lastBackend.id || lastBackend.placementId || "") || null : null;
+			for (let i = 0; i < extraTail.length; i++) {
+				const item = {
+					...extraTail[i],
+					parentId: prevId,
+					isCursor: false
+				};
+				combined.push(item);
+				prevId = String(item.id || item.placementId || "") || null;
+			}
+			if (combined.length > 0) combined[combined.length - 1].isCursor = true;
+			return {
+				...existing,
+				placements: combined,
+				activeCursorPlacementId: String(combined[combined.length - 1]?.id || "") || existing.activeCursorPlacementId
+			};
+		}
+		/**
+		* Subscribe to DSH's `uiConversation` ChatSnapshot for `sessionId`.
+		* Returns `{ active, dispose }` where `active === true` means `uiConversation` was found and
+		* subscribed cleanly (so DOM scraping should be bypassed).
+		*/
+		function subscribeSessionChatSnapshot({ ctx, sessionId, onPlacements, onTurnSettled, throttleMs = 120 }) {
+			if (!ctx || !sessionId || typeof onPlacements !== "function") return {
+				active: false,
+				dispose: () => {}
+			};
+			const readService = (name) => {
+				try {
+					if (typeof ctx.get === "function") {
+						const v = ctx.get(name);
+						if (v !== void 0 && v !== null) return v;
+					}
+				} catch {}
+				try {
+					if (ctx[name] !== void 0 && ctx[name] !== null) return ctx[name];
+				} catch {}
+				try {
+					if (ctx.root && typeof ctx.root.get === "function") {
+						const v = ctx.root.get(name);
+						if (v !== void 0 && v !== null) return v;
+					}
+				} catch {}
+				return null;
+			};
+			const uiConversation = readService("uiConversation");
+			if (!uiConversation || typeof uiConversation.binding !== "function") return {
+				active: false,
+				dispose: () => {}
+			};
+			let disposed = false;
+			let unsubSnapshot = null;
+			let unsubTarget = null;
+			let unsubOpenTurn = null;
+			let retryTimer = null;
+			let flushTimer = null;
+			let lastSig = "";
+			let lastStructuralSig = "";
+			let lastOpenTurn = null;
+			let prevHadStreaming = false;
+			const computeStructuralSig = (list) => list.map((p) => `${p.chatNodeKey || p.id}:${p.kind}:${p.status || ""}`).join("|");
+			const emitNow = (convBinding) => {
+				if (disposed || !convBinding) return;
+				try {
+					const chatTarget = typeof convBinding.target === "function" ? convBinding.target("chat") : null;
+					const projected = projectChatSnapshotPlacements(chatTarget && typeof chatTarget.getSnapshot === "function" ? chatTarget.getSnapshot() : null, sessionId);
+					const nextSig = chatSnapshotPlacementsSignature(projected);
+					const hasStreaming = projected.some((p) => p.isStreaming);
+					if (nextSig !== lastSig) {
+						lastSig = nextSig;
+						lastStructuralSig = computeStructuralSig(projected);
+						onPlacements(projected);
+					}
+					if (prevHadStreaming && !hasStreaming && typeof onTurnSettled === "function") onTurnSettled();
+					prevHadStreaming = hasStreaming;
+				} catch {}
+			};
+			const scheduleEmit = (convBinding) => {
+				if (disposed || !convBinding) return;
+				let structuralChanged = false;
+				try {
+					const chatTarget = typeof convBinding.target === "function" ? convBinding.target("chat") : null;
+					const projected = projectChatSnapshotPlacements(chatTarget && typeof chatTarget.getSnapshot === "function" ? chatTarget.getSnapshot() : null, sessionId);
+					if (computeStructuralSig(projected) !== lastStructuralSig) structuralChanged = true;
+				} catch {}
+				if (structuralChanged) {
+					if (flushTimer) {
+						clearTimeout(flushTimer);
+						flushTimer = null;
+					}
+					emitNow(convBinding);
+					return;
+				}
+				if (flushTimer) return;
+				flushTimer = setTimeout(() => {
+					flushTimer = null;
+					emitNow(convBinding);
+				}, Math.max(16, Number(throttleMs) || 120));
+			};
+			const tryBind = (attempt = 0) => {
+				if (disposed) return false;
+				let convBinding = null;
+				try {
+					convBinding = uiConversation.binding(sessionId);
+				} catch {
+					convBinding = null;
+				}
+				if (!convBinding) {
+					if (attempt < 15) retryTimer = setTimeout(() => {
+						retryTimer = null;
+						tryBind(attempt + 1);
+					}, attempt < 4 ? 120 : 350);
+					return false;
+				}
+				const onUpdate = () => scheduleEmit(convBinding);
+				if (convBinding.snapshot && typeof convBinding.snapshot.subscribe === "function") unsubSnapshot = convBinding.snapshot.subscribe(onUpdate);
+				try {
+					const chatTarget = typeof convBinding.target === "function" ? convBinding.target("chat") : null;
+					if (chatTarget && typeof chatTarget.subscribe === "function") unsubTarget = chatTarget.subscribe(onUpdate);
+				} catch {}
+				if (convBinding.openTurn && typeof convBinding.openTurn.subscribe === "function") {
+					try {
+						lastOpenTurn = typeof convBinding.openTurn.getSnapshot === "function" ? convBinding.openTurn.getSnapshot() : null;
+					} catch {}
+					unsubOpenTurn = convBinding.openTurn.subscribe(() => {
+						if (disposed) return;
+						let curOpen = null;
+						try {
+							curOpen = typeof convBinding.openTurn.getSnapshot === "function" ? convBinding.openTurn.getSnapshot() : null;
+						} catch {}
+						const wasOpen = lastOpenTurn != null;
+						lastOpenTurn = curOpen;
+						scheduleEmit(convBinding);
+						if (wasOpen && curOpen == null && typeof onTurnSettled === "function") onTurnSettled();
+					});
+				}
+				emitNow(convBinding);
+				return true;
+			};
+			tryBind(0);
+			return {
+				active: true,
+				dispose: () => {
+					disposed = true;
+					if (retryTimer) {
+						clearTimeout(retryTimer);
+						retryTimer = null;
+					}
+					if (flushTimer) {
+						clearTimeout(flushTimer);
+						flushTimer = null;
+					}
+					if (typeof unsubSnapshot === "function") try {
+						unsubSnapshot();
+					} catch {}
+					if (typeof unsubTarget === "function") try {
+						unsubTarget();
+					} catch {}
+					if (typeof unsubOpenTurn === "function") try {
+						unsubOpenTurn();
+					} catch {}
+				}
 			};
 		}
 		// src/client/runtime.js
@@ -6395,12 +7031,21 @@ window.__ModuleLoader__.load({
 							else continue;
 						} else if (!forceKeep && spawnIdx != null && lastVisIdx >= 0 && spawnIdx > lastVisIdx) continue;
 						else if (!forceKeep && spawnIdx == null && firstVisIdx > 0 && mountedCount >= 4) continue;
-						const hasVisibleSpawn = Boolean(spawnPid && acc.stepIndexById.has(spawnPid));
+						const resolveVisibleStepId = (pid, role) => {
+							if (!pid) return null;
+							if (acc.stepIndexById.has(pid)) return pid;
+							const kids = acc.expandedChildrenByOwnerPid.get(pid);
+							if (kids && kids.length > 0) return role === "return" ? kids[0] : kids[kids.length - 1];
+							return null;
+						};
+						const resolvedSpawnStepId = resolveVisibleStepId(spawnPid, "spawn");
+						const hasVisibleSpawn = Boolean(resolvedSpawnStepId);
 						let validReturnPid = null;
 						if (!isSessRunning(ch)) {
 							const retPid = returnRes?.placementId ? String(returnRes.placementId) : null;
-							if (retPid && retPid !== spawnPid && acc.stepIndexById.has(retPid)) {
-								if (acc.stepIndexById.get(retPid) > (hasVisibleSpawn ? acc.stepIndexById.get(spawnPid) : -1)) validReturnPid = retPid;
+							const resolvedRetStepId = resolveVisibleStepId(retPid, "return");
+							if (resolvedRetStepId && retPid !== spawnPid && resolvedRetStepId !== resolvedSpawnStepId) {
+								if (acc.stepIndexById.get(resolvedRetStepId) > (hasVisibleSpawn ? acc.stepIndexById.get(resolvedSpawnStepId) : -1)) validReturnPid = resolvedRetStepId;
 							}
 						}
 						mountedCount++;
@@ -6408,7 +7053,7 @@ window.__ModuleLoader__.load({
 							spawnRes,
 							returnRes,
 							spawnParentLaneId: s.id,
-							spawnParentStepId: hasVisibleSpawn ? spawnPid : null,
+							spawnParentStepId: resolvedSpawnStepId,
 							spawnOriginOffset: hasVisibleSpawn ? 0 : railAnchorBeforeEndOffset,
 							spawnClippedBefore,
 							returnParentLaneId: validReturnPid ? s.id : null,
@@ -6596,6 +7241,13 @@ window.__ModuleLoader__.load({
 						side: dir === "out" ? "end" : "start",
 						offsetInStep: dir === "out" ? span : 0
 					};
+					if (dir === "in") {
+						if (!(rawTs > 1e11 && startMs > 1e11 && endMs > startMs && rawTs > startMs + 500 && rawTs < endMs)) return {
+							stepId: pid,
+							side: "start",
+							offsetInStep: 0
+						};
+					}
 					let matchedKidIdx = -1;
 					let matchedKidTs = 0;
 					if (dir === "out" && kids.length > 0) {
@@ -6826,12 +7478,18 @@ window.__ModuleLoader__.load({
 					const fromPortSpec = resolveEndpointPort(senderLane, senderEv, receiverEv, "out", senderMinIdx != null && senderMinIdx >= 0 ? senderMinIdx : null);
 					const toPortSpec = resolveEndpointPort(receiverLane, receiverEv, senderEv, "in", receiverMinIdx != null && receiverMinIdx > 0 ? receiverMinIdx : null);
 					if (!fromPortSpec || !toPortSpec) continue;
+					if (!senderEv && senderLane.laneId === receiverLane.spawnParentLaneId && receiverLane.order.length > 0 && toPortSpec.stepId === receiverLane.order[0] && Number(receiverEv?.turn || 0) <= 1) continue;
+					const finalFromPortSpec = senderLane.laneId === receiverLane.spawnParentLaneId && fromPortSpec.stepId && fromPortSpec.stepId === receiverLane.spawnParentStepId && fromPortSpec.side === "interior" ? {
+						stepId: fromPortSpec.stepId,
+						side: "end",
+						offsetInStep: senderLane.spanById.get(fromPortSpec.stepId) || 0
+					} : fromPortSpec;
 					const fromPortId = `gp_out_${portSeq}`;
 					const toPortId = `gp_in_${portSeq}`;
 					portSeq++;
 					senderLane.ports.push({
 						portId: fromPortId,
-						...fromPortSpec
+						...finalFromPortSpec
 					});
 					receiverLane.ports.push({
 						portId: toPortId,
@@ -7323,6 +7981,8 @@ window.__ModuleLoader__.load({
 						}
 						const parentAtoms = [];
 						const atomByPid = /* @__PURE__ */ new Map();
+						const firstAtomByOwnerPid = /* @__PURE__ */ new Map();
+						const lastAtomByOwnerPid = /* @__PURE__ */ new Map();
 						let railAnchorBefore = null;
 						let railAnchorAfter = null;
 						for (let i = nodesBeforeRail; i < flatNodes.length; i++) {
@@ -7335,6 +7995,11 @@ window.__ModuleLoader__.load({
 								parentAtoms.push(fn);
 								const pid = fn.placementId || fn.ownerPlacementId || (fn.placement ? resolvePlacementId(fn.placement) : "");
 								if (pid && !atomByPid.has(String(pid))) atomByPid.set(String(pid), fn);
+								if (fn.kind === "container-child" && fn.ownerPlacementId) {
+									const opid = String(fn.ownerPlacementId);
+									if (!firstAtomByOwnerPid.has(opid)) firstAtomByOwnerPid.set(opid, fn);
+									lastAtomByOwnerPid.set(opid, fn);
+								}
 							}
 						}
 						if (parentAtoms.length > 0) {
@@ -7390,8 +8055,9 @@ window.__ModuleLoader__.load({
 									continue;
 								}
 								const baseRailStartX = railAnchorBefore ? Math.round(railAnchorBefore.x + railAnchorBefore.w / 2 + itemGap) : ctxStartX;
-								const spawnAtom = spawnPid ? atomByPid.get(spawnPid) || null : null;
-								const returnAtom = returnRes?.placementId ? atomByPid.get(String(returnRes.placementId)) || null : null;
+								const spawnAtom = spawnPid ? atomByPid.get(spawnPid) || lastAtomByOwnerPid.get(spawnPid) || null : null;
+								const retPidStr = returnRes?.placementId ? String(returnRes.placementId) : null;
+								const returnAtom = retPidStr ? atomByPid.get(retPidStr) || firstAtomByOwnerPid.get(retPidStr) || null : null;
 								const anchorX = spawnAtom ? Math.round(spawnAtom.x + spawnAtom.w / 2) : spawnClippedBefore ? baseRailStartX : Math.max(ctxStartX, railMinX);
 								const returnAnchorX = returnAtom ? Math.round(returnAtom.x - returnAtom.w / 2) : null;
 								const solvedOriginRel = globalPlanLR?.dagResult?.laneOriginById?.get(ch.id);
@@ -7748,6 +8414,8 @@ window.__ModuleLoader__.load({
 						}
 						const parentAtoms = [];
 						const atomByPid = /* @__PURE__ */ new Map();
+						const firstAtomByOwnerPid = /* @__PURE__ */ new Map();
+						const lastAtomByOwnerPid = /* @__PURE__ */ new Map();
 						let railAnchorBefore = null;
 						let railAnchorAfter = null;
 						for (let i = nodesBeforeRail; i < flatNodes.length; i++) {
@@ -7760,6 +8428,11 @@ window.__ModuleLoader__.load({
 								parentAtoms.push(fn);
 								const pid = fn.placementId || fn.ownerPlacementId || (fn.placement ? resolvePlacementId(fn.placement) : "");
 								if (pid && !atomByPid.has(String(pid))) atomByPid.set(String(pid), fn);
+								if (fn.kind === "container-child" && fn.ownerPlacementId) {
+									const opid = String(fn.ownerPlacementId);
+									if (!firstAtomByOwnerPid.has(opid)) firstAtomByOwnerPid.set(opid, fn);
+									lastAtomByOwnerPid.set(opid, fn);
+								}
 							}
 						}
 						if (parentAtoms.length > 0) {
@@ -7815,8 +8488,9 @@ window.__ModuleLoader__.load({
 									continue;
 								}
 								const baseRailStartY = railAnchorBefore ? Math.round(railAnchorBefore.y + railAnchorBefore.h / 2 + itemGap) : ctxStartY;
-								const spawnAtom = spawnPid ? atomByPid.get(spawnPid) || null : null;
-								const returnAtom = returnRes?.placementId ? atomByPid.get(String(returnRes.placementId)) || null : null;
+								const spawnAtom = spawnPid ? atomByPid.get(spawnPid) || lastAtomByOwnerPid.get(spawnPid) || null : null;
+								const retPidStr = returnRes?.placementId ? String(returnRes.placementId) : null;
+								const returnAtom = retPidStr ? atomByPid.get(retPidStr) || firstAtomByOwnerPid.get(retPidStr) || null : null;
 								const anchorY = spawnAtom ? Math.round(spawnAtom.y + spawnAtom.h / 2) : spawnClippedBefore ? baseRailStartY : Math.max(ctxStartY, railMinY);
 								const returnAnchorY = returnAtom ? Math.round(returnAtom.y - returnAtom.h / 2) : null;
 								const solvedOriginRel = globalPlanTB?.dagResult?.laneOriginById?.get(ch.id);
@@ -8787,14 +9461,22 @@ window.__ModuleLoader__.load({
 				};
 			}
 			const knownPids = new Set(existingPlacements.map((p) => resolvePlacementId(p)).filter(Boolean));
+			const knownNodeIds = /* @__PURE__ */ new Set();
 			const knownTurns = /* @__PURE__ */ new Set();
 			const knownAssistantTurns = /* @__PURE__ */ new Set();
+			const knownProcessTurns = /* @__PURE__ */ new Set();
 			let maxKnownTurn = -Infinity;
-			for (const p of existingPlacements) if (p && p.turn != null && Number.isFinite(Number(p.turn))) {
-				const t = Number(p.turn);
-				knownTurns.add(t);
-				if (p.kind === "assistant") knownAssistantTurns.add(t);
-				if (t > maxKnownTurn) maxKnownTurn = t;
+			for (const p of existingPlacements) {
+				if (!p) continue;
+				if (p.nodeId) knownNodeIds.add(String(p.nodeId));
+				if (p.messageId) knownNodeIds.add(String(p.messageId));
+				if (p.turn != null && Number.isFinite(Number(p.turn))) {
+					const t = Number(p.turn);
+					knownTurns.add(t);
+					if (p.kind === "assistant") knownAssistantTurns.add(t);
+					else if (p.kind !== "user" && p.kind !== "system") knownProcessTurns.add(t);
+					if (t > maxKnownTurn) maxKnownTurn = t;
+				}
 			}
 			let lastKnownDomIdx = -1;
 			for (let idx = 0; idx < liveList.length; idx++) {
@@ -8802,7 +9484,7 @@ window.__ModuleLoader__.load({
 				if (!dp) continue;
 				const pid = resolvePlacementId(dp);
 				const dpTurn = dp.turn != null && Number.isFinite(Number(dp.turn)) ? Number(dp.turn) : null;
-				if (pid && !pid.startsWith("dom_") && knownPids.has(pid) || dpTurn !== null && knownTurns.has(dpTurn)) lastKnownDomIdx = idx;
+				if (pid && !pid.startsWith("dom_") && knownPids.has(pid) || dp.messageId && knownNodeIds.has(String(dp.messageId)) || dpTurn !== null && knownTurns.has(dpTurn) && dp.kind === "user") lastKnownDomIdx = idx;
 			}
 			const isAuthoritativeStore = existing?.source === "context-sqlite" || existing?.source === "context-store";
 			const extraTail = [];
@@ -8811,9 +9493,12 @@ window.__ModuleLoader__.load({
 				if (!dp || isEmptyLiveStatusShell(dp)) continue;
 				const pid = resolvePlacementId(dp);
 				if (pid && !pid.startsWith("dom_") && knownPids.has(pid)) continue;
+				if (dp.messageId && knownNodeIds.has(String(dp.messageId))) continue;
 				const dpTurn = dp.turn != null && Number.isFinite(Number(dp.turn)) ? Number(dp.turn) : null;
 				if (dpTurn !== null) {
-					if (!(Number.isFinite(maxKnownTurn) && dpTurn === maxKnownTurn && dp.kind === "assistant" && !knownAssistantTurns.has(dpTurn))) {
+					const isStreamingCurrentTurnAssistant = Number.isFinite(maxKnownTurn) && dpTurn === maxKnownTurn && dp.kind === "assistant" && !knownAssistantTurns.has(dpTurn);
+					const isStreamingCurrentTurnProcess = Number.isFinite(maxKnownTurn) && dpTurn === maxKnownTurn && dp.kind !== "user" && dp.kind !== "system" && dp.kind !== "assistant" && (!knownProcessTurns.has(dpTurn) || dp.messageId && !knownNodeIds.has(String(dp.messageId)));
+					if (!isStreamingCurrentTurnAssistant && !isStreamingCurrentTurnProcess) {
 						if (knownTurns.has(dpTurn)) continue;
 						if (Number.isFinite(maxKnownTurn) && dpTurn <= maxKnownTurn) continue;
 					}
@@ -8866,10 +9551,11 @@ window.__ModuleLoader__.load({
 			const k = String(raw || "").trim().toLowerCase();
 			if (!k) return "";
 			if (k === "user" || k === "human" || k === "prompt" || k === "me" || k === "self" || k === "steering") return "user";
-			if (k === "assistant" || k === "model" || k === "ai" || k === "bot" || k === "agent" || k === "response") return "assistant";
+			if (k === "assistant" || k === "assistant-step" || k === "model" || k === "ai" || k === "bot" || k === "agent" || k === "response") return "assistant";
 			if (k === "system" || k === "runtime-context" || k === "developer") return "system";
 			if (k === "turn-process" || k === "auto-group") return "auto-group";
-			if (k === "tool" || k === "tool-pair" || k === "tool-call" || k === "tool-result" || k === "tool-exchange" || k === "function" || k === "reasoning" || k === "thinking" || k === "process") return "tool-pair";
+			if (k === "reasoning" || k === "thinking") return "thinking";
+			if (k === "tool" || k === "tool-pair" || k === "tool-call" || k === "tool-result" || k === "tool-exchange" || k === "function" || k === "process") return "tool-pair";
 			if (k === "summary") return "summary";
 			if (k === "container" || k === "group" || k === "compression") return "container";
 			if (k === "note") return "note";
@@ -8878,12 +9564,18 @@ window.__ModuleLoader__.load({
 		function readRoleAttrs(el) {
 			if (!el || typeof el.getAttribute !== "function") return "";
 			const flowKind = String(el.getAttribute("data-chat-flow-kind") || "").trim().toLowerCase();
+			const groupPart = String(el.getAttribute("data-chat-group-part") || "").trim().toLowerCase();
 			if (flowKind === "user" || flowKind === "steering") return "user";
 			if (flowKind === "turn-process") return "auto-group";
+			if (flowKind === "assistant-step") {
+				if (groupPart === "reasoning") return "thinking";
+				return "assistant";
+			}
+			if (flowKind === "tool-call") return "tool-pair";
 			if (typeof el.hasAttribute === "function" && el.hasAttribute("data-chat-group-key")) return "auto-group";
-			const groupPart = String(el.getAttribute("data-chat-group-part") || "").trim().toLowerCase();
 			if (groupPart === "response") return "assistant";
-			if (groupPart === "reasoning" || groupPart === "process" || groupPart === "tool") return "tool-pair";
+			if (groupPart === "reasoning") return "thinking";
+			if (groupPart === "process" || groupPart === "tool") return "tool-pair";
 			if (typeof el.hasAttribute === "function" && el.hasAttribute("data-chat-call-id") || el.getAttribute("data-turn-process-member") === "true" || el.getAttribute("data-variant") === "think") return "tool-pair";
 			for (const a of [
 				"data-context-kind",
@@ -9011,8 +9703,21 @@ window.__ModuleLoader__.load({
 			const placementEls = anchors.filter((el) => typeof el.hasAttribute === "function" && el.hasAttribute("data-placement-id"));
 			const hasNativeChatFlow = !placementEls.length && anchors.some((el) => typeof el.hasAttribute === "function" && (el.hasAttribute("data-chat-flow-kind") || el.hasAttribute("data-chat-group-key") || el.hasAttribute("data-chat-group-part")));
 			let sourceEls;
-			if (placementEls.length > 0) sourceEls = placementEls;
-			else if (hasNativeChatFlow) sourceEls = anchors.filter((el) => {
+			if (placementEls.length > 0) {
+				const liveNativeTail = anchors.filter((el) => {
+					if (typeof el.hasAttribute !== "function") return false;
+					if (el.hasAttribute("data-placement-id") || el.hasAttribute("data-context-block")) return false;
+					if (typeof el.closest === "function" && el.closest("[data-placement-id], [data-context-block]")) return false;
+					if (!(el.hasAttribute("data-chat-group-key") || el.hasAttribute("data-chat-flow-kind") || el.hasAttribute("data-chat-group-part"))) return false;
+					let cur = el.parentElement;
+					while (cur) {
+						if (cur.hasAttribute && (cur.hasAttribute("data-chat-group-key") || cur.hasAttribute("data-chat-flow-kind") || cur.hasAttribute("data-chat-group-part"))) return false;
+						cur = cur.parentElement;
+					}
+					return true;
+				});
+				sourceEls = liveNativeTail.length > 0 ? [...placementEls, ...liveNativeTail] : placementEls;
+			} else if (hasNativeChatFlow) sourceEls = anchors.filter((el) => {
 				if (typeof el.hasAttribute !== "function") return false;
 				if (!(el.hasAttribute("data-chat-group-key") || el.hasAttribute("data-chat-flow-kind") || el.hasAttribute("data-chat-group-part"))) return false;
 				let cur = el.parentElement;
@@ -9040,16 +9745,17 @@ window.__ModuleLoader__.load({
 				if (isAuxiliaryDomElement(el, rawText)) continue;
 				const pidAttr = el.getAttribute("data-placement-id") || "";
 				const nidAttr = el.getAttribute("data-context-node") || "";
+				const chatNodeKeyAttr = el.getAttribute("data-chat-node-key") || "";
 				const groupKeyAttr = el.getAttribute("data-chat-group-key") || "";
 				const turnHost = el.hasAttribute("data-chat-turn") ? el : typeof el.closest === "function" ? el.closest("[data-chat-turn]") : null;
 				const turnAttr = turnHost ? turnHost.getAttribute("data-chat-turn") : null;
 				const turn = turnAttr != null && Number.isFinite(Number(turnAttr)) ? Number(turnAttr) : null;
 				let kind = inferDomElementKind(el);
-				if (kind === "node" && hasNativeChatFlow) kind = String(el.getAttribute("data-chat-flow-kind") || "").toLowerCase() === "turn-process" ? "auto-group" : "assistant";
-				const dedupKey = pidAttr ? `pid:${pidAttr}` : groupKeyAttr ? `grp:${groupKeyAttr}` : nidAttr ? `nid:${nidAttr}` : `dom:${turn ?? i}:${kind}:${rawText.slice(0, 24)}:${i}`;
+				if (kind === "node" && (hasNativeChatFlow || el.hasAttribute("data-chat-flow-kind"))) kind = String(el.getAttribute("data-chat-flow-kind") || "").toLowerCase() === "turn-process" ? "auto-group" : "assistant";
+				const dedupKey = pidAttr ? `pid:${pidAttr}` : chatNodeKeyAttr ? `cnk:${chatNodeKeyAttr}` : groupKeyAttr ? `grp:${groupKeyAttr}` : nidAttr ? `nid:${nidAttr}` : `dom:${turn ?? i}:${kind}:${rawText.slice(0, 24)}:${i}`;
 				if (seenKeys.has(dedupKey)) continue;
 				seenKeys.add(dedupKey);
-				const id = pidAttr || (groupKeyAttr ? `dom_grp_${groupKeyAttr}` : `dom_${turn != null ? `t${turn}_` : ""}${kind}_${i}`);
+				const id = pidAttr || (groupKeyAttr ? `dom_grp_${groupKeyAttr}` : chatNodeKeyAttr ? `dom_node_${chatNodeKeyAttr}` : `dom_${turn != null ? `t${turn}_` : ""}${kind}_${i}`);
 				const isAutoGrp = kind === "auto-group";
 				const isManualGrp = kind === "container";
 				const isGroup = isAutoGrp || isManualGrp;
@@ -9061,7 +9767,8 @@ window.__ModuleLoader__.load({
 				rawItems.push({
 					id,
 					placementId: id,
-					nodeId: nidAttr || groupKeyAttr || id,
+					nodeId: nidAttr || chatNodeKeyAttr || groupKeyAttr || id,
+					messageId: chatNodeKeyAttr || "",
 					parentId: null,
 					childIds: [],
 					turn,
@@ -9152,7 +9859,9 @@ window.__ModuleLoader__.load({
 					totalTokens: tokSum
 				});
 			};
-			if (placementEls.length > 0) placements.push(...rawItems);
+			const hasLiveNativeTail = placementEls.length > 0 && rawItems.some((it) => it && String(it.id || "").startsWith("dom_"));
+			if (placementEls.length > 0 && !hasLiveNativeTail) placements.push(...rawItems);
+			else if (placementEls.length > 0 && hasLiveNativeTail) placements.push(...rawItems);
 			else {
 				let i = 0;
 				while (i < rawItems.length) {
@@ -9338,7 +10047,8 @@ window.__ModuleLoader__.load({
 			const pidHost = el.hasAttribute?.("data-placement-id") ? el : typeof el.closest === "function" ? el.closest("[data-placement-id]") : null;
 			const placementId = pidHost && !isInsideNodeTreePanel(pidHost) ? pidHost.getAttribute("data-placement-id") || "" : "";
 			const nodeId = el.getAttribute?.("data-context-node") || "";
-			const messageId = el.getAttribute?.("data-chat-message-id") || el.getAttribute?.("data-message-id") || el.getAttribute?.("data-chat-node-key") || "";
+			const chatNodeKey = el.getAttribute?.("data-chat-node-key") || "";
+			const messageId = el.getAttribute?.("data-chat-message-id") || el.getAttribute?.("data-message-id") || chatNodeKey || "";
 			const callId = el.getAttribute?.("data-chat-call-id") || "";
 			const groupHost = el.hasAttribute?.("data-chat-group-key") ? el : typeof el.closest === "function" ? el.closest("[data-chat-group-key]") : null;
 			const groupKey = groupHost && !isInsideNodeTreePanel(groupHost) ? groupHost.getAttribute("data-chat-group-key") || "" : "";
@@ -9371,6 +10081,7 @@ window.__ModuleLoader__.load({
 				occurrenceKey,
 				placementId,
 				nodeId,
+				chatNodeKey,
 				messageId,
 				callId,
 				groupKey,
@@ -9456,7 +10167,7 @@ window.__ModuleLoader__.load({
 			if (ctxBlock && !isInsideNodeTreePanel(ctxBlock)) return buildFromEl(ctxBlock);
 			const pidRow = target.closest("[data-placement-id]:not([data-window-placeholder])");
 			if (pidRow && !isInsideNodeTreePanel(pidRow)) return buildFromEl(pidRow);
-			const nativeEl = target.closest("[data-chat-call-id], [data-chat-group-part=\"response\"], [data-chat-group-key], [data-chat-flow-kind=\"user\"], [data-chat-flow-kind=\"steering\"], [data-chat-flow-kind=\"turn-process\"], [data-chat-turn]");
+			const nativeEl = target.closest("[data-chat-call-id], [data-chat-group-part=\"response\"], [data-chat-flow-kind=\"assistant-step\"], [data-chat-flow-kind=\"tool-call\"], [data-chat-node-key], [data-chat-group-key], [data-chat-flow-kind=\"user\"], [data-chat-flow-kind=\"steering\"], [data-chat-flow-kind=\"turn-process\"], [data-chat-turn]");
 			if (nativeEl && !isInsideNodeTreePanel(nativeEl)) return buildFromEl(nativeEl);
 			return null;
 		}
@@ -9505,7 +10216,37 @@ window.__ModuleLoader__.load({
 		function queryViewportChatElements(root = globalThis.document) {
 			if (typeof document === "undefined") return [];
 			const blockEls = Array.from(root.querySelectorAll("[data-context-block]")).filter((el) => !isInsideNodeTreePanel(el));
-			if (blockEls.length > 0) return blockEls;
+			if (blockEls.length > 0) {
+				const liveNativeRaw = root.querySelectorAll("[data-chat-flow-kind], [data-chat-group-key], [data-chat-group-part], [data-chat-call-id]");
+				if (!liveNativeRaw || liveNativeRaw.length === 0) return blockEls;
+				const seen = new Set(blockEls);
+				const liveExtras = [];
+				for (const el of liveNativeRaw) {
+					if (!el || seen.has(el) || isInsideNodeTreePanel(el) || isElementEffectivelyHidden(el)) continue;
+					if (typeof el.closest === "function" && el.closest("[data-context-block]")) continue;
+					const flowKind = String(el.getAttribute?.("data-chat-flow-kind") || "").toLowerCase();
+					if (flowKind === "turn-trigger" || flowKind === "turn-tail") continue;
+					if (el.getAttribute?.("aria-hidden") === "true") continue;
+					if (!el.hasAttribute?.("data-chat-call-id") && typeof el.parentElement?.closest === "function") {
+						const outerGrp = el.parentElement.closest("[data-chat-group-key]");
+						if (outerGrp && !isInsideNodeTreePanel(outerGrp)) continue;
+					}
+					seen.add(el);
+					liveExtras.push(el);
+				}
+				if (liveExtras.length === 0) return blockEls;
+				const combined = [...blockEls, ...liveExtras];
+				combined.sort((a, b) => {
+					if (a === b) return 0;
+					if (typeof a.compareDocumentPosition === "function") {
+						const pos = a.compareDocumentPosition(b);
+						if (pos & 4) return -1;
+						if (pos & 2) return 1;
+					}
+					return 0;
+				});
+				return combined;
+			}
 			const anchors = queryChatAnchorElements(root);
 			const callRows = Array.from(root.querySelectorAll("[data-chat-call-id]")).filter((el) => !isInsideNodeTreePanel(el) && !isElementEffectivelyHidden(el));
 			if (!callRows.length) return anchors;
@@ -10342,9 +11083,14 @@ window.__ModuleLoader__.load({
 		function findChatDomTargetForPlacement(p) {
 			if (typeof document === "undefined" || !p) return null;
 			const pid = resolvePlacementId(p);
-			if (pid && !pid.startsWith("log_") && !pid.startsWith("dom_")) {
+			if (pid && !pid.startsWith("log_") && !pid.startsWith("dom_") && !pid.startsWith("live_")) {
 				const el = document.querySelector(`[data-placement-id="${escapeCssAttrValue(pid)}"]`);
 				if (el && !isInsideNodeTreePanel(el)) return el;
+			}
+			if (p.chatNodeKey) {
+				const escKey = escapeCssAttrValue(p.chatNodeKey);
+				const liveEl = document.querySelector(`[data-chat-node-key="${escKey}"]`);
+				if (liveEl && !isInsideNodeTreePanel(liveEl) && !isElementEffectivelyHidden(liveEl)) return liveEl;
 			}
 			if (pid.startsWith("dom_grp_")) {
 				const gk = pid.slice(8);
@@ -11604,11 +12350,16 @@ window.__ModuleLoader__.load({
 			if (nodeId == null || !String(nodeId).trim()) return null;
 			const title = String(item.title ?? item.label ?? item.name ?? nodeId).trim();
 			const status = String(item.status ?? item.state ?? "open").trim().toLowerCase();
-			return {
+			const out = {
 				nodeId: String(nodeId),
 				title: title || String(nodeId),
 				status
 			};
+			if (item.isActiveTurn === true) out.isActiveTurn = true;
+			if (item.claimOnly === true) out.claimOnly = true;
+			if (typeof item.role === "string" && item.role.trim()) out.role = item.role.trim();
+			if (typeof item.note === "string" && item.note.trim()) out.note = item.note.trim();
+			return out;
 		}
 		function normalizeIntentLinksMap(raw) {
 			const out = {};
@@ -11749,9 +12500,12 @@ window.__ModuleLoader__.load({
 		function createIntentLinksFetcher({ fetchImpl = (...args) => fetch(...args), disabledTtlMs = 6e5 } = {}) {
 			const cache = /* @__PURE__ */ new Map();
 			const hierarchyCache = /* @__PURE__ */ new Map();
+			const activityCache = /* @__PURE__ */ new Map();
 			const flights = /* @__PURE__ */ new Map();
 			const hierarchyFlights = /* @__PURE__ */ new Map();
+			const activityFlights = /* @__PURE__ */ new Map();
 			let disabledUntil = 0;
+			let activityDisabledUntil = 0;
 			let failCount = 0;
 			let useSnapshotFallback = false;
 			async function loadFromSnapshot(ws, prev) {
@@ -11885,18 +12639,62 @@ window.__ModuleLoader__.load({
 				flights.set(ws, task);
 				return task;
 			}
+			async function loadActivity(workspace, { force = false } = {}) {
+				const ws = String(workspace || "").trim();
+				if (!ws) return null;
+				if (Date.now() < activityDisabledUntil) return activityCache.get(ws) ?? null;
+				if (!force && activityFlights.has(ws)) return activityFlights.get(ws);
+				const url = `/api/dsh-intent-tree.activity?workspace=${encodeURIComponent(ws)}`;
+				const task = (async () => {
+					try {
+						const res = await fetchImpl(url, {
+							credentials: "same-origin",
+							cache: "no-store"
+						});
+						if (res.status === 404 || res.status === 405 || res.status === 501) {
+							activityDisabledUntil = Date.now() + 6e4;
+							return activityCache.get(ws) ?? null;
+						}
+						if (!res.ok) return activityCache.get(ws) ?? null;
+						const body = await res.json();
+						if (!body || body.ok === false) return activityCache.get(ws) ?? null;
+						const normalized = {
+							workspace: body.workspace || ws,
+							revision: typeof body.revision === "number" ? body.revision : 0,
+							runningSessionIds: Array.isArray(body.runningSessionIds) ? body.runningSessionIds : [],
+							currentTurnBySession: body.currentTurnBySession && typeof body.currentTurnBySession === "object" ? body.currentTurnBySession : {},
+							activeSpanBySession: body.activeSpanBySession && typeof body.activeSpanBySession === "object" ? body.activeSpanBySession : {},
+							spansBySession: body.spansBySession && typeof body.spansBySession === "object" ? body.spansBySession : {},
+							touchesBySession: body.touchesBySession && typeof body.touchesBySession === "object" ? body.touchesBySession : {}
+						};
+						activityCache.set(ws, normalized);
+						return normalized;
+					} catch {
+						return activityCache.get(ws) ?? null;
+					} finally {
+						if (activityFlights.get(ws) === task) activityFlights.delete(ws);
+					}
+				})();
+				activityFlights.set(ws, task);
+				return task;
+			}
 			return {
 				load,
 				loadHierarchy,
+				loadActivity,
 				peek: (ws) => cache.get(String(ws || "").trim())?.data ?? null,
 				peekHierarchy: (ws) => hierarchyCache.get(String(ws || "").trim()) ?? null,
+				peekActivity: (ws) => activityCache.get(String(ws || "").trim()) ?? null,
 				isDisabled: () => Date.now() < disabledUntil,
 				reset() {
 					cache.clear();
 					hierarchyCache.clear();
+					activityCache.clear();
 					flights.clear();
 					hierarchyFlights.clear();
+					activityFlights.clear();
 					disabledUntil = 0;
+					activityDisabledUntil = 0;
 					failCount = 0;
 					useSnapshotFallback = false;
 				}
@@ -13138,7 +13936,7 @@ window.__ModuleLoader__.load({
 			if (/\bupdate\b|更新|推进/.test(s)) return "update";
 			return "";
 		}
-		function computeIntentChapterOverlays({ layout, graph, expandedTrees = {}, intentLinks = {}, direction = "lr" }) {
+		function computeIntentChapterOverlays({ layout, graph, expandedTrees = {}, intentLinks = {}, intentActivity = null, direction = "lr" }) {
 			const empty = {
 				bands: [],
 				markers: [],
@@ -13162,7 +13960,8 @@ window.__ModuleLoader__.load({
 						nodeId: nid,
 						title: String(tag.title || nid),
 						status: String(tag.status || "running"),
-						isRunning: Boolean(tag.isRunning || String(tag.status || "").toLowerCase() === "running")
+						isRunning: Boolean(tag.isRunning || String(tag.status || "").toLowerCase() === "running"),
+						isActiveTurn: Boolean(tag.isActiveTurn)
 					};
 					if (!intentMetaById.has(nid)) intentMetaById.set(nid, meta);
 					if (!seen.has(nid)) {
@@ -13173,6 +13972,37 @@ window.__ModuleLoader__.load({
 			};
 			if (intentLinks && typeof intentLinks === "object") for (const [sid, list] of Object.entries(intentLinks)) registerSessionTags(sid, list);
 			for (const gn of graph?.nodes || []) if (gn && gn.kind === "session" && Array.isArray(gn.intentTags)) registerSessionTags(gn.id, gn.intentTags);
+			const activitySpansBySession = intentActivity && typeof intentActivity.spansBySession === "object" ? intentActivity.spansBySession : null;
+			const activityTouchesBySession = intentActivity && typeof intentActivity.touchesBySession === "object" ? intentActivity.touchesBySession : null;
+			if (activitySpansBySession) for (const [sid, spans] of Object.entries(activitySpansBySession)) {
+				if (!Array.isArray(spans)) continue;
+				for (const sp of spans) {
+					if (!sp || !Array.isArray(sp.nodes)) continue;
+					for (const ne of sp.nodes) {
+						if (!ne || !ne.nodeId) continue;
+						const nid = String(ne.nodeId);
+						if (!intentMetaById.has(nid)) intentMetaById.set(nid, {
+							nodeId: nid,
+							title: String(ne.title || nid),
+							status: String(ne.status || "running"),
+							isRunning: String(ne.status || "").toLowerCase() === "running"
+						});
+					}
+				}
+			}
+			if (activityTouchesBySession) for (const touches of Object.values(activityTouchesBySession)) {
+				if (!Array.isArray(touches)) continue;
+				for (const tc of touches) {
+					if (!tc || !tc.nodeId) continue;
+					const nid = String(tc.nodeId);
+					if (!intentMetaById.has(nid)) intentMetaById.set(nid, {
+						nodeId: nid,
+						title: String(tc.title || nid),
+						status: String(tc.status || (tc.action === "finish" ? "accepted" : "running")),
+						isRunning: String(tc.status || "").toLowerCase() === "running"
+					});
+				}
+			}
 			if (intentMetaById.size === 0) return empty;
 			const knownIds = [...intentMetaById.keys()];
 			const isTB = direction === "tb";
@@ -13194,308 +14024,500 @@ window.__ModuleLoader__.load({
 				});
 				if (atoms.length === 0) continue;
 				const parentTree = expandedTrees?.[sid] || null;
-				const spawnIntentsByPlacementId = /* @__PURE__ */ new Map();
-				const childSessions = (graph?.nodes || []).filter((n) => {
-					if (!n || n.kind !== "session" || n.id === sid) return false;
-					return (n.parentId && n.parentId !== "WORKSPACE_ROOT" ? n.parentId : n.parentSession) === sid;
-				});
-				if (parentTree && childSessions.length > 0) for (const childSess of childSessions) {
-					const childTags = intentsBySessionId.get(childSess.id);
-					if (!childTags || childTags.length === 0) continue;
-					const resolved = resolveSpawnEventForChildSession(childSess, parentTree, expandedTrees?.[childSess.id] || null);
-					if (!resolved?.placementId) continue;
-					if (!spawnIntentsByPlacementId.has(resolved.placementId)) spawnIntentsByPlacementId.set(resolved.placementId, []);
-					const bucket = spawnIntentsByPlacementId.get(resolved.placementId);
-					const childTitle = shortText(childSess.agentName || childSess.label || childSess.title || childSess.id, 18);
-					for (const meta of childTags) bucket.push({
-						meta,
-						childTitle,
-						childSess,
-						resolved
-					});
-				}
-				const hitsByIntentId = /* @__PURE__ */ new Map();
-				const recordHit = (atom, meta, reason, actionHint = "", isStrong = false) => {
-					if (!atom || !meta) return;
-					let entry = hitsByIntentId.get(meta.nodeId);
-					if (!entry) {
-						entry = {
-							meta,
-							atoms: [],
-							strongAtoms: [],
-							atomIdSet: /* @__PURE__ */ new Set(),
-							strongAtomIdSet: /* @__PURE__ */ new Set(),
-							reasons: /* @__PURE__ */ new Set(),
-							actions: /* @__PURE__ */ new Set()
-						};
-						hitsByIntentId.set(meta.nodeId, entry);
-					}
-					if (!entry.atomIdSet.has(atom.id)) {
-						entry.atomIdSet.add(atom.id);
-						entry.atoms.push(atom);
-					}
-					if (isStrong && !entry.strongAtomIdSet.has(atom.id)) {
-						entry.strongAtomIdSet.add(atom.id);
-						entry.strongAtoms.push(atom);
-					}
-					if (reason) entry.reasons.add(reason);
-					if (actionHint) entry.actions.add(actionHint);
-					let atomList = atomIntentsByNodeId.get(atom.id);
-					if (!atomList) {
-						atomList = [];
-						atomIntentsByNodeId.set(atom.id, atomList);
-					}
-					if (!atomList.some((x) => x.nodeId === meta.nodeId)) atomList.push(meta);
-				};
-				const sessionActiveIntents = filterActiveSessionIntents(intentsBySessionId.get(sid) || []);
-				for (const atom of atoms) {
-					const textParts = [];
-					const descs = [];
-					if (atom.kind === "context" && atom.placement) {
-						const p = atom.placement;
-						if (p.toolName) textParts.push(String(p.toolName));
-						if (p.title) textParts.push(String(p.title));
-						if (p.summary) textParts.push(String(p.summary));
-						if (p.preview) textParts.push(String(p.preview));
-						if (p.compression?.summaryTitle) textParts.push(String(p.compression.summaryTitle));
-						if (p.compression?.summaryPreview) textParts.push(String(p.compression.summaryPreview));
-						if (Array.isArray(p.containerChildren) && p.containerChildren.length > 0) {
-							collectSubtreeDescriptors(p.containerChildren, descs);
-							for (const d of descs) {
-								if (d.title) textParts.push(d.title);
-								if (d.summary) textParts.push(d.summary);
-							}
-						}
-					} else if (atom.kind === "container-child" && atom.item) {
-						const it = atom.item;
-						if (it.toolName) textParts.push(String(it.toolName));
-						if (it.title) textParts.push(String(it.title));
-						if (it.summary) textParts.push(String(it.summary));
-						if (it.preview) textParts.push(String(it.preview));
-						if (it.text) textParts.push(String(it.text));
-						if (Array.isArray(it.children) && it.children.length > 0) {
-							collectSubtreeDescriptors(it.children, descs);
-							for (const d of descs) {
-								if (d.title) textParts.push(d.title);
-								if (d.summary) textParts.push(d.summary);
-							}
-						}
-					}
-					const combinedText = textParts.join("\n");
-					const hasIntentToolCall = /\bintent_tree\b/i.test(combinedText);
-					const actionHint = hasIntentToolCall ? detectIntentActionHint(combinedText) : "";
-					let matchedDirect = false;
-					if (combinedText) {
-						const explicitMatches = combinedText.match(/\bN-[a-fA-F0-9]{6,}\b/g) || [];
-						const seenHit = /* @__PURE__ */ new Set();
-						for (const rawId of explicitMatches) {
-							const meta = intentMetaById.get(rawId);
-							if (meta && !seenHit.has(meta.nodeId)) {
-								seenHit.add(meta.nodeId);
-								matchedDirect = true;
-								recordHit(atom, meta, hasIntentToolCall ? "intent_tree" : "nodeId", actionHint, hasIntentToolCall);
-							}
-						}
-						if (hasIntentToolCall) {
-							for (const kid of knownIds) {
-								if (seenHit.has(kid)) continue;
-								const meta = intentMetaById.get(kid);
-								if (!meta) continue;
-								if (combinedText.includes(kid) || meta.title.length >= 4 && combinedText.includes(meta.title)) {
-									seenHit.add(kid);
-									matchedDirect = true;
-									recordHit(atom, meta, "intent_tree", actionHint, true);
-								}
-							}
-							if (!matchedDirect && sessionActiveIntents.length === 1) recordHit(atom, sessionActiveIntents[0], "intent_tree", actionHint, true);
-						}
-					}
-					const atomPid = atom.kind === "context" ? resolvePlacementId(atom.placement) : String(atom.ownerPlacementId || "");
-					if (atomPid && spawnIntentsByPlacementId.has(atomPid)) {
-						const candidates = spawnIntentsByPlacementId.get(atomPid);
-						for (const cand of candidates) {
-							if (atom.kind === "container-child") {
-								const hay = combinedText.toLowerCase();
-								if (![
-									cand.childSess.id,
-									cand.childSess.agentName,
-									cand.childSess.title,
-									cand.resolved.event?.childName
-								].filter((v) => typeof v === "string" && v.trim().length >= 3).some((h) => hay.includes(h.trim().toLowerCase()))) continue;
-							}
-							recordHit(atom, cand.meta, `派生 ${cand.childTitle}`, "assign", true);
-						}
-					}
-				}
 				const railMinFlow = Math.min(...atoms.map((a) => isTB ? a.y - a.h / 2 : a.x - a.w / 2));
 				const railMaxFlow = Math.max(...atoms.map((a) => isTB ? a.y + a.h / 2 : a.x + a.w / 2));
 				const defaultBaseRailCoord = isTB ? atoms[0].railX ?? atoms[0].x + atoms[0].w / 2 : atoms[0].railY ?? atoms[0].y - atoms[0].h / 2 + (atoms[0].valSpan || 0);
-				const fullSpanByIntentId = /* @__PURE__ */ new Map();
-				let firstVisIdx = -1;
-				let lastVisIdx = -1;
-				const placementIdxByPid = /* @__PURE__ */ new Map();
-				let totalPlacements = 0;
-				if (parentTree && Array.isArray(parentTree.placements) && parentTree.placements.length > 0) {
-					totalPlacements = parentTree.placements.length;
+				const sessionSpans = Array.isArray(activitySpansBySession?.[sid]) ? activitySpansBySession[sid] : [];
+				const sessionTouches = Array.isArray(activityTouchesBySession?.[sid]) ? activityTouchesBySession[sid] : [];
+				const hasAuthoritativeActivity = sessionSpans.length > 0 || sessionTouches.length > 0;
+				let rawItems = [];
+				if (hasAuthoritativeActivity) {
+					const resolvePlacementTurn = (p) => {
+						if (!p || typeof p !== "object") return null;
+						if (Number.isFinite(Number(p.turn)) && Number(p.turn) > 0) return Number(p.turn);
+						if (Number.isFinite(Number(p.autoGroup?.turn)) && Number(p.autoGroup.turn) > 0) return Number(p.autoGroup.turn);
+						return null;
+					};
+					const placementTurns = [];
+					const placementTurnByPid = /* @__PURE__ */ new Map();
+					const placementIdxByPid = /* @__PURE__ */ new Map();
+					let firstVisIdx = -1;
+					let lastVisIdx = -1;
 					const visiblePidSet = /* @__PURE__ */ new Set();
 					for (const a of atoms) {
 						const pid = a.kind === "context" ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || "");
 						if (pid) visiblePidSet.add(pid);
 					}
-					for (let i = 0; i < totalPlacements; i++) {
-						const pid = resolvePlacementId(parentTree.placements[i]);
-						if (pid) {
-							placementIdxByPid.set(pid, i);
-							if (visiblePidSet.has(pid)) {
-								if (firstVisIdx === -1) firstVisIdx = i;
-								lastVisIdx = i;
+					if (parentTree && Array.isArray(parentTree.placements) && parentTree.placements.length > 0) {
+						const nP = parentTree.placements.length;
+						let lastKnown = null;
+						for (let i = 0; i < nP; i++) {
+							const p = parentTree.placements[i];
+							const t = resolvePlacementTurn(p);
+							if (t != null) lastKnown = t;
+							placementTurns.push(lastKnown);
+							const pid = resolvePlacementId(p);
+							if (pid) {
+								placementIdxByPid.set(pid, i);
+								if (visiblePidSet.has(pid)) {
+									if (firstVisIdx === -1) firstVisIdx = i;
+									lastVisIdx = i;
+								}
 							}
 						}
+						const firstKnown = placementTurns.find((t) => t != null) ?? 1;
+						for (let i = 0; i < nP; i++) {
+							if (placementTurns[i] == null) placementTurns[i] = firstKnown;
+							const pid = resolvePlacementId(parentTree.placements[i]);
+							if (pid) placementTurnByPid.set(pid, placementTurns[i]);
+						}
 					}
-					const recordFullHit = (idx, meta, reason, actionHint = "", isStrong = false) => {
-						if (!meta) return;
-						let sp = fullSpanByIntentId.get(meta.nodeId);
-						if (!sp) {
-							sp = {
+					const atomTurns = [];
+					let lastAtomTurn = null;
+					for (const a of atoms) {
+						const pid = a.kind === "context" ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || "");
+						let t = null;
+						if (a.kind === "context") t = resolvePlacementTurn(a.placement);
+						else if (a.kind === "container-child" && Number.isFinite(Number(a.item?.turn)) && Number(a.item.turn) > 0) t = Number(a.item.turn);
+						if (t == null && pid && placementTurnByPid.has(pid)) t = placementTurnByPid.get(pid);
+						if (t != null) lastAtomTurn = t;
+						atomTurns.push(lastAtomTurn);
+					}
+					const firstAtomTurn = atomTurns.find((t) => t != null) ?? placementTurns[0] ?? 1;
+					for (let i = 0; i < atomTurns.length; i++) if (atomTurns[i] == null) atomTurns[i] = firstAtomTurn;
+					const maxSessionTurn = Math.max(1, ...atomTurns, ...placementTurns.length > 0 ? placementTurns : [1], Number(intentActivity?.currentTurnBySession?.[sid]) || 1);
+					const pushAuthoritativeBand = ({ nodeId, title, status, startTurn, endTurn, isOpenSpan, hasExplicitFinish, finishTurn = null, closeReason = null, claimOnly = false, note = "" }) => {
+						const meta = intentMetaById.get(nodeId) || {
+							nodeId,
+							title: title || nodeId,
+							status: status || "running",
+							isRunning: String(status || "").toLowerCase() === "running"
+						};
+						const stTurn = Math.max(1, Number(startTurn) || 1);
+						const enTurn = Math.max(stTurn, Number(endTurn) || stTurn);
+						let spanFirstIdx = -1;
+						let spanLastIdx = -1;
+						for (let i = 0; i < placementTurns.length; i++) {
+							const pt = placementTurns[i];
+							if (pt >= stTurn && pt <= enTurn) {
+								if (spanFirstIdx === -1) spanFirstIdx = i;
+								spanLastIdx = i;
+							}
+						}
+						const hitAtoms = [];
+						for (let i = 0; i < atoms.length; i++) {
+							const at = atomTurns[i];
+							if (at >= stTurn && at <= enTurn) {
+								hitAtoms.push(atoms[i]);
+								let aList = atomIntentsByNodeId.get(atoms[i].id);
+								if (!aList) {
+									aList = [];
+									atomIntentsByNodeId.set(atoms[i].id, aList);
+								}
+								if (!aList.some((x) => x.nodeId === meta.nodeId)) aList.push(meta);
+							}
+						}
+						if (hitAtoms.length === 0) {
+							if (firstVisIdx < 0 || lastVisIdx < 0 || spanFirstIdx < 0 || spanLastIdx < 0) return;
+							if (spanLastIdx < firstVisIdx || spanFirstIdx > lastVisIdx) return;
+						}
+						const openLead = firstVisIdx > 0 && spanFirstIdx >= 0 && spanFirstIdx < firstVisIdx;
+						const continuesAfterWindow = lastVisIdx >= 0 && spanLastIdx >= 0 && spanLastIdx > lastVisIdx;
+						const first = hitAtoms[0] || atoms[0];
+						const last = hitAtoms[hitAtoms.length - 1] || atoms[atoms.length - 1];
+						const baseRailCoord = hitAtoms.length > 0 ? isTB ? first.railX ?? first.x + first.w / 2 : first.railY ?? first.y - first.h / 2 + (first.valSpan || 0) : defaultBaseRailCoord;
+						const isCompleted = Boolean(hasExplicitFinish || !isOpenSpan && (closeReason === "finished" || !isActiveSessionIntentStatus(meta.status)));
+						const isRunning = !isCompleted && Boolean(isOpenSpan || meta.isRunning || String(meta.status || "").toLowerCase() === "running");
+						let startFlow;
+						let endFlow;
+						if (hitAtoms.length > 0) {
+							const rawMinFlow = Math.min(...hitAtoms.map((a) => isTB ? a.y - a.h / 2 : a.x - a.w / 2));
+							const rawMaxFlow = Math.max(...hitAtoms.map((a) => isTB ? a.y + a.h / 2 : a.x + a.w / 2));
+							startFlow = openLead ? railMinFlow : rawMinFlow;
+							endFlow = continuesAfterWindow ? railMaxFlow : isCompleted ? Math.max(rawMaxFlow, startFlow + 8) : isOpenSpan ? Math.max(rawMaxFlow, railMaxFlow, startFlow + 14) : Math.max(rawMaxFlow, startFlow + 14);
+						} else {
+							startFlow = railMinFlow;
+							endFlow = railMaxFlow;
+						}
+						const hasEndCap = isCompleted && !continuesAfterWindow;
+						const turnRangeLabel = stTurn === enTurn ? `T${stTurn}` : `T${stTurn}–T${enTurn}`;
+						const suffixParts = [];
+						if (finishTurn) suffixParts.push(`T${finishTurn} 完工`);
+						else if (isOpenSpan) suffixParts.push(claimOnly ? "已声明" : "进行中");
+						if (note) suffixParts.push(note);
+						const anchorSummary = suffixParts.length > 0 ? `${turnRangeLabel} · ${suffixParts.join(" · ")}` : turnRangeLabel;
+						rawItems.push({
+							kind: "band",
+							sessionId: sid,
+							nodeId: meta.nodeId,
+							title: meta.title,
+							status: meta.status,
+							isRunning,
+							isCompleted,
+							hasEndCap,
+							openTail: !hasEndCap,
+							openLead,
+							continuesAfterWindow,
+							spansMiddle: hitAtoms.length === 0 && openLead && continuesAfterWindow,
+							hitCount: hitAtoms.length,
+							totalHits: spanFirstIdx >= 0 && spanLastIdx >= spanFirstIdx ? spanLastIdx - spanFirstIdx + 1 : hitAtoms.length,
+							anchorSummary,
+							minFlow: startFlow,
+							maxFlow: endFlow,
+							centerFlow: (startFlow + endFlow) / 2,
+							baseRailCoord,
+							atomIds: hitAtoms.map((a) => a.id),
+							firstAtom: first,
+							lastAtom: last,
+							startTurn: stTurn,
+							endTurn: enTurn,
+							authoritative: true
+						});
+					};
+					const coveredNodeTurns = /* @__PURE__ */ new Set();
+					for (const sp of sessionSpans) {
+						if (!sp || !Array.isArray(sp.nodes)) continue;
+						const spStart = Math.max(1, Number(sp.startTurn) || 1);
+						for (const ne of sp.nodes) {
+							if (!ne || !ne.nodeId) continue;
+							const hasFin = Number.isInteger(ne.finishTurn) && ne.finishTurn > 0;
+							const isOpen = Boolean(sp.open && ne.active !== false && !hasFin);
+							const spEnd = hasFin ? ne.finishTurn : !sp.open && sp.endTurn ? Number(sp.endTurn) : Math.max(Number(sp.lastTurn) || spStart, maxSessionTurn);
+							pushAuthoritativeBand({
+								nodeId: String(ne.nodeId),
+								title: ne.title,
+								status: ne.status,
+								startTurn: spStart,
+								endTurn: spEnd,
+								isOpenSpan: isOpen,
+								hasExplicitFinish: hasFin,
+								finishTurn: hasFin ? ne.finishTurn : null,
+								closeReason: sp.closeReason || null,
+								claimOnly: Boolean(ne.claimOnly),
+								note: sp.note || ""
+							});
+							for (let tt = spStart; tt <= spEnd; tt++) coveredNodeTurns.add(`${ne.nodeId}@${tt}`);
+						}
+					}
+					for (const tc of sessionTouches) {
+						if (!tc || tc.action !== "finish" || !tc.nodeId || !tc.turn) continue;
+						const key = `${tc.nodeId}@${tc.turn}`;
+						if (coveredNodeTurns.has(key)) continue;
+						coveredNodeTurns.add(key);
+						pushAuthoritativeBand({
+							nodeId: String(tc.nodeId),
+							title: tc.title,
+							status: "accepted",
+							startTurn: tc.turn,
+							endTurn: tc.turn,
+							isOpenSpan: false,
+							hasExplicitFinish: true,
+							finishTurn: tc.turn,
+							closeReason: "finished"
+						});
+					}
+				}
+				if (!hasAuthoritativeActivity) {
+					const spawnIntentsByPlacementId = /* @__PURE__ */ new Map();
+					const childSessions = (graph?.nodes || []).filter((n) => {
+						if (!n || n.kind !== "session" || n.id === sid) return false;
+						return (n.parentId && n.parentId !== "WORKSPACE_ROOT" ? n.parentId : n.parentSession) === sid;
+					});
+					if (parentTree && childSessions.length > 0) for (const childSess of childSessions) {
+						const childTags = intentsBySessionId.get(childSess.id);
+						if (!childTags || childTags.length === 0) continue;
+						const resolved = resolveSpawnEventForChildSession(childSess, parentTree, expandedTrees?.[childSess.id] || null);
+						if (!resolved?.placementId) continue;
+						if (!spawnIntentsByPlacementId.has(resolved.placementId)) spawnIntentsByPlacementId.set(resolved.placementId, []);
+						const bucket = spawnIntentsByPlacementId.get(resolved.placementId);
+						const childTitle = shortText(childSess.agentName || childSess.label || childSess.title || childSess.id, 18);
+						for (const meta of childTags) bucket.push({
+							meta,
+							childTitle,
+							childSess,
+							resolved
+						});
+					}
+					const hitsByIntentId = /* @__PURE__ */ new Map();
+					const recordHit = (atom, meta, reason, actionHint = "", isStrong = false) => {
+						if (!atom || !meta) return;
+						let entry = hitsByIntentId.get(meta.nodeId);
+						if (!entry) {
+							entry = {
 								meta,
-								firstIdx: idx,
-								lastIdx: idx,
-								lastStrongIdx: -1,
-								totalHits: 0,
+								atoms: [],
+								strongAtoms: [],
+								atomIdSet: /* @__PURE__ */ new Set(),
+								strongAtomIdSet: /* @__PURE__ */ new Set(),
 								reasons: /* @__PURE__ */ new Set(),
 								actions: /* @__PURE__ */ new Set()
 							};
-							fullSpanByIntentId.set(meta.nodeId, sp);
+							hitsByIntentId.set(meta.nodeId, entry);
 						}
-						if (idx < sp.firstIdx) sp.firstIdx = idx;
-						if (idx > sp.lastIdx) sp.lastIdx = idx;
-						if (isStrong && idx > sp.lastStrongIdx) sp.lastStrongIdx = idx;
-						sp.totalHits += 1;
-						if (reason) sp.reasons.add(reason);
-						if (actionHint) sp.actions.add(actionHint);
+						if (!entry.atomIdSet.has(atom.id)) {
+							entry.atomIdSet.add(atom.id);
+							entry.atoms.push(atom);
+						}
+						if (isStrong && !entry.strongAtomIdSet.has(atom.id)) {
+							entry.strongAtomIdSet.add(atom.id);
+							entry.strongAtoms.push(atom);
+						}
+						if (reason) entry.reasons.add(reason);
+						if (actionHint) entry.actions.add(actionHint);
+						let atomList = atomIntentsByNodeId.get(atom.id);
+						if (!atomList) {
+							atomList = [];
+							atomIntentsByNodeId.set(atom.id, atomList);
+						}
+						if (!atomList.some((x) => x.nodeId === meta.nodeId)) atomList.push(meta);
 					};
-					for (let i = 0; i < totalPlacements; i++) {
-						const p = parentTree.placements[i];
-						if (!p) continue;
-						const pid = resolvePlacementId(p);
-						if (pid && spawnIntentsByPlacementId.has(pid)) for (const cand of spawnIntentsByPlacementId.get(pid)) recordFullHit(i, cand.meta, `派生 ${cand.childTitle}`, "assign", true);
-						const parts = [];
-						if (p.toolName) parts.push(String(p.toolName));
-						if (p.title) parts.push(String(p.title));
-						if (p.summary) parts.push(String(p.summary));
-						if (p.preview) parts.push(String(p.preview));
-						if (p.compression?.summaryTitle) parts.push(String(p.compression.summaryTitle));
-						if (p.compression?.summaryPreview) parts.push(String(p.compression.summaryPreview));
-						if (Array.isArray(p.containerChildren) && p.containerChildren.length > 0) {
-							const pDescs = [];
-							collectSubtreeDescriptors(p.containerChildren, pDescs);
-							for (const d of pDescs) {
-								if (d.title) parts.push(d.title);
-								if (d.summary) parts.push(d.summary);
-							}
-						}
-						if (parts.length === 0) continue;
-						const txt = parts.join("\n");
-						const hasTool = /\bintent_tree\b/i.test(txt);
-						const act = hasTool ? detectIntentActionHint(txt) : "";
-						const seenP = /* @__PURE__ */ new Set();
-						let matchedP = false;
-						const explicitMatches = txt.match(/\bN-[a-fA-F0-9]{6,}\b/g) || [];
-						for (const rawId of explicitMatches) {
-							const meta = intentMetaById.get(rawId);
-							if (meta && !seenP.has(meta.nodeId)) {
-								seenP.add(meta.nodeId);
-								matchedP = true;
-								recordFullHit(i, meta, hasTool ? "intent_tree" : "nodeId", act, hasTool);
-							}
-						}
-						if (hasTool) {
-							for (const kid of knownIds) {
-								if (seenP.has(kid)) continue;
-								const meta = intentMetaById.get(kid);
-								if (!meta) continue;
-								if (txt.includes(kid) || meta.title.length >= 4 && txt.includes(meta.title)) {
-									seenP.add(kid);
-									matchedP = true;
-									recordFullHit(i, meta, "intent_tree", act, true);
+					const sessionActiveIntents = filterActiveSessionIntents(intentsBySessionId.get(sid) || []);
+					for (const atom of atoms) {
+						const textParts = [];
+						const descs = [];
+						if (atom.kind === "context" && atom.placement) {
+							const p = atom.placement;
+							if (p.toolName) textParts.push(String(p.toolName));
+							if (p.title) textParts.push(String(p.title));
+							if (p.summary) textParts.push(String(p.summary));
+							if (p.preview) textParts.push(String(p.preview));
+							if (p.compression?.summaryTitle) textParts.push(String(p.compression.summaryTitle));
+							if (p.compression?.summaryPreview) textParts.push(String(p.compression.summaryPreview));
+							if (Array.isArray(p.containerChildren) && p.containerChildren.length > 0) {
+								collectSubtreeDescriptors(p.containerChildren, descs);
+								for (const d of descs) {
+									if (d.title) textParts.push(d.title);
+									if (d.summary) textParts.push(d.summary);
 								}
 							}
-							if (!matchedP && sessionActiveIntents.length === 1) recordFullHit(i, sessionActiveIntents[0], "intent_tree", act, true);
+						} else if (atom.kind === "container-child" && atom.item) {
+							const it = atom.item;
+							if (it.toolName) textParts.push(String(it.toolName));
+							if (it.title) textParts.push(String(it.title));
+							if (it.summary) textParts.push(String(it.summary));
+							if (it.preview) textParts.push(String(it.preview));
+							if (it.text) textParts.push(String(it.text));
+							if (Array.isArray(it.children) && it.children.length > 0) {
+								collectSubtreeDescriptors(it.children, descs);
+								for (const d of descs) {
+									if (d.title) textParts.push(d.title);
+									if (d.summary) textParts.push(d.summary);
+								}
+							}
+						}
+						const combinedText = textParts.join("\n");
+						const hasIntentToolCall = /\bintent_tree\b/i.test(combinedText);
+						const actionHint = hasIntentToolCall ? detectIntentActionHint(combinedText) : "";
+						let matchedDirect = false;
+						if (combinedText) {
+							const explicitMatches = combinedText.match(/\bN-[a-fA-F0-9]{6,}\b/g) || [];
+							const seenHit = /* @__PURE__ */ new Set();
+							for (const rawId of explicitMatches) {
+								const meta = intentMetaById.get(rawId);
+								if (meta && !seenHit.has(meta.nodeId)) {
+									seenHit.add(meta.nodeId);
+									matchedDirect = true;
+									recordHit(atom, meta, hasIntentToolCall ? "intent_tree" : "nodeId", actionHint, hasIntentToolCall);
+								}
+							}
+							if (hasIntentToolCall) {
+								for (const kid of knownIds) {
+									if (seenHit.has(kid)) continue;
+									const meta = intentMetaById.get(kid);
+									if (!meta) continue;
+									if (combinedText.includes(kid) || meta.title.length >= 4 && combinedText.includes(meta.title)) {
+										seenHit.add(kid);
+										matchedDirect = true;
+										recordHit(atom, meta, "intent_tree", actionHint, true);
+									}
+								}
+								if (!matchedDirect && sessionActiveIntents.length === 1) recordHit(atom, sessionActiveIntents[0], "intent_tree", actionHint, true);
+							}
+						}
+						const atomPid = atom.kind === "context" ? resolvePlacementId(atom.placement) : String(atom.ownerPlacementId || "");
+						if (atomPid && spawnIntentsByPlacementId.has(atomPid)) {
+							const candidates = spawnIntentsByPlacementId.get(atomPid);
+							for (const cand of candidates) {
+								if (atom.kind === "container-child") {
+									const hay = combinedText.toLowerCase();
+									if (![
+										cand.childSess.id,
+										cand.childSess.agentName,
+										cand.childSess.title,
+										cand.resolved.event?.childName
+									].filter((v) => typeof v === "string" && v.trim().length >= 3).some((h) => hay.includes(h.trim().toLowerCase()))) continue;
+								}
+								recordHit(atom, cand.meta, `派生 ${cand.childTitle}`, "assign", true);
+							}
 						}
 					}
-				}
-				const candidateIntentIds = /* @__PURE__ */ new Set([...hitsByIntentId.keys(), ...fullSpanByIntentId.keys()]);
-				if (candidateIntentIds.size === 0) continue;
-				const rawItems = [];
-				for (const nid of candidateIntentIds) {
-					const visEntry = hitsByIntentId.get(nid) || null;
-					const fullSpan = fullSpanByIntentId.get(nid) || null;
-					const meta = visEntry?.meta || fullSpan?.meta;
-					if (!meta) continue;
-					const isCompleted = !isActiveSessionIntentStatus(meta.status);
-					const isRunning = !isCompleted && (meta.isRunning || String(meta.status || "").toLowerCase() === "running");
-					const strongCapIdx = isCompleted && fullSpan && fullSpan.lastStrongIdx >= 0 ? fullSpan.lastStrongIdx : -1;
-					const effectiveFirstIdx = fullSpan ? fullSpan.firstIdx : firstVisIdx;
-					const effectiveLastIdx = fullSpan ? isRunning ? Math.max(fullSpan.lastIdx, totalPlacements - 1) : strongCapIdx >= 0 ? strongCapIdx : fullSpan.lastIdx : lastVisIdx;
-					let hitAtoms = visEntry?.atoms || [];
-					if (strongCapIdx >= 0 && hitAtoms.length > 0) hitAtoms = hitAtoms.filter((a) => {
-						const pid = a.kind === "context" ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || "");
-						const pIdx = pid ? placementIdxByPid.get(pid) : void 0;
-						return pIdx === void 0 || pIdx <= strongCapIdx;
-					});
-					if (hitAtoms.length === 0) {
-						if (firstVisIdx < 0 || lastVisIdx < 0) continue;
-						if (effectiveLastIdx < firstVisIdx || effectiveFirstIdx > lastVisIdx) continue;
+					const fullSpanByIntentId = /* @__PURE__ */ new Map();
+					let firstVisIdx = -1;
+					let lastVisIdx = -1;
+					const placementIdxByPid = /* @__PURE__ */ new Map();
+					let totalPlacements = 0;
+					if (parentTree && Array.isArray(parentTree.placements) && parentTree.placements.length > 0) {
+						totalPlacements = parentTree.placements.length;
+						const visiblePidSet = /* @__PURE__ */ new Set();
+						for (const a of atoms) {
+							const pid = a.kind === "context" ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || "");
+							if (pid) visiblePidSet.add(pid);
+						}
+						for (let i = 0; i < totalPlacements; i++) {
+							const pid = resolvePlacementId(parentTree.placements[i]);
+							if (pid) {
+								placementIdxByPid.set(pid, i);
+								if (visiblePidSet.has(pid)) {
+									if (firstVisIdx === -1) firstVisIdx = i;
+									lastVisIdx = i;
+								}
+							}
+						}
+						const recordFullHit = (idx, meta, reason, actionHint = "", isStrong = false) => {
+							if (!meta) return;
+							let sp = fullSpanByIntentId.get(meta.nodeId);
+							if (!sp) {
+								sp = {
+									meta,
+									firstIdx: idx,
+									lastIdx: idx,
+									lastStrongIdx: -1,
+									totalHits: 0,
+									reasons: /* @__PURE__ */ new Set(),
+									actions: /* @__PURE__ */ new Set()
+								};
+								fullSpanByIntentId.set(meta.nodeId, sp);
+							}
+							if (idx < sp.firstIdx) sp.firstIdx = idx;
+							if (idx > sp.lastIdx) sp.lastIdx = idx;
+							if (isStrong && idx > sp.lastStrongIdx) sp.lastStrongIdx = idx;
+							sp.totalHits += 1;
+							if (reason) sp.reasons.add(reason);
+							if (actionHint) sp.actions.add(actionHint);
+						};
+						for (let i = 0; i < totalPlacements; i++) {
+							const p = parentTree.placements[i];
+							if (!p) continue;
+							const pid = resolvePlacementId(p);
+							if (pid && spawnIntentsByPlacementId.has(pid)) for (const cand of spawnIntentsByPlacementId.get(pid)) recordFullHit(i, cand.meta, `派生 ${cand.childTitle}`, "assign", true);
+							const parts = [];
+							if (p.toolName) parts.push(String(p.toolName));
+							if (p.title) parts.push(String(p.title));
+							if (p.summary) parts.push(String(p.summary));
+							if (p.preview) parts.push(String(p.preview));
+							if (p.compression?.summaryTitle) parts.push(String(p.compression.summaryTitle));
+							if (p.compression?.summaryPreview) parts.push(String(p.compression.summaryPreview));
+							if (Array.isArray(p.containerChildren) && p.containerChildren.length > 0) {
+								const pDescs = [];
+								collectSubtreeDescriptors(p.containerChildren, pDescs);
+								for (const d of pDescs) {
+									if (d.title) parts.push(d.title);
+									if (d.summary) parts.push(d.summary);
+								}
+							}
+							if (parts.length === 0) continue;
+							const txt = parts.join("\n");
+							const hasTool = /\bintent_tree\b/i.test(txt);
+							const act = hasTool ? detectIntentActionHint(txt) : "";
+							const seenP = /* @__PURE__ */ new Set();
+							let matchedP = false;
+							const explicitMatches = txt.match(/\bN-[a-fA-F0-9]{6,}\b/g) || [];
+							for (const rawId of explicitMatches) {
+								const meta = intentMetaById.get(rawId);
+								if (meta && !seenP.has(meta.nodeId)) {
+									seenP.add(meta.nodeId);
+									matchedP = true;
+									recordFullHit(i, meta, hasTool ? "intent_tree" : "nodeId", act, hasTool);
+								}
+							}
+							if (hasTool) {
+								for (const kid of knownIds) {
+									if (seenP.has(kid)) continue;
+									const meta = intentMetaById.get(kid);
+									if (!meta) continue;
+									if (txt.includes(kid) || meta.title.length >= 4 && txt.includes(meta.title)) {
+										seenP.add(kid);
+										matchedP = true;
+										recordFullHit(i, meta, "intent_tree", act, true);
+									}
+								}
+								if (!matchedP && sessionActiveIntents.length === 1) recordFullHit(i, sessionActiveIntents[0], "intent_tree", act, true);
+							}
+						}
 					}
-					const openLead = firstVisIdx > 0 && fullSpan != null && effectiveFirstIdx < firstVisIdx;
-					const continuesAfterWindow = lastVisIdx >= 0 && fullSpan != null && effectiveLastIdx > lastVisIdx;
-					const first = hitAtoms[0] || atoms[0];
-					const last = hitAtoms[hitAtoms.length - 1] || atoms[atoms.length - 1];
-					const baseRailCoord = hitAtoms.length > 0 ? isTB ? first.railX ?? first.x + first.w / 2 : first.railY ?? first.y - first.h / 2 + (first.valSpan || 0) : defaultBaseRailCoord;
-					let startFlow;
-					let endFlow;
-					if (hitAtoms.length > 0) {
-						const rawMinFlow = Math.min(...hitAtoms.map((a) => isTB ? a.y - a.h / 2 : a.x - a.w / 2));
-						const rawMaxFlow = Math.max(...hitAtoms.map((a) => isTB ? a.y + a.h / 2 : a.x + a.w / 2));
-						startFlow = openLead ? railMinFlow : rawMinFlow;
-						endFlow = continuesAfterWindow ? railMaxFlow : isCompleted ? Math.max(rawMaxFlow, startFlow + 8) : isRunning ? Math.max(rawMaxFlow, railMaxFlow, startFlow + 14) : Math.max(rawMaxFlow, startFlow + 14);
-					} else {
-						startFlow = railMinFlow;
-						endFlow = railMaxFlow;
+					const candidateIntentIds = /* @__PURE__ */ new Set([...hitsByIntentId.keys(), ...fullSpanByIntentId.keys()]);
+					if (candidateIntentIds.size === 0) continue;
+					for (const nid of candidateIntentIds) {
+						const visEntry = hitsByIntentId.get(nid) || null;
+						const fullSpan = fullSpanByIntentId.get(nid) || null;
+						const meta = visEntry?.meta || fullSpan?.meta;
+						if (!meta) continue;
+						const isCompleted = !isActiveSessionIntentStatus(meta.status);
+						const isRunning = !isCompleted && (meta.isRunning || String(meta.status || "").toLowerCase() === "running");
+						const strongCapIdx = isCompleted && fullSpan && fullSpan.lastStrongIdx >= 0 ? fullSpan.lastStrongIdx : -1;
+						const effectiveFirstIdx = fullSpan ? fullSpan.firstIdx : firstVisIdx;
+						const effectiveLastIdx = fullSpan ? isRunning ? Math.max(fullSpan.lastIdx, totalPlacements - 1) : strongCapIdx >= 0 ? strongCapIdx : fullSpan.lastIdx : lastVisIdx;
+						let hitAtoms = visEntry?.atoms || [];
+						if (strongCapIdx >= 0 && hitAtoms.length > 0) hitAtoms = hitAtoms.filter((a) => {
+							const pid = a.kind === "context" ? resolvePlacementId(a.placement) : String(a.ownerPlacementId || "");
+							const pIdx = pid ? placementIdxByPid.get(pid) : void 0;
+							return pIdx === void 0 || pIdx <= strongCapIdx;
+						});
+						if (hitAtoms.length === 0) {
+							if (firstVisIdx < 0 || lastVisIdx < 0) continue;
+							if (effectiveLastIdx < firstVisIdx || effectiveFirstIdx > lastVisIdx) continue;
+						}
+						const openLead = firstVisIdx > 0 && fullSpan != null && effectiveFirstIdx < firstVisIdx;
+						const continuesAfterWindow = lastVisIdx >= 0 && fullSpan != null && effectiveLastIdx > lastVisIdx;
+						const first = hitAtoms[0] || atoms[0];
+						const last = hitAtoms[hitAtoms.length - 1] || atoms[atoms.length - 1];
+						const baseRailCoord = hitAtoms.length > 0 ? isTB ? first.railX ?? first.x + first.w / 2 : first.railY ?? first.y - first.h / 2 + (first.valSpan || 0) : defaultBaseRailCoord;
+						let startFlow;
+						let endFlow;
+						if (hitAtoms.length > 0) {
+							const rawMinFlow = Math.min(...hitAtoms.map((a) => isTB ? a.y - a.h / 2 : a.x - a.w / 2));
+							const rawMaxFlow = Math.max(...hitAtoms.map((a) => isTB ? a.y + a.h / 2 : a.x + a.w / 2));
+							startFlow = openLead ? railMinFlow : rawMinFlow;
+							endFlow = continuesAfterWindow ? railMaxFlow : isCompleted ? Math.max(rawMaxFlow, startFlow + 8) : isRunning ? Math.max(rawMaxFlow, railMaxFlow, startFlow + 14) : Math.max(rawMaxFlow, startFlow + 14);
+						} else {
+							startFlow = railMinFlow;
+							endFlow = railMaxFlow;
+						}
+						const hasEndCap = isCompleted && !continuesAfterWindow;
+						const spansMiddle = hitAtoms.length === 0 && openLead && continuesAfterWindow;
+						const reasonParts = [];
+						const actions = [...visEntry?.actions || fullSpan?.actions || []];
+						const reasons = [...visEntry?.reasons || fullSpan?.reasons || []];
+						if (reasons.length > 0) reasonParts.push(reasons.slice(0, 2).join(" · "));
+						if (actions.length > 0) reasonParts.push(actions.slice(0, 2).join("/"));
+						const anchorSummary = hitAtoms.length > 0 ? `锚定 ${hitAtoms.length} 步${fullSpan && fullSpan.totalHits > hitAtoms.length ? `（全程 ${fullSpan.totalHits} 步）` : ""}${reasonParts.length > 0 ? ` · ${reasonParts.join(" · ")}` : ""}` : `贯穿当前窗口 · 全程第 ${effectiveFirstIdx + 1}–${effectiveLastIdx + 1} 步（共 ${fullSpan?.totalHits || 0} 步）`;
+						rawItems.push({
+							kind: "band",
+							sessionId: sid,
+							nodeId: meta.nodeId,
+							title: meta.title,
+							status: meta.status,
+							isRunning,
+							isCompleted,
+							hasEndCap,
+							openTail: !hasEndCap,
+							openLead,
+							continuesAfterWindow,
+							spansMiddle,
+							hitCount: hitAtoms.length,
+							totalHits: fullSpan?.totalHits || hitAtoms.length,
+							anchorSummary,
+							minFlow: startFlow,
+							maxFlow: endFlow,
+							centerFlow: (startFlow + endFlow) / 2,
+							baseRailCoord,
+							atomIds: hitAtoms.map((a) => a.id),
+							firstAtom: first,
+							lastAtom: last
+						});
 					}
-					const hasEndCap = isCompleted && !continuesAfterWindow;
-					const spansMiddle = hitAtoms.length === 0 && openLead && continuesAfterWindow;
-					const reasonParts = [];
-					const actions = [...visEntry?.actions || fullSpan?.actions || []];
-					const reasons = [...visEntry?.reasons || fullSpan?.reasons || []];
-					if (reasons.length > 0) reasonParts.push(reasons.slice(0, 2).join(" · "));
-					if (actions.length > 0) reasonParts.push(actions.slice(0, 2).join("/"));
-					const anchorSummary = hitAtoms.length > 0 ? `锚定 ${hitAtoms.length} 步${fullSpan && fullSpan.totalHits > hitAtoms.length ? `（全程 ${fullSpan.totalHits} 步）` : ""}${reasonParts.length > 0 ? ` · ${reasonParts.join(" · ")}` : ""}` : `贯穿当前窗口 · 全程第 ${effectiveFirstIdx + 1}–${effectiveLastIdx + 1} 步（共 ${fullSpan?.totalHits || 0} 步）`;
-					rawItems.push({
-						kind: "band",
-						sessionId: sid,
-						nodeId: meta.nodeId,
-						title: meta.title,
-						status: meta.status,
-						isRunning,
-						isCompleted,
-						hasEndCap,
-						openTail: !hasEndCap,
-						openLead,
-						continuesAfterWindow,
-						spansMiddle,
-						hitCount: hitAtoms.length,
-						totalHits: fullSpan?.totalHits || hitAtoms.length,
-						anchorSummary,
-						minFlow: startFlow,
-						maxFlow: endFlow,
-						centerFlow: (startFlow + endFlow) / 2,
-						baseRailCoord,
-						atomIds: hitAtoms.map((a) => a.id),
-						firstAtom: first,
-						lastAtom: last
-					});
 				}
+				if (rawItems.length === 0) continue;
 				rawItems.sort((a, b) => {
 					if (Math.abs(a.minFlow - b.minFlow) > .5) return a.minFlow - b.minFlow;
 					return b.maxFlow - b.minFlow - (a.maxFlow - a.minFlow);
@@ -13553,10 +14575,15 @@ window.__ModuleLoader__.load({
 				}
 			} catch {}
 			try {
-				return ctx[name] ?? null;
-			} catch {
-				return null;
-			}
+				if (ctx[name] !== void 0 && ctx[name] !== null) return ctx[name];
+			} catch {}
+			try {
+				if (ctx.root && typeof ctx.root.get === "function") {
+					const val = ctx.root.get(name);
+					if (val !== void 0 && val !== null) return val;
+				}
+			} catch {}
+			return null;
 		}
 		function findBranchLeafForPlacement(placements, startPid) {
 			if (!Array.isArray(placements) || !startPid) return startPid;
@@ -13776,6 +14803,10 @@ window.__ModuleLoader__.load({
 				const ws = effectiveWorkspace || "";
 				return intentLinksSync.peekHierarchy(ws);
 			});
+			const [intentActivityState, setIntentActivityState] = (0, react.useState)(() => {
+				const ws = effectiveWorkspace || "";
+				return intentLinksSync.peekActivity(ws);
+			});
 			const [lensMode, setLensMode] = (0, react.useState)(() => {
 				try {
 					return localStorage.getItem("dsh.nt.lensMode") === "intent" ? "intent" : "time";
@@ -13843,6 +14874,9 @@ window.__ModuleLoader__.load({
 					if (detail.workspace && detail.workspace !== ws) return;
 					const raw = detail.bySessionId || detail.links || detail.bySession || (typeof window !== "undefined" ? window.__DSH_INTENT_TREE_LINKS__?.[ws] : null);
 					if (raw) setIntentLinksState(normalizeIntentLinksMap(raw));
+					if (tabVisible && typeof fetch === "function") intentLinksSync.loadActivity(ws, { force: true }).then((act) => {
+						if (!cancelled && act) setIntentActivityState(act);
+					});
 				};
 				if (typeof window !== "undefined") window.addEventListener("dsh:intent-tree:links-updated", onLinksUpdated);
 				if (tabVisible && typeof fetch === "function") {
@@ -13855,6 +14889,9 @@ window.__ModuleLoader__.load({
 						} : fetched);
 						const peekedH = intentLinksSync.peekHierarchy(ws);
 						if (peekedH) setIntentHierarchyState(peekedH);
+					});
+					intentLinksSync.loadActivity(ws).then((act) => {
+						if (!cancelled && act) setIntentActivityState(act);
 					});
 					if (lensMode === "intent") intentLinksSync.loadHierarchy(ws).then((hier) => {
 						if (!cancelled && hier) setIntentHierarchyState(hier);
@@ -13886,6 +14923,8 @@ window.__ModuleLoader__.load({
 			const [expandedWindowGroups, setExpandedWindowGroups] = (0, react.useState)({});
 			const [expandedSessionChildren, setExpandedSessionChildren] = (0, react.useState)({});
 			const [collapsedSessionChildren, setCollapsedSessionChildren] = (0, react.useState)({});
+			const [chatSnapshotPlacements, setChatSnapshotPlacements] = (0, react.useState)([]);
+			const chatSnapshotActiveRef = (0, react.useRef)(false);
 			const [domLivePlacements, setDomLivePlacements] = (0, react.useState)([]);
 			const domLiveSigRef = (0, react.useRef)("");
 			const [viewportState, setViewportState] = (0, react.useState)({
@@ -14294,7 +15333,7 @@ window.__ModuleLoader__.load({
 					} else setExpandedSessionIds({});
 					expandedIdsRef.current = activeSid ? { [activeSid]: true } : {};
 				}
-				if (activeSid && typeof document !== "undefined") {
+				if (activeSid && typeof document !== "undefined" && !chatSnapshotActiveRef.current) {
 					const scanned = scanLiveChatDomPlacements(activeSid);
 					const nextSig = `${activeSid}::${domPlacementsSignature(scanned)}`;
 					if (nextSig !== domLiveSigRef.current) {
@@ -14378,6 +15417,36 @@ window.__ModuleLoader__.load({
 				activeSid,
 				fetchSessionTreeData
 			]);
+			(0, react.useEffect)(() => {
+				setChatSnapshotPlacements([]);
+				if (!activeSid || !props.ctx) {
+					chatSnapshotActiveRef.current = false;
+					return;
+				}
+				const sub = subscribeSessionChatSnapshot({
+					ctx: props.ctx,
+					sessionId: activeSid,
+					onPlacements: (projected) => {
+						setChatSnapshotPlacements(projected);
+					},
+					onTurnSettled: () => {
+						fetchSessionTreeData(activeSid, { silent: true });
+					}
+				});
+				chatSnapshotActiveRef.current = Boolean(sub.active);
+				if (sub.active && domLiveSigRef.current !== "") {
+					domLiveSigRef.current = "";
+					setDomLivePlacements([]);
+				}
+				return () => {
+					chatSnapshotActiveRef.current = false;
+					sub.dispose();
+				};
+			}, [
+				activeSid,
+				props.ctx,
+				fetchSessionTreeData
+			]);
 			const expandedTreesForLayout = (0, react.useMemo)(() => {
 				const out = {};
 				for (const sid of Object.keys(expandedSessionIds)) {
@@ -14390,9 +15459,16 @@ window.__ModuleLoader__.load({
 					const cached = treeCache[sid];
 					if (cached && Array.isArray(cached.placements) && cached.placements.length > 0) out[sid] = cached;
 				}
-				if (activeSid && expandedSessionIds[activeSid] && domLivePlacements.length > 0) {
-					const merged = mergeDomLiveTailPlacements(out[activeSid], domLivePlacements, activeSid);
-					if (merged) out[activeSid] = merged;
+				if (activeSid && expandedSessionIds[activeSid]) {
+					if (chatSnapshotActiveRef.current) {
+						if (chatSnapshotPlacements.length > 0) {
+							const merged = mergeChatSnapshotTailPlacements(out[activeSid], chatSnapshotPlacements, activeSid);
+							if (merged) out[activeSid] = merged;
+						}
+					} else if (domLivePlacements.length > 0) {
+						const merged = mergeDomLiveTailPlacements(out[activeSid], domLivePlacements, activeSid);
+						if (merged) out[activeSid] = merged;
+					}
 				}
 				return out;
 			}, [
@@ -14401,6 +15477,7 @@ window.__ModuleLoader__.load({
 				collapsedMountedRails,
 				treeCache,
 				activeSid,
+				chatSnapshotPlacements,
 				domLivePlacements
 			]);
 			expandedTreesRef.current = expandedTreesForLayout;
@@ -14505,10 +15582,12 @@ window.__ModuleLoader__.load({
 					const ef = Number.isFinite(Number(d.endFrac)) ? Math.round(Number(d.endFrac) * 100) : 100;
 					const psf = Number.isFinite(Number(d.parentStartFrac)) ? Math.round(Number(d.parentStartFrac) * 100) : "";
 					const pef = Number.isFinite(Number(d.parentEndFrac)) ? Math.round(Number(d.parentEndFrac) * 100) : "";
+					const tsf = Number.isFinite(Number(d.turnStartFrac)) ? Math.round(Number(d.turnStartFrac) * 100) : "";
+					const tef = Number.isFinite(Number(d.turnEndFrac)) ? Math.round(Number(d.turnEndFrac) * 100) : "";
 					const pf = Number.isFinite(Number(d.pointerFrac)) ? Math.round(Number(d.pointerFrac) * 100) : 50;
 					const dt = Number.isFinite(Number(d.domTop)) ? Math.round(Number(d.domTop) / 4) : 0;
 					const db = Number.isFinite(Number(d.domBottom)) ? Math.round(Number(d.domBottom) / 4) : 0;
-					return `${d.occurrenceKey}|${d.placementId}|${d.nodeId}|${d.callId || ""}|${d.groupKey || ""}|${d.turn ?? ""}|${d.turnIndex ?? ""}/${d.turnCount ?? ""}|${d.kind}|${d.textSnippet}|${sf}:${ef}:${pf}|${psf}:${pef}|${dt}:${db}`;
+					return `${d.occurrenceKey}|${d.placementId}|${d.nodeId}|${d.callId || ""}|${d.groupKey || ""}|${d.turn ?? ""}|${d.turnIndex ?? ""}/${d.turnCount ?? ""}|${d.kind}|${d.textSnippet}|${sf}:${ef}:${pf}|${psf}:${pef}|${tsf}:${tef}|${dt}:${db}`;
 				};
 				const sampleChatHoverAtPoint = (clientX, clientY, fallbackTarget = null, clearOnMiss = true) => {
 					if (typeof document === "undefined") return;
@@ -14576,10 +15655,15 @@ window.__ModuleLoader__.load({
 						emitEmptyViewportFrame();
 						return;
 					}
+					const allMeasured = [];
 					const rawVisibleRecords = [];
 					for (const el of els) {
 						const r = el.getBoundingClientRect();
 						if (r.height <= 0) continue;
+						allMeasured.push({
+							el,
+							r
+						});
 						const fr = computeElementViewportFractions(r, viewTop, viewBottom);
 						if (!fr.visible) continue;
 						const desc = extractChatElementDescriptor(el, bounds, readingCenter, r);
@@ -14593,22 +15677,70 @@ window.__ModuleLoader__.load({
 						});
 					}
 					const prunedRecords = pruneSupersededViewportElements(rawVisibleRecords);
-					const turnTotalMap = /* @__PURE__ */ new Map();
+					const visibleTurns = /* @__PURE__ */ new Set();
 					for (let i = 0; i < prunedRecords.length; i++) {
 						const t = Number(prunedRecords[i]?.desc?.turn || 0);
-						if (t > 0) turnTotalMap.set(t, (turnTotalMap.get(t) || 0) + 1);
+						if (t > 0) visibleTurns.add(t);
 					}
-					const turnCursorMap = /* @__PURE__ */ new Map();
-					for (let i = 0; i < prunedRecords.length; i++) {
-						const d = prunedRecords[i]?.desc;
-						const t = Number(d?.turn || 0);
-						if (t > 0) {
-							const totalInTurn = turnTotalMap.get(t) || 1;
-							if (totalInTurn > 1) {
-								const idxInTurn = turnCursorMap.get(t) || 0;
-								turnCursorMap.set(t, idxInTurn + 1);
-								d.turnIndex = idxInTurn;
-								d.turnCount = totalInTurn;
+					if (visibleTurns.size > 0) {
+						const allElSet = new Set(allMeasured.map((m) => m.el));
+						const supersededAll = /* @__PURE__ */ new Set();
+						for (let i = 0; i < allMeasured.length; i++) {
+							let cur = allMeasured[i].el?.parentElement || null;
+							while (cur) {
+								if (allElSet.has(cur)) supersededAll.add(cur);
+								cur = cur.parentElement || null;
+							}
+						}
+						const turnMembers = /* @__PURE__ */ new Map();
+						for (let i = 0; i < allMeasured.length; i++) {
+							const m = allMeasured[i];
+							if (supersededAll.has(m.el)) continue;
+							const turnHost = m.el.hasAttribute?.("data-chat-turn") ? m.el : typeof m.el.closest === "function" ? m.el.closest("[data-chat-turn]") : null;
+							const rawT = turnHost ? turnHost.getAttribute("data-chat-turn") : null;
+							const t = rawT != null && Number.isFinite(Number(rawT)) ? Number(rawT) : 0;
+							if (!visibleTurns.has(t)) continue;
+							const bucketKey = `${t}::${inferDomElementKind(m.el) === "user" ? "user" : "nonuser"}`;
+							let arr = turnMembers.get(bucketKey);
+							if (!arr) {
+								arr = [];
+								turnMembers.set(bucketKey, arr);
+							}
+							arr.push(m);
+						}
+						const turnElMeta = /* @__PURE__ */ new Map();
+						for (const [, arr] of turnMembers.entries()) {
+							if (arr.length <= 1) continue;
+							let minTop = Infinity;
+							let maxBot = -Infinity;
+							for (let i = 0; i < arr.length; i++) {
+								const top = arr[i].r.top;
+								const bot = Number.isFinite(arr[i].r.bottom) ? arr[i].r.bottom : top + arr[i].r.height;
+								if (top < minTop) minTop = top;
+								if (bot > maxBot) maxBot = bot;
+							}
+							const spanH = Math.max(1, maxBot - minTop);
+							const turnStartFrac = Math.max(0, Math.min(1, (viewTop - minTop) / spanH));
+							const turnEndFrac = Math.max(turnStartFrac, Math.min(1, (viewBottom - minTop) / spanH));
+							for (let i = 0; i < arr.length; i++) turnElMeta.set(arr[i].el, {
+								turnIndex: i,
+								turnCount: arr.length,
+								turnDomTop: minTop,
+								turnDomBottom: maxBot,
+								turnStartFrac,
+								turnEndFrac
+							});
+						}
+						for (let i = 0; i < prunedRecords.length; i++) {
+							const rec = prunedRecords[i];
+							const meta = turnElMeta.get(rec.el);
+							if (meta && rec.desc) {
+								rec.desc.turnIndex = meta.turnIndex;
+								rec.desc.turnCount = meta.turnCount;
+								rec.desc.turnDomTop = meta.turnDomTop;
+								rec.desc.turnDomBottom = meta.turnDomBottom;
+								rec.desc.turnStartFrac = meta.turnStartFrac;
+								rec.desc.turnEndFrac = meta.turnEndFrac;
 							}
 						}
 					}
@@ -14747,21 +15879,21 @@ window.__ModuleLoader__.load({
 					resizeViewportTimer = setTimeout(() => {
 						resizeViewportTimer = null;
 						scheduleViewportHighlight();
-					}, 120);
+					}, 64);
 				};
 				const syncChatResizeTargets = () => {
 					if (typeof ResizeObserver === "undefined") return;
 					if (!chatResizeObserver) chatResizeObserver = new ResizeObserver(() => {
 						scheduleThrottledResizeViewport();
 					});
-					const scroller = getChatViewportBounds().scroller;
+					const scroller = getChatViewportBounds([], activeSid).scroller;
 					const nextTargets = /* @__PURE__ */ new Set();
 					if (scroller) {
 						nextTargets.add(scroller);
 						if (scroller.firstElementChild) nextTargets.add(scroller.firstElementChild);
-						const activeTurnNodes = scroller.querySelectorAll?.("[data-chat-turn], [data-message-bubble], [data-context-block]");
+						const activeTurnNodes = scroller.querySelectorAll?.("[data-chat-turn], [data-chat-flow-kind], [data-message-bubble], [data-context-block]");
 						if (activeTurnNodes && activeTurnNodes.length > 0) {
-							const startIdx = Math.max(0, activeTurnNodes.length - 2);
+							const startIdx = Math.max(0, activeTurnNodes.length - 3);
 							for (let i = startIdx; i < activeTurnNodes.length; i++) nextTargets.add(activeTurnNodes[i]);
 						}
 					}
@@ -14881,11 +16013,13 @@ window.__ModuleLoader__.load({
 						scheduleMutationViewportHighlight(250);
 						if (!liveRefreshTimerRef.current) liveRefreshTimerRef.current = setTimeout(() => {
 							liveRefreshTimerRef.current = null;
-							const scanned = scanLiveChatDomPlacements(activeSid);
-							const nextSig = `${activeSid}::${domPlacementsSignature(scanned)}`;
-							if (nextSig !== domLiveSigRef.current) {
-								domLiveSigRef.current = nextSig;
-								setDomLivePlacements(scanned);
+							if (!chatSnapshotActiveRef.current) {
+								const scanned = scanLiveChatDomPlacements(activeSid);
+								const nextSig = `${activeSid}::${domPlacementsSignature(scanned)}`;
+								if (nextSig !== domLiveSigRef.current) {
+									domLiveSigRef.current = nextSig;
+									setDomLivePlacements(scanned);
+								}
 							}
 							scheduleViewportHighlight();
 							syncExpandedFromChatDom();
@@ -18609,7 +19743,11 @@ window.__ModuleLoader__.load({
 					const hasSubs = (n.directChildCount || 0) > 0;
 					const subsOpen = Boolean(n.childrenExpanded);
 					const allIntentTags = Array.isArray(n.intentTags) ? n.intentTags : intentLinksState[n.id] || [];
-					const intentTags = filterActiveSessionIntents(allIntentTags);
+					const activeSpanIdsForSession = new Set(Array.isArray(intentActivityState?.activeSpanBySession?.[n.id]?.activeNodeIds) ? intentActivityState.activeSpanBySession[n.id].activeNodeIds : []);
+					const intentTags = filterActiveSessionIntents(allIntentTags).map((t) => ({
+						...t,
+						isActiveTurn: Boolean(t.isActiveTurn || isRunning && activeSpanIdsForSession.has(t.nodeId))
+					})).sort((a, b) => a.isActiveTurn === b.isActiveTurn ? 0 : a.isActiveTurn ? -1 : 1);
 					const inlineIntentTags = intentTags.slice(0, 2);
 					const overflowIntentTags = intentTags.slice(2);
 					const completedFallbackTag = intentTags.length === 0 && allIntentTags.length > 0 ? allIntentTags[0] : null;
@@ -18659,9 +19797,10 @@ window.__ModuleLoader__.load({
 					}, inlineIntentTags.map((tag) => (0, react.createElement)("button", {
 						key: tag.nodeId,
 						type: "button",
-						className: "nt-intent-pill",
+						className: `nt-intent-pill${isRunning && tag.isActiveTurn ? " active-turn" : ""}`,
 						"data-nt-intent-tag": tag.nodeId,
-						title: `${tag.title} (${tag.status})`,
+						"data-nt-active-turn": isRunning && tag.isActiveTurn ? "1" : void 0,
+						title: `${tag.title} (${tag.status}${isRunning && tag.isActiveTurn ? " · 当前处理" : ""})`,
 						onClick: (e) => dispatchFocusIntent(e, tag)
 					}, (0, react.createElement)("span", {
 						className: "nt-intent-dot",
@@ -19110,12 +20249,14 @@ window.__ModuleLoader__.load({
 				graph,
 				expandedTrees: expandedTreesForLayout,
 				intentLinks: intentLinksState,
+				intentActivity: intentActivityState,
 				direction: layoutDir
 			}), [
 				layout,
 				graph,
 				expandedTreesForLayout,
 				intentLinksState,
+				intentActivityState,
 				layoutDir
 			]);
 			const intentRootColorMap = (0, react.useMemo)(() => {
@@ -21241,6 +22382,10 @@ window.__ModuleLoader__.load({
 				isPureStatusDurationText,
 				isEmptyLiveStatusShell,
 				mergeDomLiveTailPlacements,
+				projectChatSnapshotPlacements,
+				chatSnapshotPlacementsSignature,
+				mergeChatSnapshotTailPlacements,
+				subscribeSessionChatSnapshot,
 				nodeDimensions,
 				contextKindMeta,
 				computeBranchMaterialization,
